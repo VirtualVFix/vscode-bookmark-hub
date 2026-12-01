@@ -1,0 +1,896 @@
+{
+  "name": "vscode-bookmark-hub",
+  "displayName": "Bookmark Hub",
+  "description": "Mark lines and jump between them, and see the bookmarks of every project in one side bar.",
+  "version": "0.0.0",
+  "publisher": "virtualvfix",
+  "author": "Mr.ToxFox",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/VirtualVFix/vscode-bookmark-hub"
+  },
+  "bugs": {
+    "url": "https://github.com/VirtualVFix/vscode-bookmark-hub/issues"
+  },
+  "categories": [
+    "Other"
+  ],
+  "keywords": [
+    "bookmarks",
+    "bookmark",
+    "navigation",
+    "jump",
+    "multi-root"
+  ],
+  "engines": {
+    "vscode": "^1.81.0"
+  },
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": true
+    },
+    "virtualWorkspaces": {
+      "supported": false,
+      "description": "Bookmark Hub stores absolute file paths, so it needs files on disk."
+    }
+  },
+  "main": "./dist/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "bookmarkHub.toggle",
+        "title": "Toggle",
+        "category": "Bookmarks"
+      },
+      {
+        "command": "bookmarkHub.toggleLabeled",
+        "title": "Toggle Labeled",
+        "category": "Bookmarks"
+      },
+      {
+        "command": "bookmarkHub.jumpToNext",
+        "title": "Jump to Next",
+        "category": "Bookmarks"
+      },
+      {
+        "command": "bookmarkHub.jumpToPrevious",
+        "title": "Jump to Previous",
+        "category": "Bookmarks"
+      },
+      {
+        "command": "bookmarkHub.list",
+        "title": "List",
+        "category": "Bookmarks"
+      },
+      {
+        "command": "bookmarkHub.listFromAllFiles",
+        "title": "List from All Files",
+        "category": "Bookmarks"
+      },
+      {
+        "command": "bookmarkHub.listFromAllProjects",
+        "title": "List from All Projects",
+        "category": "Bookmarks"
+      },
+      {
+        "command": "bookmarkHub.clear",
+        "title": "Clear",
+        "category": "Bookmarks"
+      },
+      {
+        "command": "bookmarkHub.clearFromAllFiles",
+        "title": "Clear from All Files",
+        "category": "Bookmarks"
+      },
+      {
+        "command": "bookmarkHub.selectLines",
+        "title": "Select Lines",
+        "category": "Bookmarks (Selection)"
+      },
+      {
+        "command": "bookmarkHub.expandSelectionToNext",
+        "title": "Expand Selection to Next",
+        "category": "Bookmarks (Selection)"
+      },
+      {
+        "command": "bookmarkHub.expandSelectionToPrevious",
+        "title": "Expand Selection to Previous",
+        "category": "Bookmarks (Selection)"
+      },
+      {
+        "command": "bookmarkHub.shrinkSelection",
+        "title": "Shrink Selection",
+        "category": "Bookmarks (Selection)"
+      },
+      {
+        "command": "bookmarkHub.editLabel",
+        "title": "Edit Label...",
+        "category": "Bookmarks",
+        "icon": "$(edit)"
+      },
+      {
+        "command": "bookmarkHub.setColor",
+        "title": "Set Color...",
+        "category": "Bookmarks",
+        "icon": "$(symbol-color)"
+      },
+      {
+        "command": "bookmarkHub.export",
+        "title": "Export",
+        "category": "Bookmarks"
+      },
+      {
+        "command": "bookmarkHub.importFromBookmarks",
+        "title": "Import from Bookmarks Extension",
+        "category": "Bookmarks"
+      },
+      {
+        "command": "bookmarkHub.relocateProject",
+        "title": "Relocate Project...",
+        "category": "Bookmarks"
+      },
+      {
+        "command": "bookmarkHub.refresh",
+        "title": "Refresh",
+        "category": "Bookmarks",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "bookmarkHub.openSettings",
+        "title": "Open Settings",
+        "category": "Bookmarks",
+        "icon": "$(gear)"
+      },
+      {
+        "command": "bookmarkHub.openBookmark",
+        "title": "Open Bookmark",
+        "category": "Bookmarks"
+      },
+      {
+        "command": "bookmarkHub.gutter.add",
+        "title": "Add Bookmark",
+        "category": "Bookmarks"
+      },
+      {
+        "command": "bookmarkHub.gutter.addLabeled",
+        "title": "Add Labeled Bookmark...",
+        "category": "Bookmarks"
+      },
+      {
+        "command": "bookmarkHub.gutter.remove",
+        "title": "Remove Bookmark",
+        "category": "Bookmarks"
+      },
+      {
+        "command": "bookmarkHub.sideBar.add",
+        "title": "Add Bookmark",
+        "category": "Bookmarks",
+        "icon": "$(add)"
+      },
+      {
+        "command": "bookmarkHub.sideBar.search",
+        "title": "Search",
+        "category": "Bookmarks",
+        "icon": "$(search)"
+      },
+      {
+        "command": "bookmarkHub.sideBar.clearSearch",
+        "title": "Clear Search",
+        "category": "Bookmarks",
+        "icon": "$(filter-filled)"
+      },
+      {
+        "command": "bookmarkHub.sideBar.viewAsTree",
+        "title": "View as Tree",
+        "category": "Bookmarks",
+        "icon": "$(list-tree)"
+      },
+      {
+        "command": "bookmarkHub.sideBar.viewAsList",
+        "title": "View as List",
+        "category": "Bookmarks",
+        "icon": "$(list-flat)"
+      },
+      {
+        "command": "bookmarkHub.sideBar.showPosition",
+        "title": "Show Position",
+        "category": "Bookmarks"
+      },
+      {
+        "command": "bookmarkHub.sideBar.hidePosition",
+        "title": "Hide Position",
+        "category": "Bookmarks"
+      },
+      {
+        "command": "bookmarkHub.sideBar.clearFromAllFiles",
+        "title": "Clear from All Files",
+        "category": "Bookmarks",
+        "icon": "$(clear-all)"
+      },
+      {
+        "command": "bookmarkHub.sideBar.deleteBookmark",
+        "title": "Delete",
+        "category": "Bookmarks",
+        "icon": "$(close)"
+      },
+      {
+        "command": "bookmarkHub.sideBar.clearFile",
+        "title": "Clear",
+        "category": "Bookmarks",
+        "icon": "$(clear-all)"
+      },
+      {
+        "command": "bookmarkHub.sideBar.clearProject",
+        "title": "Clear",
+        "category": "Bookmarks",
+        "icon": "$(clear-all)"
+      },
+      {
+        "command": "bookmarkHub.sideBar.openInNewWindow",
+        "title": "Open in New Window",
+        "category": "Bookmarks",
+        "icon": "$(empty-window)"
+      },
+      {
+        "command": "bookmarkHub.sideBar.relocateFile",
+        "title": "Relocate...",
+        "category": "Bookmarks",
+        "icon": "$(go-to-file)"
+      },
+      {
+        "command": "bookmarkHub.sideBar.removeMissing",
+        "title": "Remove",
+        "category": "Bookmarks",
+        "icon": "$(close)"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "bookmarkHub.toggle",
+        "key": "ctrl+alt+k",
+        "mac": "cmd+alt+k",
+        "when": "editorTextFocus"
+      },
+      {
+        "command": "bookmarkHub.jumpToNext",
+        "key": "ctrl+alt+l",
+        "mac": "cmd+alt+l",
+        "when": "editorTextFocus"
+      },
+      {
+        "command": "bookmarkHub.jumpToPrevious",
+        "key": "ctrl+alt+j",
+        "mac": "cmd+alt+j",
+        "when": "editorTextFocus"
+      },
+      {
+        "command": "bookmarkHub.expandSelectionToNext",
+        "key": "shift+alt+l",
+        "when": "editorTextFocus"
+      },
+      {
+        "command": "bookmarkHub.expandSelectionToPrevious",
+        "key": "shift+alt+j",
+        "when": "editorTextFocus"
+      },
+      {
+        "command": "bookmarkHub.shrinkSelection",
+        "key": "shift+alt+k",
+        "when": "editorTextFocus"
+      }
+    ],
+    "submenus": [
+      {
+        "id": "bookmarkHub.editor.context",
+        "label": "Bookmarks"
+      },
+      {
+        "id": "bookmarkHub.editor.title",
+        "label": "Bookmarks"
+      }
+    ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "bookmarkHub.openBookmark",
+          "when": "false"
+        },
+        {
+          "command": "bookmarkHub.gutter.add",
+          "when": "false"
+        },
+        {
+          "command": "bookmarkHub.gutter.addLabeled",
+          "when": "false"
+        },
+        {
+          "command": "bookmarkHub.gutter.remove",
+          "when": "false"
+        },
+        {
+          "command": "bookmarkHub.sideBar.add",
+          "when": "false"
+        },
+        {
+          "command": "bookmarkHub.sideBar.search",
+          "when": "false"
+        },
+        {
+          "command": "bookmarkHub.sideBar.clearSearch",
+          "when": "false"
+        },
+        {
+          "command": "bookmarkHub.sideBar.viewAsTree",
+          "when": "false"
+        },
+        {
+          "command": "bookmarkHub.sideBar.viewAsList",
+          "when": "false"
+        },
+        {
+          "command": "bookmarkHub.sideBar.showPosition",
+          "when": "false"
+        },
+        {
+          "command": "bookmarkHub.sideBar.hidePosition",
+          "when": "false"
+        },
+        {
+          "command": "bookmarkHub.sideBar.clearFromAllFiles",
+          "when": "false"
+        },
+        {
+          "command": "bookmarkHub.sideBar.deleteBookmark",
+          "when": "false"
+        },
+        {
+          "command": "bookmarkHub.sideBar.clearFile",
+          "when": "false"
+        },
+        {
+          "command": "bookmarkHub.sideBar.clearProject",
+          "when": "false"
+        },
+        {
+          "command": "bookmarkHub.sideBar.openInNewWindow",
+          "when": "false"
+        },
+        {
+          "command": "bookmarkHub.sideBar.relocateFile",
+          "when": "false"
+        },
+        {
+          "command": "bookmarkHub.sideBar.removeMissing",
+          "when": "false"
+        }
+      ],
+      "editor/context": [
+        {
+          "submenu": "bookmarkHub.editor.context",
+          "group": "bookmarkHub@1",
+          "when": "config.bookmarkHub.showCommandsInContextMenu && resourceScheme == file"
+        }
+      ],
+      "editor/title": [
+        {
+          "submenu": "bookmarkHub.editor.title",
+          "group": "bookmarkHub@1",
+          "when": "config.bookmarkHub.showCommandsInContextMenu && resourceScheme == file"
+        }
+      ],
+      "editor/lineNumber/context": [
+        {
+          "command": "bookmarkHub.gutter.add",
+          "group": "bookmarkHub@1",
+          "when": "config.bookmarkHub.showCommandsInContextMenu && resourceScheme == file && editorLineNumber not in bookmarkHub.linesWithBookmarks"
+        },
+        {
+          "command": "bookmarkHub.gutter.addLabeled",
+          "group": "bookmarkHub@2",
+          "when": "config.bookmarkHub.showCommandsInContextMenu && resourceScheme == file && editorLineNumber not in bookmarkHub.linesWithBookmarks"
+        },
+        {
+          "command": "bookmarkHub.gutter.remove",
+          "group": "bookmarkHub@3",
+          "when": "config.bookmarkHub.showCommandsInContextMenu && resourceScheme == file && editorLineNumber in bookmarkHub.linesWithBookmarks"
+        }
+      ],
+      "bookmarkHub.editor.context": [
+        {
+          "command": "bookmarkHub.toggle",
+          "group": "1_toggle@1"
+        },
+        {
+          "command": "bookmarkHub.toggleLabeled",
+          "group": "1_toggle@2"
+        },
+        {
+          "command": "bookmarkHub.jumpToNext",
+          "group": "2_jump@1"
+        },
+        {
+          "command": "bookmarkHub.jumpToPrevious",
+          "group": "2_jump@2"
+        }
+      ],
+      "bookmarkHub.editor.title": [
+        {
+          "command": "bookmarkHub.list",
+          "group": "1_list@1"
+        },
+        {
+          "command": "bookmarkHub.clear",
+          "group": "1_list@2"
+        },
+        {
+          "command": "bookmarkHub.selectLines",
+          "group": "1_list@3"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "bookmarkHub.sideBar.add",
+          "group": "navigation@1",
+          "when": "view == bookmarkHub.bookmarks"
+        },
+        {
+          "command": "bookmarkHub.sideBar.search",
+          "group": "navigation@2",
+          "when": "view == bookmarkHub.bookmarks && !bookmarkHub.sideBar.filtered"
+        },
+        {
+          "command": "bookmarkHub.sideBar.clearSearch",
+          "group": "navigation@2",
+          "when": "view == bookmarkHub.bookmarks && bookmarkHub.sideBar.filtered"
+        },
+        {
+          "command": "bookmarkHub.sideBar.viewAsList",
+          "group": "navigation@3",
+          "when": "view == bookmarkHub.bookmarks && !bookmarkHub.sideBar.viewAsList"
+        },
+        {
+          "command": "bookmarkHub.sideBar.viewAsTree",
+          "group": "navigation@3",
+          "when": "view == bookmarkHub.bookmarks && bookmarkHub.sideBar.viewAsList"
+        },
+        {
+          "command": "bookmarkHub.sideBar.clearFromAllFiles",
+          "group": "navigation@4",
+          "when": "view == bookmarkHub.bookmarks"
+        },
+        {
+          "command": "bookmarkHub.refresh",
+          "group": "navigation@5",
+          "when": "view == bookmarkHub.bookmarks"
+        },
+        {
+          "command": "bookmarkHub.sideBar.hidePosition",
+          "group": "1_view@1",
+          "when": "view == bookmarkHub.bookmarks && !bookmarkHub.sideBar.hidingPosition"
+        },
+        {
+          "command": "bookmarkHub.sideBar.showPosition",
+          "group": "1_view@1",
+          "when": "view == bookmarkHub.bookmarks && bookmarkHub.sideBar.hidingPosition"
+        },
+        {
+          "command": "bookmarkHub.openSettings",
+          "group": "2_settings@1",
+          "when": "view == bookmarkHub.bookmarks"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "bookmarkHub.editLabel",
+          "group": "inline@1",
+          "when": "view == bookmarkHub.bookmarks && viewItem == bookmarkHub.bookmark"
+        },
+        {
+          "command": "bookmarkHub.sideBar.deleteBookmark",
+          "group": "inline@2",
+          "when": "view == bookmarkHub.bookmarks && viewItem == bookmarkHub.bookmark"
+        },
+        {
+          "command": "bookmarkHub.editLabel",
+          "group": "1_edit@1",
+          "when": "view == bookmarkHub.bookmarks && viewItem == bookmarkHub.bookmark"
+        },
+        {
+          "command": "bookmarkHub.setColor",
+          "group": "1_edit@2",
+          "when": "view == bookmarkHub.bookmarks && viewItem == bookmarkHub.bookmark"
+        },
+        {
+          "command": "bookmarkHub.sideBar.deleteBookmark",
+          "group": "2_delete@1",
+          "when": "view == bookmarkHub.bookmarks && viewItem == bookmarkHub.bookmark"
+        },
+        {
+          "command": "bookmarkHub.sideBar.relocateFile",
+          "group": "inline@1",
+          "when": "view == bookmarkHub.bookmarks && viewItem == bookmarkHub.missingBookmark"
+        },
+        {
+          "command": "bookmarkHub.sideBar.removeMissing",
+          "group": "inline@2",
+          "when": "view == bookmarkHub.bookmarks && viewItem == bookmarkHub.missingBookmark"
+        },
+        {
+          "command": "bookmarkHub.sideBar.relocateFile",
+          "group": "1_fix@1",
+          "when": "view == bookmarkHub.bookmarks && viewItem == bookmarkHub.missingBookmark"
+        },
+        {
+          "command": "bookmarkHub.sideBar.removeMissing",
+          "group": "1_fix@2",
+          "when": "view == bookmarkHub.bookmarks && viewItem == bookmarkHub.missingBookmark"
+        },
+        {
+          "command": "bookmarkHub.sideBar.clearFile",
+          "group": "inline@1",
+          "when": "view == bookmarkHub.bookmarks && viewItem == bookmarkHub.file"
+        },
+        {
+          "command": "bookmarkHub.sideBar.clearFile",
+          "group": "2_delete@1",
+          "when": "view == bookmarkHub.bookmarks && viewItem == bookmarkHub.file"
+        },
+        {
+          "command": "bookmarkHub.sideBar.relocateFile",
+          "group": "inline@1",
+          "when": "view == bookmarkHub.bookmarks && viewItem == bookmarkHub.missingFile"
+        },
+        {
+          "command": "bookmarkHub.sideBar.clearFile",
+          "group": "inline@2",
+          "when": "view == bookmarkHub.bookmarks && viewItem == bookmarkHub.missingFile"
+        },
+        {
+          "command": "bookmarkHub.sideBar.relocateFile",
+          "group": "1_fix@1",
+          "when": "view == bookmarkHub.bookmarks && viewItem == bookmarkHub.missingFile"
+        },
+        {
+          "command": "bookmarkHub.sideBar.clearFile",
+          "group": "2_delete@1",
+          "when": "view == bookmarkHub.bookmarks && viewItem == bookmarkHub.missingFile"
+        },
+        {
+          "command": "bookmarkHub.relocateProject",
+          "group": "1_project@1",
+          "when": "view == bookmarkHub.bookmarks && viewItem == bookmarkHub.project"
+        },
+        {
+          "command": "bookmarkHub.sideBar.clearProject",
+          "group": "2_delete@1",
+          "when": "view == bookmarkHub.bookmarks && viewItem == bookmarkHub.project"
+        },
+        {
+          "command": "bookmarkHub.sideBar.openInNewWindow",
+          "group": "inline@1",
+          "when": "view == bookmarkHub.bookmarks && viewItem == bookmarkHub.otherProject"
+        },
+        {
+          "command": "bookmarkHub.sideBar.openInNewWindow",
+          "group": "1_project@1",
+          "when": "view == bookmarkHub.bookmarks && viewItem == bookmarkHub.otherProject"
+        },
+        {
+          "command": "bookmarkHub.relocateProject",
+          "group": "1_project@2",
+          "when": "view == bookmarkHub.bookmarks && viewItem == bookmarkHub.otherProject"
+        },
+        {
+          "command": "bookmarkHub.sideBar.clearProject",
+          "group": "2_delete@1",
+          "when": "view == bookmarkHub.bookmarks && viewItem == bookmarkHub.otherProject"
+        }
+      ]
+    },
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "bookmarkHub",
+          "title": "Bookmark Hub",
+          "icon": "$(bookmark)"
+        }
+      ]
+    },
+    "views": {
+      "bookmarkHub": [
+        {
+          "id": "bookmarkHub.bookmarks",
+          "name": "Bookmarks"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "bookmarkHub.bookmarks",
+        "when": "workbenchState == empty && !config.bookmarkHub.sideBar.hideWelcome",
+        "contents": "Open a folder to keep bookmarks in it.\n[Open Folder](command:vscode.openFolder)"
+      },
+      {
+        "view": "bookmarkHub.bookmarks",
+        "when": "workbenchState != empty && bookmarkHub.referenceFileFound && !config.bookmarkHub.sideBar.hideWelcome",
+        "contents": "This workspace has bookmarks saved by the Bookmarks extension.\n[Import Them](command:bookmarkHub.importFromBookmarks)"
+      },
+      {
+        "view": "bookmarkHub.bookmarks",
+        "when": "workbenchState != empty && !editorIsOpen && !config.bookmarkHub.sideBar.hideWelcome",
+        "contents": "No bookmarks yet. Open a file, put the cursor on a line and run Bookmarks: Toggle.\n[Open File](command:workbench.action.quickOpen)"
+      },
+      {
+        "view": "bookmarkHub.bookmarks",
+        "when": "workbenchState != empty && editorIsOpen && !config.bookmarkHub.sideBar.hideWelcome",
+        "contents": "No bookmarks yet. Put the cursor on a line and add one.\n[Toggle Bookmark](command:bookmarkHub.toggle)"
+      }
+    ],
+    "colors": [
+      {
+        "id": "bookmarkHub.lineBackground",
+        "description": "Background of a bookmarked line.",
+        "defaults": {
+          "dark": "#00000000",
+          "light": "#00000000",
+          "highContrast": "#00000000"
+        }
+      },
+      {
+        "id": "bookmarkHub.lineBorder",
+        "description": "Border around a bookmarked line.",
+        "defaults": {
+          "dark": "#00000000",
+          "light": "#00000000",
+          "highContrast": "#00000000"
+        }
+      },
+      {
+        "id": "bookmarkHub.overviewRuler",
+        "description": "Overview ruler mark of a bookmark with the default color.",
+        "defaults": {
+          "dark": "#157EFB88",
+          "light": "#157EFB88",
+          "highContrast": "#157EFB88"
+        }
+      },
+      {
+        "id": "bookmarkHub.labelForeground",
+        "description": "Text of a bookmark label shown after the end of its line.",
+        "defaults": {
+          "dark": "editorCodeLens.foreground",
+          "light": "editorCodeLens.foreground",
+          "highContrast": "editorCodeLens.foreground"
+        }
+      }
+    ],
+    "configuration": {
+      "title": "Bookmark Hub",
+      "properties": {
+        "bookmarkHub.storage.mode": {
+          "type": "string",
+          "enum": [
+            "project",
+            "folder"
+          ],
+          "enumDescriptions": [
+            "Each project keeps its bookmarks in `.vscode/bookmark-hub.json`.",
+            "All projects keep their bookmarks in one folder, set in `#bookmarkHub.storage.folder#`. The side bar can then show the bookmarks of other projects too."
+          ],
+          "default": "project",
+          "markdownDescription": "Where bookmarks are stored. Both modes use one file per project with absolute paths."
+        },
+        "bookmarkHub.storage.folder": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "markdownDescription": "Folder for the `folder` storage mode: an absolute path, `~` allowed. Empty uses a folder in VS Code's storage for this extension. Each project gets a file named `<project>-<hash>.json`."
+        },
+        "bookmarkHub.navigateThroughAllFiles": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Jump to Next and Jump to Previous go on to the other files of the open projects when the current file has no more bookmarks."
+        },
+        "bookmarkHub.wrapNavigation": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Jump to Next and Jump to Previous wrap around at the last and first bookmark."
+        },
+        "bookmarkHub.showNoMoreBookmarksWarning": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Show a message when Jump to Next or Jump to Previous finds no more bookmarks."
+        },
+        "bookmarkHub.keepOnLineDelete": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "When a bookmarked line is deleted, move its bookmark to the next line instead of deleting it."
+        },
+        "bookmarkHub.label.suggestion": {
+          "type": "string",
+          "enum": [
+            "dontUse",
+            "useWhenSelected",
+            "suggestWhenSelected",
+            "suggestWhenSelectedOrLineWhenNoSelected"
+          ],
+          "enumDescriptions": [
+            "Don't suggest a label.",
+            "Use the selected text as the label without asking. Without a selection, ask.",
+            "Suggest the selected text in the label prompt.",
+            "Suggest the selected text, or the text of the line when nothing is selected."
+          ],
+          "default": "dontUse",
+          "markdownDescription": "Where the label of a new labeled bookmark comes from."
+        },
+        "bookmarkHub.multicursor.toggleMode": {
+          "type": "string",
+          "enum": [
+            "allLinesAtOnce",
+            "eachLineIndependently"
+          ],
+          "enumDescriptions": [
+            "If any cursor line has no bookmark, add bookmarks to all cursor lines. If all have one, remove them all.",
+            "Toggle each cursor line on its own."
+          ],
+          "default": "allLinesAtOnce",
+          "markdownDescription": "What Toggle does with several cursors."
+        },
+        "bookmarkHub.revealLocation": {
+          "type": "string",
+          "enum": [
+            "top",
+            "center"
+          ],
+          "enumDescriptions": [
+            "Show the line at the top of the editor.",
+            "Show the line in the center of the editor."
+          ],
+          "default": "center",
+          "markdownDescription": "Where the editor shows a line you jump to."
+        },
+        "bookmarkHub.confirmClear": {
+          "type": "string",
+          "enum": [
+            "never",
+            "always",
+            "commandPalette",
+            "sideBar"
+          ],
+          "enumDescriptions": [
+            "Never ask.",
+            "Always ask.",
+            "Ask when Clear runs from anywhere but the side bar, like the Command Palette or the editor menu.",
+            "Ask when Clear runs from the side bar."
+          ],
+          "default": "never",
+          "markdownDescription": "When Clear and Clear from All Files ask before removing bookmarks."
+        },
+        "bookmarkHub.gutterIconFillColor": {
+          "type": "string",
+          "default": "#157EFB",
+          "markdownDescription": "Fill color of the gutter icon for bookmarks with the `default` color: a CSS color like `#157EFB`."
+        },
+        "bookmarkHub.gutterIconBorderColor": {
+          "type": "string",
+          "default": "#157EFB",
+          "markdownDescription": "Border color of the gutter icon for bookmarks with the `default` color: a CSS color like `#157EFB`."
+        },
+        "bookmarkHub.overviewRulerLane": {
+          "type": "string",
+          "enum": [
+            "none",
+            "left",
+            "center",
+            "right",
+            "full"
+          ],
+          "enumDescriptions": [
+            "Don't mark bookmarks in the overview ruler.",
+            "Mark them in the left lane.",
+            "Mark them in the center lane.",
+            "Mark them in the right lane.",
+            "Mark them across the whole ruler."
+          ],
+          "default": "full",
+          "markdownDescription": "Lane of the overview ruler, next to the scroll bar, where bookmarks are marked."
+        },
+        "bookmarkHub.showCommandsInContextMenu": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Show the Bookmarks submenus in the editor context menu and the editor title menu, and the bookmark commands in the line number context menu."
+        },
+        "bookmarkHub.editor.showLabels": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "Show each bookmark's label as dimmed text after the end of its line."
+        },
+        "bookmarkHub.export.pattern": {
+          "type": "string",
+          "default": "| $file | $line | $column | $label | $content |",
+          "markdownDescription": "One line of the exported Markdown per bookmark. Variables: `$project`, `$file` (relative to its project), `$path` (absolute), `$line` and `$column` (1-based), `$label`, `$content` (the text of the line). A pattern that starts and ends with `|` becomes a table with a header row."
+        },
+        "bookmarkHub.sideBar.expanded": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "Start the side bar with every project and file expanded."
+        },
+        "bookmarkHub.sideBar.countBadge": {
+          "type": "string",
+          "enum": [
+            "all",
+            "files",
+            "off"
+          ],
+          "enumDescriptions": [
+            "Count the bookmarks of the open projects.",
+            "Count the files of the open projects that have bookmarks.",
+            "Show no badge."
+          ],
+          "default": "all",
+          "markdownDescription": "The number on the Bookmark Hub icon in the activity bar."
+        },
+        "bookmarkHub.sideBar.hideWelcome": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "Hide the help text the side bar shows when it has no bookmarks."
+        },
+        "bookmarkHub.sideBar.sort": {
+          "type": "string",
+          "enum": [
+            "line",
+            "label",
+            "created"
+          ],
+          "enumDescriptions": [
+            "By line number.",
+            "By label, then the unlabeled bookmarks by line number.",
+            "By the time the bookmark was created, oldest first."
+          ],
+          "default": "line",
+          "markdownDescription": "Order of the bookmarks inside each file in the side bar."
+        },
+        "bookmarkHub.sideBar.followCursor": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "Select the bookmark of the cursor's line in the side bar as the cursor moves."
+        },
+        "bookmarkHub.sideBar.showOtherProjects": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "In the `folder` storage mode, show the bookmarks of projects that aren't open in this window under Other projects."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run bundle -- --production",
+    "bundle": "node esbuild.js",
+    "compile": "tsc -p . && node esbuild.js",
+    "watch": "tsc -p . --watch",
+    "typecheck": "tsc -p . --noEmit",
+    "lint": "eslint src test",
+    "test:unit": "tsc -p . && mocha \"out/test/unit/**/*.test.js\"",
+    "test:integration": "npm run compile && vscode-test",
+    "test": "npm run test:unit && npm run test:integration",
+    "package": "vsce package"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/mocha": "^10.0.10",
+    "@types/node": "^20.19.0",
+    "@types/vscode": "~1.81.0",
+    "@vscode/test-cli": "^0.0.15",
+    "@vscode/test-electron": "^3.1.0",
+    "@vscode/vsce": "^4.1.1",
+    "esbuild": "^0.28.2",
+    "eslint": "^10.16.0",
+    "mocha": "^11.7.6",
+    "typescript": "~5.9.3",
+    "typescript-eslint": "^8.74.0"
+  }
+}
