@@ -9,7 +9,7 @@ import type { SideBarParts } from './parts';
 export interface RevealEnv {
   readonly store: BookmarkStore;
   readonly parts: SideBarParts;
-  readonly view: TreeView<SideBarNode>;
+  readonly view: Pick<TreeView<SideBarNode>, 'visible' | 'reveal'>;
   readonly log: Log;
 }
 

@@ -303,7 +303,7 @@ describe('side bar Relocate onto lines that already have a bookmark', () => {
     assert.deepEqual(side.ui.info.calls, []);
   });
 
-  it('moves a bookmark onto a line that only another project has a bookmark on', async () => {
+  it('keeps a bookmark where it was when only another project has a bookmark on the new line', async () => {
     const alpha = folderRoot('alpha');
     const beta = folderRoot('beta');
     const oldPath = fixtures.missing('collide-beta.ts');
@@ -312,8 +312,8 @@ describe('side bar Relocate onto lines that already have a bookmark', () => {
 
     await relocateFileRow(side, oldPath);
 
-    assert.equal(side.store.get(keyOf(moved))?.path, fixtures.relocated());
-    assert.deepEqual(side.ui.info.calls, []);
+    assert.equal(side.store.get(keyOf(moved))?.path, oldPath);
+    assert.deepEqual(side.ui.info.calls, [['1 bookmark stayed where it was: its line already has one.']]);
   });
 
   it('skips the taken lines when run from a missing bookmark row too', async () => {

@@ -133,8 +133,10 @@ export function createActions(context: ActionsContext): SideBarActions {
       if (picked === undefined) {
         return;
       }
-      // A line holds one bookmark per project, so a bookmark whose line in the new file is taken stays where it is.
-      const taken = new Set(fileBookmarks(context, projectRoot, picked.fsPath, row.open).map((bookmark) => bookmark.line));
+      // A line of a file holds one bookmark, whatever project holds it, so a bookmark whose line in the new file is
+      // taken stays where it is. Open projects share one view of a file; an other project knows only its own bookmarks.
+      const takenIn = row.open ? store.bookmarksIn(picked.fsPath) : fileBookmarks(context, projectRoot, picked.fsPath, false);
+      const taken = new Set(takenIn.map((bookmark) => bookmark.line));
       const moved: Bookmark[] = [];
       let skipped = 0;
       for (const bookmark of fileBookmarks(context, projectRoot, oldPath, row.open)) {
