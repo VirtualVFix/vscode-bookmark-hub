@@ -21,10 +21,20 @@ export function registerSideBarCommands(env: CommandsEnv): Disposable[] {
   const isOpen = (root: string): boolean => store.openProjects().some((project) => project.root === root);
 
   // The actions want nodes. The argument may be a node or only the target fields, so make a node from the fields.
-  const bookmarkRow = (arg: unknown): BookmarkNode | undefined =>
-    isBookmarkTarget(arg) ? { kind: 'bookmark', id: bookmarkNodeId(arg.bookmark, isOpen(arg.bookmark.projectRoot), 0), bookmark: arg.bookmark, open: isOpen(arg.bookmark.projectRoot) } : undefined;
-  const fileRow = (arg: unknown): FileNode | undefined =>
-    isFileTarget(arg) ? { kind: 'file', id: fileNodeId(arg.projectRoot, arg.path, isOpen(arg.projectRoot), 0), projectRoot: arg.projectRoot, path: arg.path, open: isOpen(arg.projectRoot) } : undefined;
+  const bookmarkRow = (arg: unknown): BookmarkNode | undefined => {
+    if (!isBookmarkTarget(arg)) {
+      return undefined;
+    }
+    const open = isOpen(arg.bookmark.projectRoot);
+    return { kind: 'bookmark', id: bookmarkNodeId(arg.bookmark, open, 0), bookmark: arg.bookmark, open };
+  };
+  const fileRow = (arg: unknown): FileNode | undefined => {
+    if (!isFileTarget(arg)) {
+      return undefined;
+    }
+    const open = isOpen(arg.projectRoot);
+    return { kind: 'file', id: fileNodeId(arg.projectRoot, arg.path, open, 0), projectRoot: arg.projectRoot, path: arg.path, open };
+  };
   const projectRow = (arg: unknown): ProjectNode | undefined =>
     isProjectTarget(arg) ? { kind: 'project', id: projectNodeId(arg.project.root, arg.open, 0), project: arg.project, open: arg.open } : undefined;
 

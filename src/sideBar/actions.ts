@@ -135,18 +135,18 @@ export function createActions(context: ActionsContext): SideBarActions {
       }
       // A line holds one bookmark per project, so a bookmark whose line in the new file is taken stays where it is.
       const taken = new Set(fileBookmarks(context, projectRoot, picked.fsPath, row.open).map((bookmark) => bookmark.line));
-      const updates: Parameters<BookmarkStore['update']>[0][number][] = [];
+      const moved: Bookmark[] = [];
       let skipped = 0;
       for (const bookmark of fileBookmarks(context, projectRoot, oldPath, row.open)) {
         if (taken.has(bookmark.line)) {
           skipped += 1;
         } else {
           taken.add(bookmark.line);
-          updates.push({ key: keyOf(bookmark), patch: { path: picked.fsPath } });
+          moved.push(bookmark);
         }
       }
-      if (updates.length > 0) {
-        store.update(updates);
+      if (moved.length > 0) {
+        store.update(moved.map((bookmark) => ({ key: keyOf(bookmark), patch: { path: picked.fsPath } })));
       }
       context.missing.forget([oldPath, picked.fsPath]);
       if (skipped > 0) {

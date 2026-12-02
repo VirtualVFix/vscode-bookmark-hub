@@ -4,18 +4,18 @@ import { commands, EventEmitter, workspace, type Disposable, type Event, type Me
 import { CONTEXT_KEYS, STATE_KEYS } from '../constants';
 import type { BookmarkStore, Log } from '../contracts';
 import { badgeFor, type BadgeData } from '../core/sideBar/badge';
+import { errorText } from '../core/sideBar/errorText';
 import type { BookmarkNode, FileNode, ProjectNode, SideBarNode } from '../core/sideBar/nodes';
 import { filterMessage } from '../core/sideBar/rows';
+import { RefreshQueue } from '../core/sideBar/refreshQueue';
 import { adoptNodes, buildTree, changedNodes, type RefreshTargets, type TreeModel } from '../core/sideBar/tree';
 import type { BookmarkKey } from '../model';
 import { affectsSettings, readSettings } from '../shared/settings';
 import { createActions } from './actions';
 import { createDefaultUi } from './defaultUi';
-import { errorText } from '../core/sideBar/errorText';
 import { MissingFiles } from './missing';
 import { OtherProjects } from './otherProjects';
 import { createProvider, snapshotRows } from './provider';
-import { RefreshQueue } from '../core/sideBar/refreshQueue';
 import { RowIcons } from './rowIcons';
 import type { SideBarUi } from './ui';
 
@@ -106,11 +106,6 @@ export interface SideBarDeps {
   readonly setContext?: (key: string, value: unknown) => Thenable<unknown>;
 }
 
-/** The rows to refresh going from `current` to `fresh`: every row for a full refresh, else the rows that differ. */
-function refreshTargets(current: TreeModel, fresh: TreeModel, full: boolean): RefreshTargets {
-  return full ? 'all' : changedNodes(current, fresh);
-}
-
 /** Builds a side bar on `store`. Disposing it removes its listeners and timers. */
 export function createSideBarParts(store: BookmarkStore, deps: SideBarDeps): SideBarParts {
   const { globalState, log } = deps;
@@ -176,7 +171,7 @@ export function createSideBarParts(store: BookmarkStore, deps: SideBarDeps): Sid
       { viewAsList, sort: settings.sideBarSort, filter, epoch },
     );
     // The diff first: adopting reuses the old node objects and updates them in place.
-    const targets = refreshTargets(model, fresh, full || iconsChanged);
+    const targets: RefreshTargets = full || iconsChanged ? 'all' : changedNodes(model, fresh);
     model = adoptNodes(model, fresh);
     if (disposed) {
       return;
