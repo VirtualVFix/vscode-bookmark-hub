@@ -22,12 +22,15 @@ export function tildify(path: string, home: string, separator: string = nodePath
   return path === home ? '~' : `~${separator}${path.slice(home.endsWith(separator) ? home.length : home.length + 1)}`;
 }
 
-/** What a bookmark row shows: its label, else its line text, else "Line N" (1-based). */
+/** What a bookmark row shows for an unlabeled bookmark on a blank line. */
+const BLANK_LINE_LABEL = 'Blank line';
+
+/** What a bookmark row shows: its label, else its line text, else "Blank line". */
 export function bookmarkRowLabel(bookmark: Bookmark): string {
   if (bookmark.label !== undefined && bookmark.label !== '') {
     return bookmark.label;
   }
-  return bookmark.lineText !== '' ? bookmark.lineText : `Line ${bookmark.line + 1}`;
+  return bookmark.lineText !== '' ? bookmark.lineText : BLANK_LINE_LABEL;
 }
 
 /** `line:column`, both 1-based, like `12:5`. */

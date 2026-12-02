@@ -44,13 +44,15 @@ export function fileNotFound(path: string): string {
   return `File not found: ${path}`;
 }
 
-/** The Clear question for one file. */
-export function clearFileQuestion(fileName: string): string {
-  return `Clear all bookmarks in ${fileName}?`;
+/** The Clear question for one file, counting the bookmarks it clears. */
+export function clearFileQuestion(count: number, fileName: string): string {
+  return `Clear ${count} ${count === 1 ? 'bookmark' : 'bookmarks'} in ${fileName}?`;
 }
 
-/** The Clear from All Files question. */
-export const CLEAR_ALL_QUESTION = 'Clear all bookmarks in all files?';
+/** The Clear from All Files question, counting the bookmarks it clears. */
+export function clearAllQuestion(count: number): string {
+  return `Clear ${count} ${count === 1 ? 'bookmark' : 'bookmarks'} in the open projects?`;
+}
 
 /** Edit Label and Set Color with no bookmark on the cursor lines. */
 export const NO_BOOKMARK_ON_LINE = 'There is no bookmark on this line.';

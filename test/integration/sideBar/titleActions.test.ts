@@ -3,6 +3,7 @@
 import * as assert from 'node:assert/strict';
 import { commands, Selection, Uri, window, workspace, type TextEditor } from 'vscode';
 import { COMMANDS } from '../../../src/constants';
+import { ADD_NO_EDITOR, ADD_NOT_A_FILE } from '../../../src/sideBar/actions';
 import { keyOf } from '../../../src/model';
 import { fakeBookmark, fakeSideBar } from './fakeStore';
 import {
@@ -20,7 +21,8 @@ import {
 
 /** What Add Bookmark says in each case, from the plan. */
 const ADD_MESSAGES = {
-  noEditor: 'Open a file to add a bookmark.',
+  noEditor: ADD_NO_EDITOR,
+  notAFile: ADD_NOT_A_FILE,
   lineTaken: 'This line already has a bookmark.',
 };
 
@@ -106,7 +108,7 @@ describe('side bar Add Bookmark', () => {
     await hooks.settled();
 
     assert.equal(store.openBookmarks().length, before);
-    assert.deepEqual(info.calls, [[ADD_MESSAGES.noEditor]]);
+    assert.deepEqual(info.calls, [[ADD_MESSAGES.notAFile]]);
   });
 });
 

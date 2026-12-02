@@ -15,7 +15,7 @@ export const askWithModal: AskToClear = async (message) => (await window.showWar
 
 /**
  * Whether a Clear run from `source` may go ahead: true at once when the setting doesn't ask for this source,
- * else the user's answer to `message`, like "Clear all bookmarks in main.ts?".
+ * else the user's answer to `message`, like "Clear 3 bookmarks in main.ts?".
  */
 export async function confirmClear(source: ClearSource, message: string, ask: AskToClear = askWithModal): Promise<boolean> {
   if (!needsConfirmation(readSettings().confirmClear, source)) {

@@ -613,7 +613,7 @@
       {
         "view": "bookmarkHub.bookmarks",
         "when": "workbenchState == empty && !config.bookmarkHub.sideBar.hideWelcome",
-        "contents": "Open a folder to keep bookmarks in it.\n[Open Folder](command:vscode.openFolder)"
+        "contents": "Open a folder to keep bookmarks.\n[Open Folder](command:vscode.openFolder)"
       },
       {
         "view": "bookmarkHub.bookmarks",
