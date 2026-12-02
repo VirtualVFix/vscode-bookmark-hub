@@ -239,7 +239,7 @@
         "command": "bookmarkHub.sideBar.relocateFile",
         "title": "Relocate...",
         "category": "Bookmarks",
-        "icon": "$(go-to-file)"
+        "icon": "$(folder-opened)"
       },
       {
         "command": "bookmarkHub.sideBar.removeMissing",
@@ -604,7 +604,8 @@
       "bookmarkHub": [
         {
           "id": "bookmarkHub.bookmarks",
-          "name": "Bookmarks"
+          "name": "Bookmarks",
+          "icon": "$(bookmark)"
         }
       ]
     },
@@ -622,12 +623,12 @@
       {
         "view": "bookmarkHub.bookmarks",
         "when": "workbenchState != empty && !editorIsOpen && !config.bookmarkHub.sideBar.hideWelcome",
-        "contents": "No bookmarks yet. Open a file, put the cursor on a line and run Bookmarks: Toggle.\n[Open File](command:workbench.action.quickOpen)"
+        "contents": "No bookmarks yet. Open a file, put the cursor on a line and run Bookmarks: Toggle.\n[Go to File](command:workbench.action.quickOpen)"
       },
       {
         "view": "bookmarkHub.bookmarks",
         "when": "workbenchState != empty && editorIsOpen && !config.bookmarkHub.sideBar.hideWelcome",
-        "contents": "No bookmarks yet. Put the cursor on a line and add one.\n[Toggle Bookmark](command:bookmarkHub.toggle)"
+        "contents": "No bookmarks yet. Put the cursor on a line and add one.\n[Add Bookmark](command:bookmarkHub.sideBar.add)"
       }
     ],
     "colors": [
