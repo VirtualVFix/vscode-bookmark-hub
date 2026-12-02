@@ -428,7 +428,7 @@
         },
         {
           "command": "bookmarkHub.selectLines",
-          "group": "1_list@3"
+          "group": "2_select@1"
         }
       ],
       "view/title": [
@@ -647,7 +647,8 @@
         "defaults": {
           "dark": "#00000000",
           "light": "#00000000",
-          "highContrast": "#00000000"
+          "highContrast": "contrastActiveBorder",
+          "highContrastLight": "contrastActiveBorder"
         }
       },
       {
