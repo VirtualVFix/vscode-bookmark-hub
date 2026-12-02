@@ -1,10 +1,39 @@
-// Section A's entry point. Stub: an in-memory store until the storage section replaces it with the real one.
+// Section A's entry point: the file system adapter, the store, and the two storage commands.
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import type { ActivateStorage } from '../contracts';
-import { MemoryBookmarkStore } from './memoryStore';
+import { readSettings } from '../shared/settings';
+import { registerImportCommand } from './importCommand';
+import { registerRelocateCommand } from './relocateCommand';
+import { FileBookmarkStore } from './store';
+import type { StorageTestHooks } from './testHooks';
+import { createVscodeUi, type StorageUi } from './ui';
+import { createVscodeFileSystem } from './vscodeFileSystem';
 
 /** Creates the bookmark store for this window and registers the storage commands. */
-export const activateStorage: ActivateStorage = (context) => {
-  const store = new MemoryBookmarkStore();
-  context.subscriptions.push(store);
-  return { store };
+export const activateStorage: ActivateStorage = (context, log) => {
+  const fs = createVscodeFileSystem();
+  // One mutable object for the store, the commands and the test hooks, so a test can replace a member and all of them see it.
+  const ui: StorageUi = createVscodeUi();
+  const store = new FileBookmarkStore({
+    fs,
+    log,
+    ui,
+    defaultFolder: join(context.globalStorageUri.fsPath, 'projects'),
+    home: homedir(),
+    settings: readSettings,
+  });
+  context.subscriptions.push(
+    store,
+    registerImportCommand({ store, fs, ui, log }),
+    registerRelocateCommand({ store, ui, log }),
+  );
+  const testHooks: StorageTestHooks = {
+    ui,
+    storageFolder: () => store.storageFolder,
+    storageFile: (root) => store.storageFileOf(root),
+    settled: () => store.settled(),
+    dropWatcherEvents: (drop) => store.dropWatcherEvents(drop),
+  };
+  return { store, testHooks };
 };
