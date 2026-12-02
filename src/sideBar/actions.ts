@@ -129,7 +129,7 @@ export function createActions(context: ActionsContext): SideBarActions {
     async relocateFile(row: FileNode | BookmarkNode) {
       const projectRoot = row.kind === 'file' ? row.projectRoot : row.bookmark.projectRoot;
       const oldPath = row.kind === 'file' ? row.path : row.bookmark.path;
-      const picked = await context.ui.pickFile(Uri.file(projectRoot));
+      const picked = await context.ui.pickFile(Uri.file(projectRoot), `Relocate ${nodePath.basename(oldPath)}`);
       if (picked === undefined) {
         return;
       }

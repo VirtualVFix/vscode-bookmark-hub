@@ -43,6 +43,15 @@ describe('side bar rows on the real store', () => {
     assert.equal(row.item.collapsibleState ?? TreeItemCollapsibleState.None, TreeItemCollapsibleState.None);
   });
 
+  it('gives screen readers the label, position and file name of a bookmark row', async () => {
+    const { store, hooks } = await sideBarFixture();
+    const bookmark = addBookmark(store, cleanup, { path: fixtures.sample(), line: 3, column: 0, label: 'Greeting', lineText: 'export function greet(name: string): string {' });
+    await hooks.settled();
+
+    const row = requireBookmarkRow(await hooks.rows(), keyOf(bookmark));
+    assert.equal(row.item.accessibilityInformation?.label, 'Greeting, line 4, column 1, sample.ts');
+  });
+
   it('labels an unlabeled bookmark row with its line text', async () => {
     const { store, hooks } = await sideBarFixture();
     const bookmark = addBookmark(store, cleanup, { path: fixtures.sample(), line: 1, column: 0, lineText: 'export const firstValue = 1;' });

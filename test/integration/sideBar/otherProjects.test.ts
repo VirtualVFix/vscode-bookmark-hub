@@ -1,9 +1,11 @@
 // Tree shapes the real store can't show yet, on a fake store: one open project, and the "Open projects" and
 // "Other projects" groups with other projects read only when their group is expanded.
 import * as assert from 'node:assert/strict';
+import * as os from 'node:os';
 import { TreeItemCollapsibleState, type TreeItem } from 'vscode';
 import { STATE_KEYS, TREE_ITEM_CONTEXT } from '../../../src/constants';
 import type { SideBarNode } from '../../../src/core/sideBar/nodes';
+import { tildify } from '../../../src/core/sideBar/rows';
 import { keyOf, type Bookmark, type ProjectBookmarks, type StorageMode } from '../../../src/model';
 import type { SideBarParts } from '../../../src/sideBar/parts';
 import { fakeBookmark, fakeSideBar, MemoryMemento, type FakeSideBar } from './fakeStore';
@@ -170,6 +172,17 @@ describe('side bar Other projects', () => {
     );
   });
 
+  it('gives each group a tooltip that says what it holds', async () => {
+    const side = await withOthers();
+
+    const roots = await childrenOf(side.parts);
+    const items = await Promise.all(roots.map((node) => itemOf(side.parts, node)));
+    assert.deepEqual(
+      items.map((item) => item.tooltip),
+      ['Folders open in this window', "Projects in the storage folder that aren't open in this window"],
+    );
+  });
+
   it('keeps the Other projects group collapsed with sideBar.expanded on', async () => {
     await setSetting(cleanup, 'sideBar.expanded', true);
     const side = await withOthers();
@@ -225,7 +238,8 @@ describe('side bar Other projects', () => {
     const item = await itemOf(side.parts, project);
     assert.equal(labelText(item), 'zeta');
     assert.equal(item.contextValue, TREE_ITEM_CONTEXT.otherProject);
-    assert.equal(item.description, otherRoot());
+    assert.equal(item.description, tildify(otherRoot(), process.platform === 'win32' ? '' : os.homedir()), 'the root, from ~ outside Windows');
+    assert.equal(item.tooltip, otherRoot(), 'the full root');
   });
 
   it('shows the files and bookmarks of an other project under its row', async () => {

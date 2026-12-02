@@ -6,8 +6,8 @@ import type { AskToClear } from '../shared/confirm';
 export interface SideBarUi {
   /** The Search input box, prefilled with `current`. Undefined on Escape. */
   askSearch(current: string): Thenable<string | undefined>;
-  /** The Relocate file picker, starting in `defaultUri` (the project root). Undefined on Escape. */
-  pickFile(defaultUri: Uri): Thenable<Uri | undefined>;
+  /** The Relocate file picker, starting in `defaultUri` (the project root), with `title` where the OS shows one. Undefined on Escape. */
+  pickFile(defaultUri: Uri, title: string): Thenable<Uri | undefined>;
   /** The Clear question, passed to `confirmClear('sideBar', ...)`. */
   askToClear: AskToClear;
   /** Opens a folder in a new window (`vscode.openFolder` with `forceNewWindow`). */

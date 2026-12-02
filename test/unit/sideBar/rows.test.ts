@@ -1,6 +1,19 @@
 // Texts of side bar rows, the view message and the Clear question.
 import * as assert from 'node:assert/strict';
-import { bookmarkDescription, bookmarkRowLabel, bookmarkTooltip, clearQuestion, fileRowText, filterMessage, positionText, relocateSkippedText } from '../../../src/core/sideBar/rows';
+import {
+  bookmarkAriaLabel,
+  bookmarkDescription,
+  bookmarkRowLabel,
+  bookmarkTooltip,
+  clearQuestion,
+  fileAriaLabel,
+  fileRowText,
+  filterMessage,
+  groupRowText,
+  positionText,
+  relocateSkippedText,
+  tildify,
+} from '../../../src/core/sideBar/rows';
 import { mark, project } from './helpers';
 
 const alpha = project('alpha');
@@ -115,11 +128,67 @@ describe('clearQuestion', () => {
 });
 
 describe('relocateSkippedText', () => {
-  it('says one bookmark stayed where it was', () => {
-    assert.equal(relocateSkippedText(1), '1 bookmark stayed where it was: its line already has one.');
+  it('says one bookmark was not moved', () => {
+    assert.equal(relocateSkippedText(1), '1 bookmark was not moved: its line in the new file already has a bookmark.');
   });
 
-  it('says how many bookmarks stayed where they were', () => {
-    assert.equal(relocateSkippedText(3), '3 bookmarks stayed where they were: their lines already have one.');
+  it('says how many bookmarks were not moved', () => {
+    assert.equal(relocateSkippedText(3), '3 bookmarks were not moved: their lines in the new file already have bookmarks.');
+  });
+});
+
+describe('groupRowText', () => {
+  it('names the open projects group and says what it holds', () => {
+    assert.deepEqual(groupRowText('open'), { label: 'Open projects', tooltip: 'Folders open in this window' });
+  });
+
+  it('names the other projects group and says what it holds', () => {
+    assert.deepEqual(groupRowText('other'), { label: 'Other projects', tooltip: "Projects in the storage folder that aren't open in this window" });
+  });
+});
+
+describe('tildify', () => {
+  it('shows a path inside the home folder from ~', () => {
+    assert.equal(tildify('/home/me/projects/alpha', '/home/me', '/'), '~/projects/alpha');
+  });
+
+  it('shows the home folder itself as ~', () => {
+    assert.equal(tildify('/home/me', '/home/me', '/'), '~');
+  });
+
+  it('keeps a path outside the home folder', () => {
+    assert.equal(tildify('/srv/alpha', '/home/me', '/'), '/srv/alpha');
+  });
+
+  it('keeps a sibling folder that starts with the home folder name', () => {
+    assert.equal(tildify('/home/me2/alpha', '/home/me', '/'), '/home/me2/alpha');
+  });
+
+  it('keeps every path when there is no home folder to shorten', () => {
+    assert.equal(tildify('/home/me/alpha', '', '/'), '/home/me/alpha');
+  });
+});
+
+describe('bookmarkAriaLabel', () => {
+  it('reads the row label, the 1-based position and the file name', () => {
+    assert.equal(bookmarkAriaLabel(labeled, false), 'Parse config, line 12, column 5, main.ts');
+  });
+
+  it('says when the file is not found', () => {
+    assert.equal(bookmarkAriaLabel(labeled, true), 'Parse config, line 12, column 5, main.ts, file not found');
+  });
+});
+
+describe('fileAriaLabel', () => {
+  it('reads the file name and its folder', () => {
+    assert.equal(fileAriaLabel({ label: 'main.ts', description: 'src' }, false), 'main.ts, src');
+  });
+
+  it('reads only the file name at the project root', () => {
+    assert.equal(fileAriaLabel({ label: 'README.md', description: '' }, false), 'README.md');
+  });
+
+  it('says when the file is not found', () => {
+    assert.equal(fileAriaLabel({ label: 'main.ts', description: 'src' }, true), 'main.ts, src, file not found');
   });
 });

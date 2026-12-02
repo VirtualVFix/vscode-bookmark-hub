@@ -46,6 +46,17 @@ describe('side bar missing files', () => {
     assert.equal(row.item.command, undefined, 'a missing bookmark row opens nothing on a click');
   });
 
+  it('tells screen readers that the file of a missing row is not found', async () => {
+    const { store, hooks } = await sideBarFixture();
+    const bookmark = addBookmark(store, cleanup, { path: fixtures.missing(), line: 2, column: 0, lineText: 'gone' });
+    await hooks.settled();
+
+    const rows = await hooks.rows();
+    const name = nodePath.basename(fixtures.missing());
+    assert.match(requireFileRow(rows, folderRoot('alpha'), fixtures.missing()).item.accessibilityInformation?.label ?? '', /^.+, file not found$/);
+    assert.equal(requireBookmarkRow(rows, keyOf(bookmark)).item.accessibilityInformation?.label, `gone, line 3, column 1, ${name}, file not found`);
+  });
+
   it('keeps rows of files that exist normal', async () => {
     const { store, hooks } = await sideBarFixture();
     const bookmark = addBookmark(store, cleanup, { path: fixtures.sample(), line: 3, column: 0, lineText: 'export function greet(name: string): string {' });
@@ -61,7 +72,7 @@ describe('side bar missing files', () => {
     const first = addBookmark(store, cleanup, { path: fixtures.missing('old.ts'), line: 0, column: 0, lineText: 'one' });
     const second = addBookmark(store, cleanup, { path: fixtures.missing('old.ts'), line: 1, column: 0, lineText: 'two' });
     await hooks.settled();
-    const pick = recorder<[Uri], Thenable<Uri | undefined>>(async () => Uri.file(fixtures.relocated()));
+    const pick = recorder<[Uri, string], Thenable<Uri | undefined>>(async () => Uri.file(fixtures.relocated()));
     stubUi(cleanup, hooks.ui, { pickFile: pick.fn });
 
     const missing = requireFileRow(await hooks.rows(), folderRoot('alpha'), fixtures.missing('old.ts'));
@@ -70,6 +81,7 @@ describe('side bar missing files', () => {
 
     assert.equal(pick.calls.length, 1);
     assert.equal(pick.calls[0]?.[0].fsPath, folderRoot('alpha'), 'the picker starts at the project root');
+    assert.equal(pick.calls[0]?.[1], 'Relocate old.ts', 'the picker title names the file');
     assert.equal(store.get(keyOf(first))?.path, fixtures.relocated());
     assert.equal(store.get(keyOf(second))?.path, fixtures.relocated());
     const rows = await hooks.rows();
@@ -236,7 +248,7 @@ describe('side bar Relocate onto lines that already have a bookmark', () => {
     assert.deepEqual(side.store.get(keyOf(taken)), taken);
   });
 
-  it('says that one bookmark stayed where it was', async () => {
+  it('says that one bookmark was not moved', async () => {
     const alpha = folderRoot('alpha');
     const oldPath = fixtures.missing('collide-one.ts');
     const side = await sideBarWith([
@@ -247,10 +259,10 @@ describe('side bar Relocate onto lines that already have a bookmark', () => {
 
     await relocateFileRow(side, oldPath);
 
-    assert.deepEqual(side.ui.info.calls, [['1 bookmark stayed where it was: its line already has one.']]);
+    assert.deepEqual(side.ui.info.calls, [['1 bookmark was not moved: its line in the new file already has a bookmark.']]);
   });
 
-  it('says how many bookmarks stayed where they were', async () => {
+  it('says how many bookmarks were not moved', async () => {
     const alpha = folderRoot('alpha');
     const oldPath = fixtures.missing('collide-two.ts');
     const moved = fakeBookmark({ projectRoot: alpha, path: oldPath, line: 0 });
@@ -264,7 +276,7 @@ describe('side bar Relocate onto lines that already have a bookmark', () => {
 
     await relocateFileRow(side, oldPath);
 
-    assert.deepEqual(side.ui.info.calls, [['2 bookmarks stayed where they were: their lines already have one.']]);
+    assert.deepEqual(side.ui.info.calls, [['2 bookmarks were not moved: their lines in the new file already have bookmarks.']]);
     assert.equal(side.store.get(keyOf(moved))?.path, fixtures.relocated());
   });
 
@@ -290,7 +302,7 @@ describe('side bar Relocate onto lines that already have a bookmark', () => {
     await relocateFileRow(side, oldPath);
 
     assert.equal(side.store.get(keyOf(blocked))?.path, oldPath);
-    assert.deepEqual(side.ui.info.calls, [['1 bookmark stayed where it was: its line already has one.']]);
+    assert.deepEqual(side.ui.info.calls, [['1 bookmark was not moved: its line in the new file already has a bookmark.']]);
   });
 
   it('shows no message when no line has a bookmark', async () => {
@@ -313,7 +325,7 @@ describe('side bar Relocate onto lines that already have a bookmark', () => {
     await relocateFileRow(side, oldPath);
 
     assert.equal(side.store.get(keyOf(moved))?.path, oldPath);
-    assert.deepEqual(side.ui.info.calls, [['1 bookmark stayed where it was: its line already has one.']]);
+    assert.deepEqual(side.ui.info.calls, [['1 bookmark was not moved: its line in the new file already has a bookmark.']]);
   });
 
   it('skips the taken lines when run from a missing bookmark row too', async () => {
@@ -330,7 +342,7 @@ describe('side bar Relocate onto lines that already have a bookmark', () => {
 
     assert.equal(side.store.get(keyOf(free))?.path, fixtures.relocated());
     assert.equal(side.store.get(keyOf(blocked))?.path, oldPath);
-    assert.deepEqual(side.ui.info.calls, [['1 bookmark stayed where it was: its line already has one.']]);
+    assert.deepEqual(side.ui.info.calls, [['1 bookmark was not moved: its line in the new file already has a bookmark.']]);
   });
 
   it('skips the taken lines on the real store', async () => {
@@ -350,6 +362,6 @@ describe('side bar Relocate onto lines that already have a bookmark', () => {
     assert.equal(store.get(keyOf(free))?.path, fixtures.relocated());
     assert.equal(store.get(keyOf(blocked))?.path, oldPath);
     assert.equal(store.get(keyOf(taken))?.path, fixtures.relocated());
-    assert.deepEqual(info.calls, [['1 bookmark stayed where it was: its line already has one.']]);
+    assert.deepEqual(info.calls, [['1 bookmark was not moved: its line in the new file already has a bookmark.']]);
   });
 });

@@ -9,11 +9,12 @@ export function createDefaultUi(): SideBarUi {
     askSearch: (current) =>
       window.showInputBox({
         title: 'Search Bookmarks',
-        prompt: 'Show bookmarks whose label, file name or line text contains this text.',
+        placeHolder: 'Label, file name or line text',
+        prompt: 'Leave empty to show all bookmarks',
         value: current,
       }),
-    pickFile: async (defaultUri) => {
-      const picked = await window.showOpenDialog({ canSelectFiles: true, canSelectFolders: false, canSelectMany: false, defaultUri, openLabel: 'Relocate' });
+    pickFile: async (defaultUri, title) => {
+      const picked = await window.showOpenDialog({ canSelectFiles: true, canSelectFolders: false, canSelectMany: false, defaultUri, openLabel: 'Relocate', title });
       return picked?.[0];
     },
     askToClear: askWithModal,

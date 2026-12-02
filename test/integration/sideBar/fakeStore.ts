@@ -235,7 +235,7 @@ export interface FakeUi {
   readonly askToClear: Recorder<[string], Promise<boolean>>;
   readonly openFolderInNewWindow: Recorder<[Uri], Thenable<unknown>>;
   readonly openSettings: Recorder<[string], Thenable<unknown>>;
-  readonly pickFile: Recorder<[Uri], Thenable<Uri | undefined>>;
+  readonly pickFile: Recorder<[Uri, string], Thenable<Uri | undefined>>;
   readonly info: Recorder<[string], void>;
 }
 
@@ -258,7 +258,7 @@ export function fakeSideBar(cleanup: Cleanup, init: FakeStoreInit, globalState =
     askToClear: recorder<[string], Promise<boolean>>(async () => true),
     openFolderInNewWindow: recorder<[Uri], Thenable<unknown>>(async () => undefined),
     openSettings: recorder<[string], Thenable<unknown>>(async () => undefined),
-    pickFile: recorder<[Uri], Thenable<Uri | undefined>>(async () => undefined),
+    pickFile: recorder<[Uri, string], Thenable<Uri | undefined>>(async () => undefined),
     info: recorder<[string], void>(() => undefined),
   };
   const seams: SideBarUi = {
