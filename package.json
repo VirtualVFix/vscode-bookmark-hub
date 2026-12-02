@@ -6,6 +6,7 @@
   "publisher": "virtualvfix",
   "author": "Mr.ToxFox",
   "license": "MIT",
+  "icon": "images/icon.png",
   "repository": {
     "type": "git",
     "url": "https://github.com/VirtualVFix/vscode-bookmark-hub"
