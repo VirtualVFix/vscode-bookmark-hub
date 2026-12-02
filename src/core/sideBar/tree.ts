@@ -222,8 +222,8 @@ function sameIds(a: readonly SideBarNode[], b: readonly SideBarNode[]): boolean 
   return a.length === b.length && a.every((node, index) => node.id === b[index]?.id);
 }
 
-/** Whether two child lists differ. Undefined (unknown children) against a list counts as a change. */
-function childrenDiffer(a: readonly SideBarNode[] | undefined, b: readonly SideBarNode[] | undefined): boolean {
+/** Whether two child lists differ in which rows they hold or in their order. Undefined (unknown children) against a list counts as a change. */
+export function childrenDiffer(a: readonly SideBarNode[] | undefined, b: readonly SideBarNode[] | undefined): boolean {
   if (a === undefined || b === undefined) {
     return a !== b;
   }

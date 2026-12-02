@@ -1,18 +1,21 @@
 // The side bar without its registrations: provider, actions and view state on top of one store. `activateSideBar`
 // builds one on the real store; integration tests build more on fake stores (for example with other projects).
-import { commands, EventEmitter, TreeItemCollapsibleState, workspace, type Disposable, type Event, type Memento, type TreeDataProvider, type TreeItem } from 'vscode';
+import { commands, EventEmitter, workspace, type Disposable, type Event, type Memento, type TreeDataProvider, type TreeItem } from 'vscode';
 import { CONTEXT_KEYS, STATE_KEYS } from '../constants';
 import type { BookmarkStore, Log } from '../contracts';
 import { badgeFor, type BadgeData } from '../core/sideBar/badge';
 import type { BookmarkNode, FileNode, ProjectNode, SideBarNode } from '../core/sideBar/nodes';
 import { filterMessage } from '../core/sideBar/rows';
-import { adoptNodes, buildTree, changedNodes, type TreeModel, type TreeInput, type RefreshTargets } from '../core/sideBar/tree';
-import type { BookmarkKey, ProjectBookmarks } from '../model';
+import { adoptNodes, buildTree, changedNodes, childrenDiffer, type RefreshTargets, type TreeModel } from '../core/sideBar/tree';
+import type { BookmarkKey } from '../model';
 import { affectsSettings, readSettings } from '../shared/settings';
 import { createActions } from './actions';
 import { createDefaultUi } from './defaultUi';
-import { treeItemFor, type ItemEnv } from './items';
+import { errorText } from './errorText';
 import { MissingFiles } from './missing';
+import { OtherProjects } from './otherProjects';
+import { createProvider, snapshotRows } from './provider';
+import { RefreshQueue } from './refreshQueue';
 import { RowIcons } from './rowIcons';
 import type { SideBarUi } from './ui';
 
@@ -34,10 +37,15 @@ export interface SideBarActions {
   add(): Promise<void>;
   /** Title: asks for search text and filters the tree; empty text clears the filter. */
   search(): Promise<void>;
+  /** Title: drops the search filter. */
   clearSearch(): Promise<void>;
+  /** Title: files under each project. */
   viewAsTree(): Promise<void>;
+  /** Title: bookmarks right under each project. */
   viewAsList(): Promise<void>;
+  /** Title: line numbers in bookmark rows. */
   showPosition(): Promise<void>;
+  /** Title: no line numbers in bookmark rows. */
   hidePosition(): Promise<void>;
   /** Title: removes every bookmark of the open projects after `confirmClear('sideBar', ...)`. */
   clearFromAllFiles(): Promise<void>;
@@ -98,22 +106,20 @@ export interface SideBarDeps {
   readonly setContext?: (key: string, value: unknown) => Thenable<unknown>;
 }
 
-/** Store changes wait this long, so typing in a file with bookmarks refreshes the tree once per pause. */
-const COALESCE_MS = 100;
-
-/** Whether two child lists differ in which rows they hold or in their order. */
-function childrenChanged(before: readonly SideBarNode[] | undefined, after: readonly SideBarNode[] | undefined): boolean {
-  if (before === undefined || after === undefined) {
-    return before !== after;
+/**
+ * The rows to refresh going from `current` to `fresh`. VS Code 1.81 can select the row that takes the place of a
+ * removed one when it refreshes a single parent, so rows that came or went are refreshed from the top. Updates in
+ * place (labels, lines, colors) stay targeted.
+ */
+function refreshTargets(current: TreeModel, fresh: TreeModel, full: boolean): RefreshTargets {
+  if (full) {
+    return 'all';
   }
-  return before.length !== after.length || before.some((node, index) => node.id !== after[index]?.id);
-}
-
-/** A coalesced refresh waiting for its timer. `done` resolves when the refresh that follows has fired. */
-interface ScheduledRefresh {
-  readonly timer: ReturnType<typeof setTimeout>;
-  readonly done: Promise<void>;
-  readonly resolve: () => void;
+  const targets = changedNodes(current, fresh);
+  if (targets !== 'all' && targets.some((target) => childrenDiffer(current.children(target), fresh.children(target)))) {
+    return 'all';
+  }
+  return targets;
 }
 
 /** Builds a side bar on `store`. Disposing it removes its listeners and timers. */
@@ -123,9 +129,11 @@ export function createSideBarParts(store: BookmarkStore, deps: SideBarDeps): Sid
   const sendContext = deps.setContext ?? ((key: string, value: unknown) => commands.executeCommand('setContext', key, value));
   /** Sets a context key. A failure is only logged: the title menus are the only ones to suffer. */
   const setContext = (key: string, value: unknown): void => {
-    Promise.resolve(sendContext(key, value)).catch((error: unknown) => log.warn(`Could not set ${key}: ${error instanceof Error ? error.message : String(error)}`));
+    Promise.resolve(sendContext(key, value)).catch((error: unknown) => log.warn(`Could not set ${key}: ${errorText(error)}`));
   };
   const missing = new MissingFiles();
+  const other = new OtherProjects(store);
+  const queue = new RefreshQueue(log);
   const treeChanged = new EventEmitter<SideBarNode | SideBarNode[] | undefined>();
   const refreshed = new EventEmitter<void>();
 
@@ -138,31 +146,32 @@ export function createSideBarParts(store: BookmarkStore, deps: SideBarDeps): Sid
   /** Part of every node id. A new value makes VS Code apply `sideBar.expanded` again. */
   let epoch = 0;
   let model: TreeModel = buildTree({ openProjects: [], openBookmarks: [] }, { viewAsList, sort: settings.sideBarSort, epoch });
-
-  // Other projects: whether the group shows, whether its projects were read, and what they held at the last refresh.
-  let hasOther = false;
-  let otherLoaded = false;
-  let otherLoading: Promise<void> | undefined;
-  let otherProjects: readonly ProjectBookmarks[] = [];
-  let recheckOther = false;
-
   let disposed = false;
-  let scheduled: ScheduledRefresh | undefined;
-  let lastScheduledRun = 0;
-  let active = 1;
-  let tail: Promise<void> = Promise.resolve();
 
-  /** Runs `task` after every earlier one, so refreshes never overlap. Failures go to the log. */
-  function enqueue(task: () => Promise<void>): Promise<void> {
-    active += 1;
-    const run = tail
-      .then(task)
-      .catch((error: unknown) => log.error(`The Bookmarks view could not refresh: ${error instanceof Error ? error.message : String(error)}`))
-      .finally(() => {
-        active -= 1;
-      });
-    tail = run;
-    return run;
+  /** Reads the settings again. Returns whether the bookmark icons changed, which every row shows. */
+  function updateSettings(): boolean {
+    const next = readSettings();
+    if (next.sideBarExpanded !== settings.sideBarExpanded) {
+      epoch += 1;
+    }
+    settings = next;
+    return icons.useDefaults(next.gutterIconFillColor, next.gutterIconBorderColor);
+  }
+
+  /** Tells VS Code which rows changed. `quietOtherGroup` leaves out the group whose expansion asked for this refresh. */
+  function fireTreeChanged(targets: RefreshTargets, quietOtherGroup: boolean): void {
+    if (targets === 'all') {
+      treeChanged.fire(undefined);
+      return;
+    }
+    const quietId = quietOtherGroup ? model.roots.find((node) => node.kind === 'group' && node.group === 'other')?.id : undefined;
+    const nodes = targets.flatMap((target) => {
+      const adopted = model.node(target.id);
+      return adopted === undefined || adopted.id === quietId ? [] : [adopted];
+    });
+    if (nodes.length > 0) {
+      treeChanged.fire(nodes);
+    }
   }
 
   /** Reads the store, rebuilds the model and tells VS Code what changed. `full` skips the diff and refreshes every row. */
@@ -170,169 +179,58 @@ export function createSideBarParts(store: BookmarkStore, deps: SideBarDeps): Sid
     if (disposed) {
       return;
     }
-    const next = readSettings();
-    if (next.sideBarExpanded !== settings.sideBarExpanded) {
-      epoch += 1;
-    }
-    const iconsChanged = icons.useDefaults(next.gutterIconFillColor, next.gutterIconBorderColor);
-    settings = next;
-
-    const showOther = store.mode === 'folder' && settings.sideBarShowOtherProjects;
-    if (showOther && (full || recheckOther)) {
-      hasOther = await store.hasOtherProjects();
-    }
-    recheckOther = false;
-    if (!showOther || !hasOther) {
-      hasOther = false;
-      otherLoaded = false;
-      otherLoading = undefined;
-      otherProjects = [];
-    } else if (otherLoaded) {
-      otherProjects = await store.loadOtherProjects();
-    }
-    // Read after the awaits above, so the tree shows what the store holds now.
-    const input: TreeInput = {
-      openProjects: store.openProjects(),
-      openBookmarks: store.openBookmarks(),
-      ...(hasOther ? { other: { loaded: otherLoaded, projects: otherProjects } } : {}),
-    };
-    const fresh = buildTree(input, { viewAsList, sort: settings.sideBarSort, filter, epoch });
+    const iconsChanged = updateSettings();
+    const otherInput = await other.refresh(store.mode === 'folder' && settings.sideBarShowOtherProjects, full);
+    // Read after the await above, so the tree shows what the store holds now.
+    const fresh = buildTree(
+      { openProjects: store.openProjects(), openBookmarks: store.openBookmarks(), ...(otherInput === undefined ? {} : { other: otherInput }) },
+      { viewAsList, sort: settings.sideBarSort, filter, epoch },
+    );
     // The diff first: adopting reuses the old node objects and updates them in place.
-    let targets: RefreshTargets = full || iconsChanged ? 'all' : changedNodes(model, fresh);
-    // VS Code 1.81 can select the row that takes the place of a removed one when it refreshes a single parent, so rows
-    // that came or went are refreshed from the top. Updates in place (labels, lines, colors) stay targeted.
-    if (targets !== 'all' && targets.some((target) => childrenChanged(model.children(target), fresh.children(target)))) {
-      targets = 'all';
-    }
+    const targets = refreshTargets(model, fresh, full || iconsChanged);
     model = adoptNodes(model, fresh);
     if (disposed) {
       return;
     }
-    if (targets === 'all') {
-      treeChanged.fire(undefined);
-    } else {
-      const quietId = quietOtherGroup ? model.roots.find((node) => node.kind === 'group' && node.group === 'other')?.id : undefined;
-      const nodes = targets.flatMap((target) => {
-        const adopted = model.node(target.id);
-        return adopted === undefined || adopted.id === quietId ? [] : [adopted];
-      });
-      if (nodes.length > 0) {
-        treeChanged.fire(nodes);
-      }
-    }
+    fireTreeChanged(targets, quietOtherGroup);
     refreshed.fire();
   }
 
   /** Refreshes every row now. A pending coalesced refresh is folded into it. */
-  function fullRefresh(): Promise<void> {
-    const pending = scheduled;
-    scheduled = undefined;
-    if (pending !== undefined) {
-      clearTimeout(pending.timer);
-    }
-    const run = enqueue(() => rebuild(true));
-    if (pending !== undefined) {
-      void run.then(pending.resolve);
-    }
-    return run;
-  }
+  const fullRefresh = (): Promise<void> => queue.runNow(() => rebuild(true));
 
-  /**
-   * Refreshes the rows that changed. The first change after a quiet spell goes out at once; changes that follow within
-   * `COALESCE_MS` of a refresh wait for its end and share one. So typing refreshes at most every `COALESCE_MS`, and a
-   * removal is never folded into the add that comes right after it: VS Code 1.81 selects the new row that takes the
-   * place of a removed selected one when both arrive in a single refresh.
-   */
-  function scheduleRefresh(): void {
-    if (scheduled !== undefined || disposed) {
-      return;
-    }
-    let resolve: () => void = () => undefined;
-    const done = new Promise<void>((resolveDone) => {
-      resolve = resolveDone;
-    });
-    const timer = setTimeout(
-      () => {
-        scheduled = undefined;
-        lastScheduledRun = Date.now();
-        void enqueue(() => rebuild(false)).then(resolve);
-      },
-      Math.max(0, COALESCE_MS - (Date.now() - lastScheduledRun)),
-    );
-    scheduled = { timer, done, resolve };
-  }
+  const initial = queue.run(async () => {
+    await store.ready;
+    await rebuild(true);
+  }, 'The Bookmarks view could not start');
 
-  const initial = store.ready
-    .then(() => rebuild(true))
-    .catch((error: unknown) => log.error(`The Bookmarks view could not start: ${error instanceof Error ? error.message : String(error)}`))
-    .finally(() => {
-      active -= 1;
-    });
-  tail = initial;
-
-  /** Reads the other projects the first time their group is asked for its children. */
-  function loadOther(): Promise<void> {
-    if (!otherLoaded) {
-      otherLoaded = true;
-      otherLoading = enqueue(() => rebuild(false, true));
-    }
-    return otherLoading ?? Promise.resolve();
-  }
-
-  const itemEnv = (): ItemEnv => ({
-    expanded: settings.sideBarExpanded,
-    viewAsList,
-    hidePosition,
-    icons,
-    isMissing: (path) => missing.isMissing(path),
+  const provider = createProvider({
+    model: () => model,
+    itemEnv: () => ({ expanded: settings.sideBarExpanded, viewAsList, hidePosition, icons, isMissing: (path) => missing.isMissing(path) }),
+    missing,
+    onDidChangeTreeData: treeChanged.event,
+    ready: initial,
+    // Quiet: VS Code is asking for the group's children right now. Refreshing the group too would make it ask again.
+    loadOtherProjects: () => other.load(() => queue.run(() => rebuild(false, true))),
+    onFoundMissing() {
+      if (!disposed) {
+        void fullRefresh();
+      }
+    },
   });
 
-  /** The paths whose existence the rows need. */
-  function pathsOf(nodes: readonly SideBarNode[]): string[] {
-    return nodes.flatMap((node) => (node.kind === 'file' ? [node.path] : node.kind === 'bookmark' ? [node.bookmark.path] : []));
-  }
-
-  const provider: SideBarProvider = {
-    onDidChangeTreeData: treeChanged.event,
-
-    getTreeItem(element) {
-      const path = element.kind === 'file' ? element.path : element.kind === 'bookmark' ? element.bookmark.path : undefined;
-      if (path !== undefined && !missing.isKnown(path)) {
-        // A row VS Code drew without asking for its parent's children first, like a moved bookmark in list view.
-        void missing.check([path]).then(() => (missing.isMissing(path) && !disposed ? fullRefresh() : undefined));
-      }
-      return treeItemFor(element, itemEnv());
-    },
-
-    async getChildren(element) {
-      await initial;
-      if (element?.kind === 'group' && element.group === 'other') {
-        await loadOther();
-      }
-      const listed = element === undefined ? model.roots : (model.children(element) ?? []);
-      await missing.check(pathsOf(listed));
-      return [...(element === undefined ? model.roots : (model.children(element) ?? []))];
-    },
-
-    getParent: (element) => model.parent(element),
-  };
-
-  async function snapshot(nodes: readonly SideBarNode[]): Promise<RowSnapshot[]> {
-    const rows: RowSnapshot[] = [];
-    for (const node of nodes) {
-      const item = await provider.getTreeItem(node);
-      const hasChildren = item.collapsibleState !== undefined && item.collapsibleState !== TreeItemCollapsibleState.None;
-      const children = hasChildren ? await snapshot((await provider.getChildren(node)) ?? []) : undefined;
-      rows.push(children === undefined ? { node, item } : { node, item, children });
-    }
-    return rows;
+  /** Stores a view choice, sets its context key and redraws every row. */
+  async function setViewChoice(stateKey: string, contextKey: string, value: boolean): Promise<void> {
+    await globalState.update(stateKey, value);
+    setContext(contextKey, value);
+    await fullRefresh();
   }
 
   const actions = createActions({
     store,
     ui,
     missing,
-    otherProjects: () => otherProjects,
+    otherProjects: () => other.projects,
     filter: () => filter,
     async setFilter(query) {
       filter = query;
@@ -341,15 +239,11 @@ export function createSideBarParts(store: BookmarkStore, deps: SideBarDeps): Sid
     },
     async setViewAsList(value) {
       viewAsList = value;
-      await globalState.update(STATE_KEYS.viewAsList, value);
-      setContext(CONTEXT_KEYS.sideBarViewAsList, value);
-      await fullRefresh();
+      await setViewChoice(STATE_KEYS.viewAsList, CONTEXT_KEYS.sideBarViewAsList, value);
     },
     async setHidePosition(value) {
       hidePosition = value;
-      await globalState.update(STATE_KEYS.hidePosition, value);
-      setContext(CONTEXT_KEYS.sideBarHidingPosition, value);
-      await fullRefresh();
+      await setViewChoice(STATE_KEYS.hidePosition, CONTEXT_KEYS.sideBarHidingPosition, value);
     },
     fullRefresh,
   });
@@ -358,12 +252,20 @@ export function createSideBarParts(store: BookmarkStore, deps: SideBarDeps): Sid
   setContext(CONTEXT_KEYS.sideBarHidingPosition, hidePosition);
   setContext(CONTEXT_KEYS.sideBarFiltered, false);
 
+  /** Looks again at files that changed in VS Code, if a row depends on them. */
+  function forgetFiles(paths: readonly string[]): void {
+    if (missing.forget(paths) && !disposed) {
+      void fullRefresh();
+    }
+  }
+
   const listeners = [
     store.onDidChange((change) => {
+      // A change without paths may be a whole reload, which can add or remove other projects.
       if (change.paths === undefined) {
-        recheckOther = true;
+        other.markStale();
       }
-      scheduleRefresh();
+      queue.schedule(() => rebuild(false));
     }),
     workspace.onDidChangeConfiguration((event) => {
       if (affectsSettings(event, 'sideBarExpanded', 'sideBarSort', 'sideBarShowOtherProjects', 'storageMode', 'gutterIconFillColor', 'gutterIconBorderColor')) {
@@ -375,13 +277,6 @@ export function createSideBarParts(store: BookmarkStore, deps: SideBarDeps): Sid
     ...[workspace.onDidCreateFiles, workspace.onDidDeleteFiles].map((onFiles) => onFiles((event) => forgetFiles(event.files.map((file) => file.fsPath)))),
     workspace.onDidRenameFiles((event) => forgetFiles(event.files.flatMap((file) => [file.oldUri.fsPath, file.newUri.fsPath]))),
   ];
-
-  /** Looks again at files that changed in VS Code, if a row depends on them. */
-  function forgetFiles(paths: readonly string[]): void {
-    if (missing.forget(paths) && !disposed) {
-      void fullRefresh();
-    }
-  }
 
   return {
     provider,
@@ -402,27 +297,13 @@ export function createSideBarParts(store: BookmarkStore, deps: SideBarDeps): Sid
     badge: () => badgeFor(store.openBookmarks(), readSettings().sideBarCountBadge),
     message: () => (filter === '' ? undefined : filterMessage(filter, model.roots.length === 0)),
     bookmarkNode: (key) => model.bookmarkNode(key),
-    async settled() {
-      for (;;) {
-        if (scheduled !== undefined) {
-          await scheduled.done;
-        } else if (active > 0) {
-          await tail;
-        } else {
-          return;
-        }
-      }
-    },
+    settled: () => queue.settled(),
     async rows() {
-      return snapshot((await provider.getChildren(undefined)) ?? []);
+      return snapshotRows(provider, (await provider.getChildren(undefined)) ?? []);
     },
     dispose() {
       disposed = true;
-      if (scheduled !== undefined) {
-        clearTimeout(scheduled.timer);
-        scheduled.resolve();
-        scheduled = undefined;
-      }
+      queue.dispose();
       for (const listener of [...listeners, treeChanged, refreshed]) {
         listener.dispose();
       }

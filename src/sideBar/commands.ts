@@ -29,6 +29,14 @@ export function registerSideBarCommands(env: CommandsEnv): Disposable[] {
     isProjectTarget(arg) ? { kind: 'project', id: projectNodeId(arg.project.root, 0), project: arg.project, open: arg.open } : undefined;
 
   const register = (command: string, handler: (arg: unknown) => Promise<void>): Disposable => commands.registerCommand(command, handler);
+  /** A row command: runs `action` when the argument makes a row, and does nothing otherwise. */
+  const registerRow = <Row>(command: string, toRow: (arg: unknown) => Row | undefined, action: (row: Row) => Promise<void>): Disposable =>
+    register(command, async (arg) => {
+      const row = toRow(arg);
+      if (row !== undefined) {
+        await action(row);
+      }
+    });
   return [
     register(COMMANDS.sideBarAdd, () => env.add()),
     register(COMMANDS.sideBarSearch, () => actions.search()),
@@ -40,41 +48,11 @@ export function registerSideBarCommands(env: CommandsEnv): Disposable[] {
     register(COMMANDS.sideBarClearFromAllFiles, () => actions.clearFromAllFiles()),
     register(COMMANDS.refresh, () => actions.refresh()),
     register(COMMANDS.openSettings, () => actions.openSettings()),
-    register(COMMANDS.sideBarDeleteBookmark, async (arg) => {
-      const row = bookmarkRow(arg);
-      if (row !== undefined) {
-        await actions.deleteBookmark(row);
-      }
-    }),
-    register(COMMANDS.sideBarClearFile, async (arg) => {
-      const row = fileRow(arg);
-      if (row !== undefined) {
-        await actions.clearFile(row);
-      }
-    }),
-    register(COMMANDS.sideBarClearProject, async (arg) => {
-      const row = projectRow(arg);
-      if (row !== undefined) {
-        await actions.clearProject(row);
-      }
-    }),
-    register(COMMANDS.sideBarOpenInNewWindow, async (arg) => {
-      const row = projectRow(arg);
-      if (row !== undefined) {
-        await actions.openInNewWindow(row);
-      }
-    }),
-    register(COMMANDS.sideBarRelocateFile, async (arg) => {
-      const row = fileRow(arg) ?? bookmarkRow(arg);
-      if (row !== undefined) {
-        await actions.relocateFile(row);
-      }
-    }),
-    register(COMMANDS.sideBarRemoveMissing, async (arg) => {
-      const row = bookmarkRow(arg);
-      if (row !== undefined) {
-        await actions.removeMissing(row);
-      }
-    }),
+    registerRow(COMMANDS.sideBarDeleteBookmark, bookmarkRow, (row) => actions.deleteBookmark(row)),
+    registerRow(COMMANDS.sideBarClearFile, fileRow, (row) => actions.clearFile(row)),
+    registerRow(COMMANDS.sideBarClearProject, projectRow, (row) => actions.clearProject(row)),
+    registerRow(COMMANDS.sideBarOpenInNewWindow, projectRow, (row) => actions.openInNewWindow(row)),
+    registerRow(COMMANDS.sideBarRelocateFile, (arg) => fileRow(arg) ?? bookmarkRow(arg), (row) => actions.relocateFile(row)),
+    registerRow(COMMANDS.sideBarRemoveMissing, bookmarkRow, (row) => actions.removeMissing(row)),
   ];
 }

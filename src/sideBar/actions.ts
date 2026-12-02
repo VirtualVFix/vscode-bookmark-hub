@@ -56,6 +56,10 @@ async function clearAfterAsking(context: ActionsContext, bookmarks: readonly Boo
 /** The actions of one side bar. */
 export function createActions(context: ActionsContext): SideBarActions {
   const { store } = context;
+  /** Removes a bookmark row's bookmark, without asking. */
+  const removeRow = async (row: BookmarkNode): Promise<void> => {
+    store.remove([keyOf(row.bookmark)]);
+  };
   return {
     async add() {
       const editor = window.activeTextEditor;
@@ -108,9 +112,7 @@ export function createActions(context: ActionsContext): SideBarActions {
       await context.ui.openSettings(`@ext:${EXTENSION_ID}`);
     },
 
-    async deleteBookmark(row: BookmarkNode) {
-      store.remove([keyOf(row.bookmark)]);
-    },
+    deleteBookmark: removeRow,
 
     async clearFile(row: FileNode) {
       await clearAfterAsking(context, fileBookmarks(context, row.projectRoot, row.path, row.open), nodePath.basename(row.path));
@@ -136,8 +138,6 @@ export function createActions(context: ActionsContext): SideBarActions {
       context.missing.forget([oldPath, picked.fsPath]);
     },
 
-    async removeMissing(row: BookmarkNode) {
-      store.remove([keyOf(row.bookmark)]);
-    },
+    removeMissing: removeRow,
   };
 }

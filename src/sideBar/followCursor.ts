@@ -2,6 +2,7 @@
 import { type TextEditor, type TreeView } from 'vscode';
 import type { BookmarkStore, Log } from '../contracts';
 import type { SideBarNode } from '../core/sideBar/nodes';
+import { errorText } from './errorText';
 import type { SideBarParts } from './parts';
 
 /** What revealing needs. */
@@ -36,6 +37,6 @@ export async function revealBookmarkAtCursor(env: RevealEnv, editor: TextEditor 
     await env.view.reveal(node, { select: true, focus: false, expand: true });
   } catch (error) {
     // VS Code refuses when the row went away meanwhile. The next refresh or cursor move sets things right.
-    env.log.info(`Could not reveal a bookmark row: ${error instanceof Error ? error.message : String(error)}`);
+    env.log.info(`Could not reveal a bookmark row: ${errorText(error)}`);
   }
 }

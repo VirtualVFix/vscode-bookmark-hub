@@ -63,3 +63,15 @@ export function fileNodeId(projectRoot: string, path: string, epoch: number): st
 export function bookmarkNodeId(key: BookmarkKey, epoch: number): string {
   return `${epoch}/bookmark/${key.projectRoot}\u0000${key.id}`;
 }
+
+/** The file a file or bookmark row stands for; undefined for group and project rows. */
+export function filePathOf(node: SideBarNode): string | undefined {
+  switch (node.kind) {
+    case 'file':
+      return node.path;
+    case 'bookmark':
+      return node.bookmark.path;
+    default:
+      return undefined;
+  }
+}
