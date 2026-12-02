@@ -1,6 +1,6 @@
 // The editor section's seams to VS Code's UI: prompts, pickers, the Clear question and messages.
 // Integration tests replace members of the live object to drive them.
-import { window, type InputBoxOptions, type QuickPick, type QuickPickItem } from 'vscode';
+import { ExtensionMode, window, type InputBoxOptions, type QuickPick, type QuickPickItem } from 'vscode';
 import { askWithModal, type AskToClear } from '../shared/confirm';
 
 /** The UI calls the editor commands make. The default one calls `window.*`; tests swap members and restore them. */
@@ -25,33 +25,40 @@ export interface ShownMessage {
   text: string;
 }
 
-/** Where the default UI reports what it shows and creates, so the test hooks can read it. */
+/** What the default UI shows and creates, kept for the test hooks. */
 export interface UiRecorder {
   readonly messages: ShownMessage[];
-  /** Called with every quick pick the UI creates. */
-  quickPickCreated(pick: QuickPick<QuickPickItem>): void;
+  /** The last quick pick the UI created. */
+  lastQuickPick: QuickPick<QuickPickItem> | undefined;
 }
 
-/** The UI that calls `window.*` and tells `recorder` about it. */
-export function createEditorUi(recorder: UiRecorder): EditorUi {
+/** A recorder in test mode only: in a normal window nothing is kept, so shown messages can't pile up. */
+export function recorderFor(mode: ExtensionMode): UiRecorder | undefined {
+  return mode === ExtensionMode.Test ? { messages: [], lastQuickPick: undefined } : undefined;
+}
+
+/** The UI that calls `window.*` and, when there is a `recorder`, tells it what it shows and creates. */
+export function createEditorUi(recorder: UiRecorder | undefined): EditorUi {
   return {
     showInputBox: (options) => window.showInputBox(options),
     createQuickPick: <T extends QuickPickItem>() => {
       const pick = window.createQuickPick<T>();
-      recorder.quickPickCreated(pick);
+      if (recorder) {
+        recorder.lastQuickPick = pick;
+      }
       return pick;
     },
     askToClear: askWithModal,
     info: (text) => {
-      recorder.messages.push({ kind: 'info', text });
+      recorder?.messages.push({ kind: 'info', text });
       void window.showInformationMessage(text);
     },
     warn: (text) => {
-      recorder.messages.push({ kind: 'warning', text });
+      recorder?.messages.push({ kind: 'warning', text });
       void window.showWarningMessage(text);
     },
     status: (text, ms) => {
-      recorder.messages.push({ kind: 'status', text });
+      recorder?.messages.push({ kind: 'status', text });
       window.setStatusBarMessage(text, ms);
     },
   };
