@@ -6,16 +6,16 @@ import type { BookmarkStore, Log } from '../contracts';
 import { badgeFor, type BadgeData } from '../core/sideBar/badge';
 import type { BookmarkNode, FileNode, ProjectNode, SideBarNode } from '../core/sideBar/nodes';
 import { filterMessage } from '../core/sideBar/rows';
-import { adoptNodes, buildTree, changedNodes, childrenDiffer, type RefreshTargets, type TreeModel } from '../core/sideBar/tree';
+import { adoptNodes, buildTree, changedNodes, type RefreshTargets, type TreeModel } from '../core/sideBar/tree';
 import type { BookmarkKey } from '../model';
 import { affectsSettings, readSettings } from '../shared/settings';
 import { createActions } from './actions';
 import { createDefaultUi } from './defaultUi';
-import { errorText } from './errorText';
+import { errorText } from '../core/sideBar/errorText';
 import { MissingFiles } from './missing';
 import { OtherProjects } from './otherProjects';
 import { createProvider, snapshotRows } from './provider';
-import { RefreshQueue } from './refreshQueue';
+import { RefreshQueue } from '../core/sideBar/refreshQueue';
 import { RowIcons } from './rowIcons';
 import type { SideBarUi } from './ui';
 
@@ -106,20 +106,9 @@ export interface SideBarDeps {
   readonly setContext?: (key: string, value: unknown) => Thenable<unknown>;
 }
 
-/**
- * The rows to refresh going from `current` to `fresh`. VS Code 1.81 can select the row that takes the place of a
- * removed one when it refreshes a single parent, so rows that came or went are refreshed from the top. Updates in
- * place (labels, lines, colors) stay targeted.
- */
+/** The rows to refresh going from `current` to `fresh`: every row for a full refresh, else the rows that differ. */
 function refreshTargets(current: TreeModel, fresh: TreeModel, full: boolean): RefreshTargets {
-  if (full) {
-    return 'all';
-  }
-  const targets = changedNodes(current, fresh);
-  if (targets !== 'all' && targets.some((target) => childrenDiffer(current.children(target), fresh.children(target)))) {
-    return 'all';
-  }
-  return targets;
+  return full ? 'all' : changedNodes(current, fresh);
 }
 
 /** Builds a side bar on `store`. Disposing it removes its listeners and timers. */

@@ -1,6 +1,6 @@
 // Texts of side bar rows, the view message and the Clear question.
 import * as assert from 'node:assert/strict';
-import { bookmarkDescription, bookmarkRowLabel, bookmarkTooltip, clearQuestion, fileRowText, filterMessage, positionText } from '../../../src/core/sideBar/rows';
+import { bookmarkDescription, bookmarkRowLabel, bookmarkTooltip, clearQuestion, fileRowText, filterMessage, positionText, relocateSkippedText } from '../../../src/core/sideBar/rows';
 import { mark, project } from './helpers';
 
 const alpha = project('alpha');
@@ -111,5 +111,15 @@ describe('clearQuestion', () => {
 
   it('takes any place name, like the open projects', () => {
     assert.equal(clearQuestion(3, 'the open projects'), 'Clear 3 bookmarks in the open projects?');
+  });
+});
+
+describe('relocateSkippedText', () => {
+  it('says one bookmark stayed where it was', () => {
+    assert.equal(relocateSkippedText(1), '1 bookmark stayed where it was: its line already has one.');
+  });
+
+  it('says how many bookmarks stayed where they were', () => {
+    assert.equal(relocateSkippedText(3), '3 bookmarks stayed where they were: their lines already have one.');
   });
 });

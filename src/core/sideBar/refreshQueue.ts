@@ -1,7 +1,11 @@
 // When the side bar rebuilds its tree: one rebuild at a time, store changes coalesced, and a way to wait for the end.
-import type { Disposable } from 'vscode';
-import type { Log } from '../contracts';
+import type { Log } from '../../contracts';
 import { errorText } from './errorText';
+
+/** What `dispose` needs to be: the shape of VS Code's `Disposable`, without importing it into pure code. */
+interface Disposable {
+  dispose(): void;
+}
 
 /** Store changes wait this long, so typing in a file with bookmarks refreshes the tree once per pause. */
 const COALESCE_MS = 100;
@@ -48,10 +52,9 @@ export class RefreshQueue implements Disposable {
   }
 
   /**
-   * Runs `task` for a store change. The first change after a quiet spell goes out at once; changes that follow within
-   * `COALESCE_MS` of a run wait for its end and share one. So typing refreshes at most every `COALESCE_MS`, and a
-   * removal is never folded into the add that comes right after it: VS Code 1.81 selects the new row that takes the
-   * place of a removed selected one when both arrive in a single refresh.
+   * Runs `task` for a store change. The first change after a quiet spell goes out at once, so a single change shows
+   * without delay. Changes that follow within `COALESCE_MS` of a run wait for its end and share one trailing run, so
+   * typing in a file with bookmarks still refreshes at most once per window.
    */
   schedule(task: () => Promise<void>): void {
     if (this.pending !== undefined || this.disposed) {

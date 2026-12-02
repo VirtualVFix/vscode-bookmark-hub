@@ -140,12 +140,12 @@ function projectRows(tables: Tables, project: ProjectInfo, open: boolean, bookma
   const rows: SideBarNode[] = [];
   for (const path of sortFilePaths([...byPath.keys()], project.root)) {
     const sorted = sortBookmarks(byPath.get(path) ?? [], options.sort);
-    const marks = sorted.map((bookmark): BookmarkNode => ({ kind: 'bookmark', id: bookmarkNodeId(bookmark, options.epoch), bookmark, open }));
+    const marks = sorted.map((bookmark): BookmarkNode => ({ kind: 'bookmark', id: bookmarkNodeId(bookmark, open, options.epoch), bookmark, open }));
     if (options.viewAsList) {
       rows.push(...marks);
       continue;
     }
-    const file: FileNode = { kind: 'file', id: fileNodeId(project.root, path, options.epoch), projectRoot: project.root, path, open };
+    const file: FileNode = { kind: 'file', id: fileNodeId(project.root, path, open, options.epoch), projectRoot: project.root, path, open };
     attach(tables, file, marks);
     rows.push(file);
   }
@@ -173,7 +173,7 @@ export function buildTree(input: TreeInput, options: TreeOptions): TreeModel {
     if (rows.length === 0) {
       return undefined;
     }
-    const node: ProjectNode = { kind: 'project', id: projectNodeId(project.root, options.epoch), project, open };
+    const node: ProjectNode = { kind: 'project', id: projectNodeId(project.root, open, options.epoch), project, open };
     attach(tables, node, rows);
     return node;
   };
@@ -223,7 +223,7 @@ function sameIds(a: readonly SideBarNode[], b: readonly SideBarNode[]): boolean 
 }
 
 /** Whether two child lists differ in which rows they hold or in their order. Undefined (unknown children) against a list counts as a change. */
-export function childrenDiffer(a: readonly SideBarNode[] | undefined, b: readonly SideBarNode[] | undefined): boolean {
+function childrenDiffer(a: readonly SideBarNode[] | undefined, b: readonly SideBarNode[] | undefined): boolean {
   if (a === undefined || b === undefined) {
     return a !== b;
   }

@@ -33,7 +33,17 @@ async function rowId(hooks: SideBarTestHooks, bookmark: Bookmark): Promise<strin
 describe('side bar follow cursor', () => {
   const cleanup = new Cleanup();
 
-  afterEach(() => cleanup.run());
+  // A test that leaves a row selected and then removes it: VS Code 1.81 moves the selection to the row a later
+  // refresh puts at the same index. Wait until the selection is gone, so the next test starts with none.
+  afterEach(async () => {
+    try {
+      await cleanup.run();
+    } finally {
+      const { hooks } = await sideBarFixture();
+      await hooks.settled();
+      await waitFor('the Bookmarks view selects nothing', () => hooks.view.selection.length === 0);
+    }
+  });
 
   it('selects the row of the bookmark under the cursor', async () => {
     const { store, hooks } = await sideBarFixture();
@@ -65,6 +75,11 @@ describe('side bar follow cursor', () => {
 
     assert.equal(window.activeTextEditor?.document.uri.fsPath, fixtures.follow());
     // `type` goes to the focused editor only: with the focus still in the editor, the text lands in the document.
+    // Keyboard focus exists only while the test window has the OS focus (not when it runs in the background),
+    // so this half of the check runs only then.
+    if (!window.state.focused) {
+      return;
+    }
     cleanup.defer(async () => {
       if (editor.document.isDirty) {
         await window.showTextDocument(editor.document);
@@ -97,14 +112,12 @@ describe('side bar follow cursor', () => {
     const walk = addBookmark(store, cleanup, { path: fixtures.follow(), line: 2, column: 0, lineText: 'const steps = 10;' });
     await showView(hooks);
     const editor = await openFollowFile(cleanup);
-    const walkId = await rowId(hooks, walk);
-    const before = selectedIds(hooks.view.selection);
+    await rowId(hooks, walk);
 
     moveCursor(editor, 2);
     await delay(500);
 
-    assert.ok(!selectedIds(hooks.view.selection).includes(walkId), 'the row was selected with followCursor off');
-    assert.deepEqual(selectedIds(hooks.view.selection), before);
+    assert.deepEqual(selectedIds(hooks.view.selection), [], 'a row was selected with followCursor off');
   });
 
   it('never opens the view when it is hidden', async () => {

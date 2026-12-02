@@ -4,8 +4,8 @@ import { mkdir, unlink, writeFile } from 'node:fs/promises';
 import * as nodePath from 'node:path';
 import { commands, ThemeIcon, Uri, workspace, WorkspaceEdit } from 'vscode';
 import { COMMANDS, TREE_ITEM_CONTEXT } from '../../../src/constants';
-import { keyOf } from '../../../src/model';
-import { fakeBookmark, fakeSideBar } from './fakeStore';
+import { keyOf, type Bookmark } from '../../../src/model';
+import { fakeBookmark, fakeSideBar, type FakeSideBar } from './fakeStore';
 import {
   addBookmark,
   bookmarkRow,
@@ -191,5 +191,165 @@ describe('side bar missing files', () => {
 
     assert.equal(side.store.get(keyOf(ofAlpha))?.path, fixtures.relocated());
     assert.equal(side.store.get(keyOf(ofBeta))?.path, oldPath);
+  });
+});
+
+describe('side bar Relocate onto lines that already have a bookmark', () => {
+  const cleanup = new Cleanup();
+
+  afterEach(() => cleanup.run());
+
+  /** A fake side bar on alpha (and beta), with the picker answering the relocated fixture. */
+  async function sideBarWith(bookmarks: readonly Bookmark[]): Promise<FakeSideBar> {
+    const side = fakeSideBar(cleanup, {
+      openProjects: [
+        { name: 'alpha', root: folderRoot('alpha') },
+        { name: 'beta', root: folderRoot('beta') },
+      ],
+      openBookmarks: bookmarks,
+    });
+    side.ui.pickFile.result = async () => Uri.file(fixtures.relocated());
+    await side.parts.settled();
+    return side;
+  }
+
+  /** Runs Relocate on the missing file row of `oldPath` in alpha. */
+  async function relocateFileRow(side: FakeSideBar, oldPath: string): Promise<void> {
+    const row = requireFileRow(await side.parts.rows(), folderRoot('alpha'), oldPath);
+    assert.ok(row.node.kind === 'file');
+    await side.parts.actions.relocateFile(row.node);
+    await side.parts.settled();
+  }
+
+  it('leaves the bookmark whose line has one on the old path and moves the others', async () => {
+    const alpha = folderRoot('alpha');
+    const oldPath = fixtures.missing('collide.ts');
+    const taken = fakeBookmark({ projectRoot: alpha, path: fixtures.relocated(), line: 1, label: 'Already there' });
+    const free = fakeBookmark({ projectRoot: alpha, path: oldPath, line: 0 });
+    const blocked = fakeBookmark({ projectRoot: alpha, path: oldPath, line: 1 });
+    const side = await sideBarWith([taken, free, blocked]);
+
+    await relocateFileRow(side, oldPath);
+
+    assert.equal(side.store.get(keyOf(free))?.path, fixtures.relocated());
+    assert.equal(side.store.get(keyOf(blocked))?.path, oldPath);
+    assert.deepEqual(side.store.get(keyOf(taken)), taken);
+  });
+
+  it('says that one bookmark stayed where it was', async () => {
+    const alpha = folderRoot('alpha');
+    const oldPath = fixtures.missing('collide-one.ts');
+    const side = await sideBarWith([
+      fakeBookmark({ projectRoot: alpha, path: fixtures.relocated(), line: 1 }),
+      fakeBookmark({ projectRoot: alpha, path: oldPath, line: 0 }),
+      fakeBookmark({ projectRoot: alpha, path: oldPath, line: 1 }),
+    ]);
+
+    await relocateFileRow(side, oldPath);
+
+    assert.deepEqual(side.ui.info.calls, [['1 bookmark stayed where it was: its line already has one.']]);
+  });
+
+  it('says how many bookmarks stayed where they were', async () => {
+    const alpha = folderRoot('alpha');
+    const oldPath = fixtures.missing('collide-two.ts');
+    const moved = fakeBookmark({ projectRoot: alpha, path: oldPath, line: 0 });
+    const side = await sideBarWith([
+      fakeBookmark({ projectRoot: alpha, path: fixtures.relocated(), line: 1 }),
+      fakeBookmark({ projectRoot: alpha, path: fixtures.relocated(), line: 2 }),
+      moved,
+      fakeBookmark({ projectRoot: alpha, path: oldPath, line: 1 }),
+      fakeBookmark({ projectRoot: alpha, path: oldPath, line: 2 }),
+    ]);
+
+    await relocateFileRow(side, oldPath);
+
+    assert.deepEqual(side.ui.info.calls, [['2 bookmarks stayed where they were: their lines already have one.']]);
+    assert.equal(side.store.get(keyOf(moved))?.path, fixtures.relocated());
+  });
+
+  it('keeps the missing file row for the bookmarks that stayed', async () => {
+    const alpha = folderRoot('alpha');
+    const oldPath = fixtures.missing('collide-row.ts');
+    const blocked = fakeBookmark({ projectRoot: alpha, path: oldPath, line: 1 });
+    const side = await sideBarWith([fakeBookmark({ projectRoot: alpha, path: fixtures.relocated(), line: 1 }), fakeBookmark({ projectRoot: alpha, path: oldPath, line: 0 }), blocked]);
+
+    await relocateFileRow(side, oldPath);
+
+    const rows = await side.parts.rows();
+    assert.equal(requireFileRow(rows, alpha, oldPath).item.contextValue, TREE_ITEM_CONTEXT.missingFile);
+    assert.equal(requireBookmarkRow(rows, keyOf(blocked)).item.contextValue, TREE_ITEM_CONTEXT.missingBookmark);
+  });
+
+  it('moves nothing and says so when every line has a bookmark', async () => {
+    const alpha = folderRoot('alpha');
+    const oldPath = fixtures.missing('collide-all.ts');
+    const blocked = fakeBookmark({ projectRoot: alpha, path: oldPath, line: 3 });
+    const side = await sideBarWith([fakeBookmark({ projectRoot: alpha, path: fixtures.relocated(), line: 3 }), blocked]);
+
+    await relocateFileRow(side, oldPath);
+
+    assert.equal(side.store.get(keyOf(blocked))?.path, oldPath);
+    assert.deepEqual(side.ui.info.calls, [['1 bookmark stayed where it was: its line already has one.']]);
+  });
+
+  it('shows no message when no line has a bookmark', async () => {
+    const alpha = folderRoot('alpha');
+    const oldPath = fixtures.missing('no-collide.ts');
+    const side = await sideBarWith([fakeBookmark({ projectRoot: alpha, path: fixtures.relocated(), line: 5 }), fakeBookmark({ projectRoot: alpha, path: oldPath, line: 0 })]);
+
+    await relocateFileRow(side, oldPath);
+
+    assert.deepEqual(side.ui.info.calls, []);
+  });
+
+  it('moves a bookmark onto a line that only another project has a bookmark on', async () => {
+    const alpha = folderRoot('alpha');
+    const beta = folderRoot('beta');
+    const oldPath = fixtures.missing('collide-beta.ts');
+    const moved = fakeBookmark({ projectRoot: alpha, path: oldPath, line: 1 });
+    const side = await sideBarWith([fakeBookmark({ projectRoot: beta, path: fixtures.relocated(), line: 1 }), moved]);
+
+    await relocateFileRow(side, oldPath);
+
+    assert.equal(side.store.get(keyOf(moved))?.path, fixtures.relocated());
+    assert.deepEqual(side.ui.info.calls, []);
+  });
+
+  it('skips the taken lines when run from a missing bookmark row too', async () => {
+    const alpha = folderRoot('alpha');
+    const oldPath = fixtures.missing('collide-mark.ts');
+    const free = fakeBookmark({ projectRoot: alpha, path: oldPath, line: 0 });
+    const blocked = fakeBookmark({ projectRoot: alpha, path: oldPath, line: 1 });
+    const side = await sideBarWith([fakeBookmark({ projectRoot: alpha, path: fixtures.relocated(), line: 1 }), free, blocked]);
+
+    const row = requireBookmarkRow(await side.parts.rows(), keyOf(free));
+    assert.ok(row.node.kind === 'bookmark');
+    await side.parts.actions.relocateFile(row.node);
+    await side.parts.settled();
+
+    assert.equal(side.store.get(keyOf(free))?.path, fixtures.relocated());
+    assert.equal(side.store.get(keyOf(blocked))?.path, oldPath);
+    assert.deepEqual(side.ui.info.calls, [['1 bookmark stayed where it was: its line already has one.']]);
+  });
+
+  it('skips the taken lines on the real store', async () => {
+    const { store, hooks } = await sideBarFixture();
+    const oldPath = fixtures.missing('collide-real.ts');
+    const taken = addBookmark(store, cleanup, { path: fixtures.relocated(), line: 1, column: 0, lineText: 'taken' });
+    const free = addBookmark(store, cleanup, { path: oldPath, line: 0, column: 0, lineText: 'free' });
+    const blocked = addBookmark(store, cleanup, { path: oldPath, line: 1, column: 0, lineText: 'blocked' });
+    await hooks.settled();
+    const info = recorder<[string], void>(() => undefined);
+    stubUi(cleanup, hooks.ui, { pickFile: async () => Uri.file(fixtures.relocated()), info: info.fn });
+
+    const row = requireFileRow(await hooks.rows(), folderRoot('alpha'), oldPath);
+    await commands.executeCommand(COMMANDS.sideBarRelocateFile, row.node);
+    await hooks.settled();
+
+    assert.equal(store.get(keyOf(free))?.path, fixtures.relocated());
+    assert.equal(store.get(keyOf(blocked))?.path, oldPath);
+    assert.equal(store.get(keyOf(taken))?.path, fixtures.relocated());
+    assert.deepEqual(info.calls, [['1 bookmark stayed where it was: its line already has one.']]);
   });
 });

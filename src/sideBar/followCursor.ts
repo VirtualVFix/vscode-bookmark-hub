@@ -2,7 +2,7 @@
 import { type TextEditor, type TreeView } from 'vscode';
 import type { BookmarkStore, Log } from '../contracts';
 import type { SideBarNode } from '../core/sideBar/nodes';
-import { errorText } from './errorText';
+import { errorText } from '../core/sideBar/errorText';
 import type { SideBarParts } from './parts';
 
 /** What revealing needs. */

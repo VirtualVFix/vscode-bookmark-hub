@@ -4,7 +4,7 @@ import { Uri, window } from 'vscode';
 import { EXTENSION_ID } from '../constants';
 import type { BookmarkStore } from '../contracts';
 import type { BookmarkNode, FileNode, ProjectNode } from '../core/sideBar/nodes';
-import { clearQuestion } from '../core/sideBar/rows';
+import { clearQuestion, relocateSkippedText } from '../core/sideBar/rows';
 import { keyOf, type Bookmark, type ProjectBookmarks } from '../model';
 import { confirmClear } from '../shared/confirm';
 import type { MissingFiles } from './missing';
@@ -133,9 +133,25 @@ export function createActions(context: ActionsContext): SideBarActions {
       if (picked === undefined) {
         return;
       }
-      const moved = fileBookmarks(context, projectRoot, oldPath, row.open);
-      store.update(moved.map((bookmark) => ({ key: keyOf(bookmark), patch: { path: picked.fsPath } })));
+      // A line holds one bookmark per project, so a bookmark whose line in the new file is taken stays where it is.
+      const taken = new Set(fileBookmarks(context, projectRoot, picked.fsPath, row.open).map((bookmark) => bookmark.line));
+      const updates: Parameters<BookmarkStore['update']>[0][number][] = [];
+      let skipped = 0;
+      for (const bookmark of fileBookmarks(context, projectRoot, oldPath, row.open)) {
+        if (taken.has(bookmark.line)) {
+          skipped += 1;
+        } else {
+          taken.add(bookmark.line);
+          updates.push({ key: keyOf(bookmark), patch: { path: picked.fsPath } });
+        }
+      }
+      if (updates.length > 0) {
+        store.update(updates);
+      }
       context.missing.forget([oldPath, picked.fsPath]);
+      if (skipped > 0) {
+        context.ui.info(relocateSkippedText(skipped));
+      }
     },
 
     removeMissing: removeRow,

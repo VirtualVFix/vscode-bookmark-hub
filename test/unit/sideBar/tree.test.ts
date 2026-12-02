@@ -1,7 +1,7 @@
 // The shape of the Bookmarks tree: buildTree, changedNodes, adoptNodes.
 import * as assert from 'node:assert/strict';
 import type { BookmarkNode, SideBarNode } from '../../../src/core/sideBar/nodes';
-import { adoptNodes, buildTree, changedNodes, type RefreshTargets, type TreeInput } from '../../../src/core/sideBar/tree';
+import { adoptNodes, buildTree, changedNodes, type RefreshTargets, type TreeInput, type TreeModel } from '../../../src/core/sideBar/tree';
 import { isBookmarkTarget, isFileTarget, isProjectTarget } from '../../../src/contracts';
 import { keyOf, type Bookmark, type ProjectBookmarks, type ProjectInfo } from '../../../src/model';
 import { allNodes, find, mark, options, project, render } from './helpers';
@@ -707,5 +707,92 @@ describe('adoptNodes', () => {
     const mapped = targets === 'all' ? [] : targets.map((node) => adopted.node(node.id));
     assert.deepEqual(mapped, [oldA2]);
     assert.equal(bookmarkRow(mapped[0]).bookmark.label, 'renamed');
+  });
+});
+
+describe('a project moving between Open projects and Other projects', () => {
+  const a1 = mark(alpha, 'a1', 'a.ts', 0);
+  const g1 = mark(gamma, 'g1', 'y.ts', 0);
+  const d1 = mark(delta, 'd1', 'x.ts', 0);
+  /** Gamma is an other project; delta keeps the "other" group non-empty after gamma leaves it. */
+  const gammaOther: TreeInput = {
+    openProjects: [alpha],
+    openBookmarks: [a1],
+    other: { loaded: true, projects: [other(gamma, [g1]), other(delta, [d1])] },
+  };
+  /** Gamma is open now. */
+  const gammaOpen: TreeInput = {
+    openProjects: [alpha, gamma],
+    openBookmarks: [a1, g1],
+    other: { loaded: true, projects: [other(delta, [d1])] },
+  };
+
+  /** The project, file and bookmark rows of gamma in `model`. */
+  function gammaRows(model: TreeModel): SideBarNode[] {
+    return [find(model, 'project gamma'), find(model, 'file /w/gamma/y.ts'), bookmarkRow(model.bookmarkNode(keyOf(g1)))];
+  }
+
+  /** The `open` flag of each row; undefined for group rows. */
+  function openFlags(nodes: readonly SideBarNode[]): (boolean | undefined)[] {
+    return nodes.map((node) => (node.kind === 'group' ? undefined : node.open));
+  }
+
+  /** `next` after the diff and adoption the side bar does on a refresh. */
+  function refreshed(previous: TreeModel, next: TreeModel): TreeModel {
+    changedNodes(previous, next);
+    return adoptNodes(previous, next);
+  }
+
+  it('marks the project, file and bookmark rows of a project that became open as open', () => {
+    const adopted = refreshed(buildTree(gammaOther, options()), buildTree(gammaOpen, options()));
+    assert.deepEqual(openFlags(gammaRows(adopted)), [true, true, true]);
+  });
+
+  it('marks the project, file and bookmark rows of a project that became an other project as not open', () => {
+    const adopted = refreshed(buildTree(gammaOpen, options()), buildTree(gammaOther, options()));
+    assert.deepEqual(openFlags(gammaRows(adopted)), [false, false, false]);
+  });
+
+  it('reuses no row object of a project that moved from Other projects to Open projects', () => {
+    const previous = buildTree(gammaOther, options());
+    const before = gammaRows(previous);
+    const adopted = refreshed(previous, buildTree(gammaOpen, options()));
+    const after = gammaRows(adopted);
+    for (const [index, row] of after.entries()) {
+      assert.notEqual(row, before[index], `${row.kind} row was reused`);
+    }
+  });
+
+  it('puts the rows of a project that became open under the "open" group', () => {
+    const adopted = refreshed(buildTree(gammaOther, options()), buildTree(gammaOpen, options()));
+    const [projectRow, fileRow, markRow] = gammaRows(adopted);
+    assert.ok(projectRow && fileRow && markRow);
+    assert.equal(adopted.parent(projectRow), find(adopted, 'group open'));
+    assert.equal(adopted.parent(fileRow), projectRow);
+    assert.equal(adopted.parent(markRow), fileRow);
+  });
+
+  it('gives refresh targets that map to adopted rows covering the moved project', () => {
+    const previous = buildTree(gammaOther, options());
+    const next = buildTree(gammaOpen, options());
+    const targets = changedNodes(previous, next);
+    const adopted = adoptNodes(previous, next);
+    assert.notEqual(targets, 'all');
+    const ids = targets === 'all' ? [] : targets.map((node) => adopted.node(node.id)?.id);
+    // The open group gained gamma and the other group lost it.
+    assert.deepEqual(ids.sort(), [find(adopted, 'group open').id, find(adopted, 'group other').id].sort());
+  });
+
+  it('gives the project, file and bookmark rows of the same root different ids on the open and the other side', () => {
+    const openIds = gammaRows(buildTree(gammaOpen, options())).map((node) => node.id);
+    const otherIds = gammaRows(buildTree(gammaOther, options())).map((node) => node.id);
+    for (const [index, id] of openIds.entries()) {
+      assert.notEqual(id, otherIds[index]);
+    }
+  });
+
+  it('keeps the ids of a project that stays on its side', () => {
+    const ids = (input: TreeInput): string[] => [find(buildTree(input, options()), 'project delta').id, find(buildTree(input, options()), 'file /w/delta/x.ts').id];
+    assert.deepEqual(ids(gammaOther), ids(gammaOpen));
   });
 });

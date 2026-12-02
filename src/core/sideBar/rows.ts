@@ -69,3 +69,8 @@ export function filterMessage(query: string, nothingMatches: boolean): string {
 export function clearQuestion(count: number, where: string): string {
   return `Clear ${count} ${count === 1 ? 'bookmark' : 'bookmarks'} in ${where}?`;
 }
+
+/** The note after Relocate left bookmarks on the old path, because their lines in the new file already have one. */
+export function relocateSkippedText(count: number): string {
+  return count === 1 ? '1 bookmark stayed where it was: its line already has one.' : `${count} bookmarks stayed where they were: their lines already have one.`;
+}

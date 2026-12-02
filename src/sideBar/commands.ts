@@ -22,11 +22,11 @@ export function registerSideBarCommands(env: CommandsEnv): Disposable[] {
 
   // The actions want nodes. The argument may be a node or only the target fields, so make a node from the fields.
   const bookmarkRow = (arg: unknown): BookmarkNode | undefined =>
-    isBookmarkTarget(arg) ? { kind: 'bookmark', id: bookmarkNodeId(arg.bookmark, 0), bookmark: arg.bookmark, open: isOpen(arg.bookmark.projectRoot) } : undefined;
+    isBookmarkTarget(arg) ? { kind: 'bookmark', id: bookmarkNodeId(arg.bookmark, isOpen(arg.bookmark.projectRoot), 0), bookmark: arg.bookmark, open: isOpen(arg.bookmark.projectRoot) } : undefined;
   const fileRow = (arg: unknown): FileNode | undefined =>
-    isFileTarget(arg) ? { kind: 'file', id: fileNodeId(arg.projectRoot, arg.path, 0), projectRoot: arg.projectRoot, path: arg.path, open: isOpen(arg.projectRoot) } : undefined;
+    isFileTarget(arg) ? { kind: 'file', id: fileNodeId(arg.projectRoot, arg.path, isOpen(arg.projectRoot), 0), projectRoot: arg.projectRoot, path: arg.path, open: isOpen(arg.projectRoot) } : undefined;
   const projectRow = (arg: unknown): ProjectNode | undefined =>
-    isProjectTarget(arg) ? { kind: 'project', id: projectNodeId(arg.project.root, 0), project: arg.project, open: arg.open } : undefined;
+    isProjectTarget(arg) ? { kind: 'project', id: projectNodeId(arg.project.root, arg.open, 0), project: arg.project, open: arg.open } : undefined;
 
   const register = (command: string, handler: (arg: unknown) => Promise<void>): Disposable => commands.registerCommand(command, handler);
   /** A row command: runs `action` when the argument makes a row, and does nothing otherwise. */
