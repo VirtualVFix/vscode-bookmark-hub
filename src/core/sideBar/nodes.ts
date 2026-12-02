@@ -1,5 +1,5 @@
 // The elements of the Bookmarks tree. Project, file and bookmark nodes carry the fields of `ProjectTarget`,
-// `FileTarget` and `BookmarkTarget`, so row menus can pass them straight to A's and B's commands.
+// `FileTarget` and `BookmarkTarget`, so row menus can pass them straight to the commands of the other sections (Edit Label, Set Color, Relocate Project, Open Bookmark).
 import type { Bookmark, BookmarkKey, ProjectInfo } from '../../model';
 
 /** The two top-level groups, shown only when Other projects shows. */

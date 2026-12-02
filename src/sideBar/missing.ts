@@ -11,7 +11,7 @@ export function missingResourceUri(path: string): Uri {
   return Uri.file(path).with({ scheme: MISSING_SCHEME });
 }
 
-/** Dims rows whose `resourceUri` has the `MISSING_SCHEME`. Register it once. */
+/** Dims rows whose `resourceUri` has the `MISSING_SCHEME` and gives them the tooltip "File not found". Register it once. */
 export function createMissingDecorationProvider(): FileDecorationProvider {
   return {
     provideFileDecoration: (uri) => (uri.scheme === MISSING_SCHEME ? new FileDecoration(undefined, 'File not found', new ThemeColor('disabledForeground')) : undefined),

@@ -6,7 +6,7 @@ import { isSameOrInside } from '../paths';
 // One collator for every comparison: much faster than `localeCompare` per call, same order.
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 
-/** Compares two paths for display: `localeCompare` with `numeric` and `sensitivity: 'base'`. */
+/** Compares two paths for display: numbers in names count by value (`file2` before `file10`) and case and accents are ignored. */
 export function comparePaths(a: string, b: string): number {
   return collator.compare(a, b);
 }

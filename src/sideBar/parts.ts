@@ -33,7 +33,7 @@ export interface SideBarProvider extends TreeDataProvider<SideBarNode> {
 
 /** The handler of every side bar command. Commands call these with the row they were run on. */
 export interface SideBarActions {
-  /** Title: an unlabeled bookmark at the primary cursor of the active editor. */
+  /** Title: an unlabeled bookmark at the primary cursor of the active editor. Says so, and adds nothing, when there is no file, no project or the line already has one. */
   add(): Promise<void>;
   /** Title: asks for search text and filters the tree; empty text clears the filter. */
   search(): Promise<void>;
@@ -43,11 +43,11 @@ export interface SideBarActions {
   viewAsTree(): Promise<void>;
   /** Title: bookmarks right under each project. */
   viewAsList(): Promise<void>;
-  /** Title: line numbers in bookmark rows. */
+  /** Title: `line:column` in bookmark rows. */
   showPosition(): Promise<void>;
-  /** Title: no line numbers in bookmark rows. */
+  /** Title: no `line:column` in bookmark rows (a list row still shows its file name). */
   hidePosition(): Promise<void>;
-  /** Title: removes every bookmark of the open projects after `confirmClear('sideBar', ...)`. */
+  /** Title: removes every bookmark of the open projects, after `confirmClear('sideBar', ...)`. Other projects are left alone. */
   clearFromAllFiles(): Promise<void>;
   /** Title: drops the missing-file cache, `store.reload()`, full refresh. */
   refresh(): Promise<void>;
@@ -61,7 +61,10 @@ export interface SideBarActions {
   clearProject(row: ProjectNode): Promise<void>;
   /** Other project row: opens its root in a new window. */
   openInNewWindow(row: ProjectNode): Promise<void>;
-  /** Missing file or bookmark row: picks the new file and moves every bookmark of the old path in that project there. */
+  /**
+   * Missing file or bookmark row: picks the new file and moves the bookmarks of the old path in that project there. A
+   * bookmark whose line in the new file already has a bookmark stays on the old path, and an info message counts them.
+   */
   relocateFile(row: FileNode | BookmarkNode): Promise<void>;
   /** Missing bookmark row: removes it. */
   removeMissing(row: BookmarkNode): Promise<void>;
@@ -83,7 +86,7 @@ export interface SideBarParts extends Disposable {
   readonly state: ViewState;
   /** The badge as it should be now, for the view's `badge`. */
   badge(): BadgeData | undefined;
-  /** The view message: the filter text, or undefined without a filter. */
+  /** The view message while a search filter is on (`filterMessage`), else undefined, which lets the welcome views show. */
   message(): string | undefined;
   /** Fires after every refresh and when the badge setting changes: the view updates its badge and message then. */
   readonly onDidRefresh: Event<void>;

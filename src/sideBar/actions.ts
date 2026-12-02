@@ -25,7 +25,7 @@ export interface ActionsContext {
   setFilter(query: string): Promise<void>;
   setViewAsList(value: boolean): Promise<void>;
   setHidePosition(value: boolean): Promise<void>;
-  /** Rebuilds the whole tree at once. */
+  /** Rebuilds the tree now, without the diff, and redraws every row. */
   fullRefresh(): Promise<void>;
 }
 

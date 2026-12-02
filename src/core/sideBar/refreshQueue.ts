@@ -7,7 +7,7 @@ interface Disposable {
   dispose(): void;
 }
 
-/** Store changes wait this long, so typing in a file with bookmarks refreshes the tree once per pause. */
+/** Refreshes asked for by store changes start at least this far apart, so typing in a file with bookmarks doesn't rebuild the tree on every key. */
 const COALESCE_MS = 100;
 
 /** A coalesced refresh waiting for its timer. `done` resolves when the refresh that follows has fired. */
@@ -53,8 +53,8 @@ export class RefreshQueue implements Disposable {
 
   /**
    * Runs `task` for a store change. The first change after a quiet spell goes out at once, so a single change shows
-   * without delay. Changes that follow within `COALESCE_MS` of a run wait for its end and share one trailing run, so
-   * typing in a file with bookmarks still refreshes at most once per window.
+   * without delay. Changes that come within `COALESCE_MS` of the last such run share one trailing run, which starts when
+   * that window ends. So a burst of changes refreshes at most once per window. Ignored while a coalesced run is pending.
    */
   schedule(task: () => Promise<void>): void {
     if (this.pending !== undefined || this.disposed) {
