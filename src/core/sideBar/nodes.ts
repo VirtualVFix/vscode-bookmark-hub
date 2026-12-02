@@ -1,0 +1,65 @@
+// The elements of the Bookmarks tree. Project, file and bookmark nodes carry the fields of `ProjectTarget`,
+// `FileTarget` and `BookmarkTarget`, so row menus can pass them straight to A's and B's commands.
+import type { Bookmark, BookmarkKey, ProjectInfo } from '../../model';
+
+/** The two top-level groups, shown only when Other projects shows. */
+export type GroupKind = 'open' | 'other';
+
+/** "Open projects" or "Other projects". */
+export interface GroupNode {
+  readonly kind: 'group';
+  readonly id: string;
+  readonly group: GroupKind;
+}
+
+/** A project row. A `ProjectTarget`. `project` is updated in place when the node is reused. */
+export interface ProjectNode {
+  readonly kind: 'project';
+  readonly id: string;
+  project: ProjectInfo;
+  /** False under "Other projects". */
+  readonly open: boolean;
+}
+
+/** A file row. A `FileTarget`. */
+export interface FileNode {
+  readonly kind: 'file';
+  readonly id: string;
+  readonly projectRoot: string;
+  /** Absolute path of the file. */
+  readonly path: string;
+  /** False for a file of an other project. */
+  readonly open: boolean;
+}
+
+/** A bookmark row. A `BookmarkTarget`. `bookmark` is updated in place when the node is reused. */
+export interface BookmarkNode {
+  readonly kind: 'bookmark';
+  readonly id: string;
+  bookmark: Bookmark;
+  /** False for a bookmark of an other project. */
+  readonly open: boolean;
+}
+
+/** Any row of the tree. */
+export type SideBarNode = GroupNode | ProjectNode | FileNode | BookmarkNode;
+
+/** Id of a group row. `epoch` is part of every id, see `TreeOptions.epoch`. */
+export function groupNodeId(group: GroupKind, epoch: number): string {
+  return `${epoch}/group/${group}`;
+}
+
+/** Id of a project row. */
+export function projectNodeId(root: string, epoch: number): string {
+  return `${epoch}/project/${root}`;
+}
+
+/** Id of a file row: one per project and path. */
+export function fileNodeId(projectRoot: string, path: string, epoch: number): string {
+  return `${epoch}/file/${projectRoot}\u0000${path}`;
+}
+
+/** Id of a bookmark row. Bookmark ids are unique only within a project, so the root is part of it. */
+export function bookmarkNodeId(key: BookmarkKey, epoch: number): string {
+  return `${epoch}/bookmark/${key.projectRoot}\u0000${key.id}`;
+}
