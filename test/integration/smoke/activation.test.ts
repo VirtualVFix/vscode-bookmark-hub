@@ -1,6 +1,6 @@
 // The extension starts in the two-folder workspace and exports its store.
 import * as assert from 'node:assert/strict';
-import { extensions } from 'vscode';
+import { extensions, workspace } from 'vscode';
 import { EXTENSION_ID } from '../../../src/constants';
 import type { BookmarkHubApi } from '../../../src/contracts';
 
@@ -15,5 +15,9 @@ describe('activation in a multi-root workspace', () => {
       ['alpha', 'beta'],
     );
     assert.ok(api.test, 'test hooks are missing in test mode');
+  });
+
+  it('runs with the chat input off, so editor commands reach the editor', () => {
+    assert.equal(workspace.getConfiguration('chat').get('disableAIFeatures'), true);
   });
 });

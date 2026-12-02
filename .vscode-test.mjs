@@ -1,5 +1,5 @@
 import { defineConfig } from '@vscode/test-cli';
-import { cpSync, mkdtempSync, rmSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -12,8 +12,14 @@ function freshFixture(name) {
   return copy;
 }
 
+// User settings for every test window. VS Code 1.149 leaves focus in the chat input of a window that
+// lacks OS focus, so editor commands like deleteLines or undo miss the editor. Older builds ignore the key.
+const TEST_USER_SETTINGS = { 'chat.disableAIFeatures': true };
+
 function common(name) {
   const userDataDir = mkdtempSync(join(tmpdir(), `bookmark-hub-test-${name}-`));
+  mkdirSync(join(userDataDir, 'User'), { recursive: true });
+  writeFileSync(join(userDataDir, 'User', 'settings.json'), JSON.stringify(TEST_USER_SETTINGS, null, 2));
   return {
     version: 'stable',
     launchArgs: ['--disable-extensions', '--disable-workspace-trust', `--user-data-dir=${userDataDir}`],
