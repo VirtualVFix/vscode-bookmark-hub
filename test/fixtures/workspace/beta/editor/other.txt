@@ -1,0 +1,10 @@
+other 0 north
+other 1 south
+other 2 east
+other 3 west
+other 4 up
+other 5 down
+other 6 left
+other 7 right
+other 8 inside
+other 9 outside

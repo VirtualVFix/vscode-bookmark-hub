@@ -1,0 +1,415 @@
+// Bookmarks follow real edits in the editor: VS Code's own commands, workspace edits, undo and redo.
+import * as assert from 'node:assert/strict';
+import { commands, Position, Range, Selection, TabInputText, ViewColumn, window, WorkspaceEdit, workspace } from 'vscode';
+import {
+  addBookmarks,
+  bookmarksOf,
+  closeAllEditors,
+  current,
+  eventually,
+  FILES,
+  focusEditor,
+  fixtureDocument,
+  fixturePath,
+  fixtureUri,
+  hasTab,
+  linesOf,
+  openFixture,
+  pressKey,
+  setSetting,
+  sleep,
+  useEditorEnv,
+  waitFor,
+} from './helpers';
+
+describe('editor: following edits', () => {
+  const env = useEditorEnv();
+
+  it('deleteLines on a bookmarked line removes its bookmark', async () => {
+    await addBookmarks(env.store, FILES.lines, [{ line: 5 }, { line: 9 }]);
+    const editor = await openFixture(FILES.lines);
+    await pressKey(editor.document, 'editor.action.deleteLines', { cursors: [[5, 2]] });
+    await eventually(() => assert.deepEqual(linesOf(env.store, FILES.lines), [8]));
+  });
+
+  it('deleteLines above a bookmark shifts it up by one and keeps its lineText', async () => {
+    const [bookmark] = await addBookmarks(env.store, FILES.lines, [{ line: 9 }]);
+    assert.ok(bookmark);
+    const editor = await openFixture(FILES.lines);
+    await pressKey(editor.document, 'editor.action.deleteLines', { cursors: [[2, 0]] });
+    await eventually(() => assert.equal(current(env.store, bookmark).line, 8));
+    assert.equal(current(env.store, bookmark).lineText, '09 juniper berry');
+  });
+
+  it('a shift of several bookmarks reaches the store as one change', async () => {
+    await addBookmarks(env.store, FILES.lines, [{ line: 9 }, { line: 12 }]);
+    const editor = await openFixture(FILES.lines);
+    let changes = 0;
+    const listener = env.store.onDidChange(() => {
+      changes += 1;
+    });
+    try {
+      await pressKey(editor.document, 'editor.action.deleteLines', { cursors: [[2, 0]] });
+      await eventually(() => assert.deepEqual(linesOf(env.store, FILES.lines), [8, 11]));
+      await sleep(300);
+      assert.equal(changes, 1);
+    } finally {
+      listener.dispose();
+    }
+  });
+
+  it('undo brings back a bookmark removed by deleteLines with the same id, label, color and creation time', async () => {
+    const [bookmark] = await addBookmarks(env.store, FILES.lines, [{ line: 5, column: 2, label: 'keep me', color: 'green' }]);
+    assert.ok(bookmark);
+    const editor = await openFixture(FILES.lines);
+    await pressKey(editor.document, 'editor.action.deleteLines', { cursors: [[5, 0]] });
+    await eventually(() => assert.equal(env.store.get(bookmark), undefined));
+    assert.equal(env.hooks.removedHistorySize(fixturePath(FILES.lines)), 1);
+
+    await pressKey(editor.document, 'undo');
+    await eventually(() => assert.ok(env.store.get(bookmark), 'bookmark back after undo'));
+    const back = current(env.store, bookmark);
+    assert.equal(back.line, 5);
+    assert.equal(back.label, 'keep me');
+    assert.equal(back.color, 'green');
+    assert.equal(back.created, bookmark.created);
+    assert.equal(back.lineText, '05 fig leaf');
+  });
+
+  it('redo removes the restored bookmark again', async () => {
+    const [bookmark] = await addBookmarks(env.store, FILES.lines, [{ line: 5 }]);
+    assert.ok(bookmark);
+    const editor = await openFixture(FILES.lines);
+    await pressKey(editor.document, 'editor.action.deleteLines', { cursors: [[5, 0]] });
+    await eventually(() => assert.equal(env.store.get(bookmark), undefined));
+    await pressKey(editor.document, 'undo');
+    await eventually(() => assert.ok(env.store.get(bookmark), 'bookmark back after undo'));
+    await pressKey(editor.document, 'redo');
+    await eventually(() => assert.equal(env.store.get(bookmark), undefined));
+    await pressKey(editor.document, 'undo');
+    await eventually(() => assert.equal(current(env.store, bookmark).line, 5));
+  });
+
+  it('keepOnLineDelete: deleteLines moves the bookmark to the next line and takes its text', async () => {
+    await setSetting('keepOnLineDelete', true);
+    const [bookmark] = await addBookmarks(env.store, FILES.lines, [{ line: 5 }]);
+    assert.ok(bookmark);
+    const editor = await openFixture(FILES.lines);
+    await pressKey(editor.document, 'editor.action.deleteLines', { cursors: [[5, 0]] });
+    await eventually(() => assert.equal(current(env.store, bookmark).lineText, '06 grape vine'));
+    assert.equal(current(env.store, bookmark).line, 5);
+  });
+
+  it('keepOnLineDelete: the bookmark is removed when the next line already has one', async () => {
+    await setSetting('keepOnLineDelete', true);
+    const [deleted, next] = await addBookmarks(env.store, FILES.lines, [{ line: 5 }, { line: 6 }]);
+    assert.ok(deleted && next);
+    const editor = await openFixture(FILES.lines);
+    await pressKey(editor.document, 'editor.action.deleteLines', { cursors: [[5, 0]] });
+    await eventually(() => assert.equal(env.store.get(deleted), undefined));
+    assert.equal(current(env.store, next).line, 5);
+  });
+
+  it('keepOnLineDelete off: deleteLines removes the bookmark', async () => {
+    await setSetting('keepOnLineDelete', false);
+    const [bookmark] = await addBookmarks(env.store, FILES.lines, [{ line: 5 }]);
+    assert.ok(bookmark);
+    const editor = await openFixture(FILES.lines);
+    await pressKey(editor.document, 'editor.action.deleteLines', { cursors: [[5, 0]] });
+    await eventually(() => assert.equal(env.store.get(bookmark), undefined));
+  });
+
+  it('Enter at the start of the bookmarked line moves the bookmark down with its text', async () => {
+    const [bookmark] = await addBookmarks(env.store, FILES.lines, [{ line: 7 }]);
+    assert.ok(bookmark);
+    const editor = await openFixture(FILES.lines);
+    await pressKey(editor.document, 'type', { cursors: [[7, 0]], args: { text: '\n' } });
+    await eventually(() => assert.equal(current(env.store, bookmark).line, 8));
+    assert.equal(current(env.store, bookmark).lineText, '07 hazel nut');
+  });
+
+  it('Enter at the end of the bookmarked line keeps the bookmark', async () => {
+    const [bookmark] = await addBookmarks(env.store, FILES.lines, [{ line: 7 }]);
+    assert.ok(bookmark);
+    const editor = await openFixture(FILES.lines);
+    await pressKey(editor.document, 'type', { cursors: [[7, '07 hazel nut'.length]], args: { text: '\n' } });
+    assert.equal(editor.document.lineCount, 22);
+    assert.equal(current(env.store, bookmark).line, 7);
+    assert.equal(current(env.store, bookmark).lineText, '07 hazel nut');
+  });
+
+  it('typing inside the bookmarked line keeps the bookmark and updates its lineText', async () => {
+    const [bookmark] = await addBookmarks(env.store, FILES.lines, [{ line: 7 }]);
+    assert.ok(bookmark);
+    const editor = await openFixture(FILES.lines);
+    await pressKey(editor.document, 'type', { cursors: [[7, 3]], args: { text: 'big ' } });
+    await eventually(() => assert.equal(current(env.store, bookmark).lineText, '07 big hazel nut'));
+    assert.equal(current(env.store, bookmark).line, 7);
+  });
+
+  it('joining a bookmarked line into an unmarked upper line moves the bookmark up', async () => {
+    const [bookmark] = await addBookmarks(env.store, FILES.lines, [{ line: 7 }]);
+    assert.ok(bookmark);
+    const editor = await openFixture(FILES.lines);
+    await pressKey(editor.document, 'deleteLeft', { cursors: [[7, 0]] });
+    await eventually(() => assert.equal(current(env.store, bookmark).line, 6));
+    assert.equal(current(env.store, bookmark).lineText, '06 grape vine07 hazel nut');
+  });
+
+  it('joining two bookmarked lines keeps the upper bookmark and removes the lower one', async () => {
+    const [upper, lower] = await addBookmarks(env.store, FILES.lines, [{ line: 6 }, { line: 7 }]);
+    assert.ok(upper && lower);
+    const editor = await openFixture(FILES.lines);
+    await pressKey(editor.document, 'deleteLeft', { cursors: [[7, 0]] });
+    await eventually(() => assert.equal(env.store.get(lower), undefined));
+    assert.equal(current(env.store, upper).line, 6);
+  });
+
+  it('moveLinesDownAction moves the bookmark with its line', async () => {
+    const [bookmark] = await addBookmarks(env.store, FILES.lines, [{ line: 4 }]);
+    assert.ok(bookmark);
+    const editor = await openFixture(FILES.lines);
+    await pressKey(editor.document, 'editor.action.moveLinesDownAction', { cursors: [[4, 1]] });
+    await eventually(() => assert.equal(current(env.store, bookmark).line, 5));
+    assert.equal(current(env.store, bookmark).lineText, '04 elder flower');
+  });
+
+  it('moveLinesDownAction keeps the bookmark of the line it passed, one line up', async () => {
+    const [moved, passed] = await addBookmarks(env.store, FILES.lines, [{ line: 4 }, { line: 5 }]);
+    assert.ok(moved && passed);
+    const editor = await openFixture(FILES.lines);
+    await pressKey(editor.document, 'editor.action.moveLinesDownAction', { cursors: [[4, 0]] });
+    await eventually(() => assert.equal(current(env.store, moved).line, 5));
+    assert.equal(current(env.store, passed).line, 4);
+    assert.equal(current(env.store, passed).lineText, '05 fig leaf');
+  });
+
+  it('moveLinesUpAction moves the bookmark with its line and the line it passed keeps its own', async () => {
+    const [passed, moved] = await addBookmarks(env.store, FILES.lines, [{ line: 3 }, { line: 4 }]);
+    assert.ok(passed && moved);
+    const editor = await openFixture(FILES.lines);
+    await pressKey(editor.document, 'editor.action.moveLinesUpAction', { cursors: [[4, 0]] });
+    await eventually(() => assert.equal(current(env.store, moved).line, 3));
+    assert.equal(current(env.store, passed).line, 4);
+    assert.equal(current(env.store, passed).lineText, '03 date palm');
+  });
+
+  it('a whole-document replace moves each bookmark to the line holding its text', async () => {
+    const [bookmark] = await addBookmarks(env.store, FILES.lines, [{ line: 3 }]);
+    assert.ok(bookmark);
+    const editor = await openFixture(FILES.lines);
+    const document = editor.document;
+    const replacement = ['first new line', 'second new line', '  03 date palm', 'tail', ''].join('\n');
+    const edit = new WorkspaceEdit();
+    edit.replace(document.uri, new Range(new Position(0, 0), document.lineAt(document.lineCount - 1).range.end), replacement);
+    assert.ok(await workspace.applyEdit(edit));
+    await eventually(() => assert.equal(current(env.store, bookmark).line, 2));
+    assert.equal(current(env.store, bookmark).lineText, '03 date palm');
+  });
+
+  it('a whole-document replace keeps a bookmark whose text is gone on its line, clamped to the last line', async () => {
+    const [bookmark] = await addBookmarks(env.store, FILES.lines, [{ line: 15 }]);
+    assert.ok(bookmark);
+    const editor = await openFixture(FILES.lines);
+    const document = editor.document;
+    const replacement = ['one', 'two', 'three'].join('\n');
+    const edit = new WorkspaceEdit();
+    edit.replace(document.uri, new Range(new Position(0, 0), document.lineAt(document.lineCount - 1).range.end), replacement);
+    assert.ok(await workspace.applyEdit(edit));
+    await eventually(() => assert.equal(current(env.store, bookmark).line, 2));
+  });
+
+  it('several changes in one edit shift each bookmark by the lines added above it', async () => {
+    const [first, second] = await addBookmarks(env.store, FILES.lines, [{ line: 5 }, { line: 10 }]);
+    assert.ok(first && second);
+    const editor = await openFixture(FILES.lines);
+    const edit = new WorkspaceEdit();
+    edit.insert(editor.document.uri, new Position(2, 0), 'inserted a\n');
+    edit.insert(editor.document.uri, new Position(7, 0), 'inserted b\ninserted c\n');
+    assert.ok(await workspace.applyEdit(edit));
+    await eventually(() => {
+      assert.equal(current(env.store, first).line, 6);
+      assert.equal(current(env.store, second).line, 13);
+    });
+  });
+
+  it('edits in a file that is not the active editor move its bookmarks too', async () => {
+    const [bookmark] = await addBookmarks(env.store, FILES.other, [{ line: 6 }]);
+    assert.ok(bookmark);
+    await openFixture(FILES.other);
+    await openFixture(FILES.lines);
+    const edit = new WorkspaceEdit();
+    edit.insert(fixtureUri(FILES.other), new Position(0, 0), 'new top line\n');
+    assert.ok(await workspace.applyEdit(edit));
+    await eventually(() => assert.equal(current(env.store, bookmark).line, 7));
+  });
+
+  it('a bookmark whose line text moved while the file was closed goes to its text when the file opens', async () => {
+    await closeAllEditors();
+    const [bookmark] = env.store.add([{ path: fixturePath(FILES.second), line: 1, column: 0, lineText: 'second 6 blue whale' }]);
+    assert.ok(bookmark);
+    await openFixture(FILES.second);
+    await eventually(() => assert.equal(current(env.store, bookmark).line, 6));
+    assert.deepEqual(bookmarksOf(env.store, FILES.second).length, 1);
+  });
+
+  it('undo of a later delete does not bring back a bookmark deleted earlier because the same text is there', async () => {
+    const [bookmark] = await addBookmarks(env.store, FILES.lines, [{ line: 3 }]);
+    assert.ok(bookmark);
+    const editor = await openFixture(FILES.lines);
+    const document = editor.document;
+    // Line 9 gets the text of the bookmarked line 3, so the text exists twice.
+    const edit = new WorkspaceEdit();
+    edit.replace(document.uri, document.lineAt(9).range, '03 date palm');
+    assert.ok(await workspace.applyEdit(edit));
+    await pressKey(document, 'editor.action.deleteLines', { cursors: [[3, 0]] });
+    await eventually(() => assert.equal(env.store.get(bookmark), undefined));
+    // The copy is now on line 8. Delete it, then undo that delete only.
+    assert.equal(document.lineAt(8).text, '03 date palm');
+    await pressKey(document, 'editor.action.deleteLines', { cursors: [[8, 0]] });
+    await pressKey(document, 'undo');
+    assert.equal(document.lineAt(8).text, '03 date palm');
+    await sleep(300);
+    assert.equal(env.store.get(bookmark), undefined, 'the bookmark did not jump to the copy');
+    assert.equal(env.hooks.removedHistorySize(fixturePath(FILES.lines)), 1);
+    // Undoing the first delete brings it back where it was.
+    await pressKey(document, 'undo');
+    await eventually(() => assert.equal(current(env.store, bookmark).line, 3));
+  });
+
+  it('a multi-cursor delete of two big blocks removes the bookmarks on their lines, and undo brings them back', async () => {
+    const [inFirst, kept, inSecond] = await addBookmarks(env.store, FILES.lines, [{ line: 3 }, { line: 9 }, { line: 12 }]);
+    assert.ok(inFirst && kept && inSecond);
+    const document = (await openFixture(FILES.lines)).document;
+    const editor = await focusEditor(document);
+    // Lines 0 to 8 and 10 to 18: nine tenths of the text, in two pieces, with nothing written back.
+    editor.selections = [new Selection(0, 0, 9, 0), new Selection(10, 0, 19, 0)];
+    await waitFor(() => editor.selections.length === 2, 'both selections');
+    const version = document.version;
+    await commands.executeCommand('deleteLeft');
+    await waitFor(() => document.version !== version, 'the delete');
+    await eventually(() => {
+      assert.equal(env.store.get(inFirst), undefined);
+      assert.equal(env.store.get(inSecond), undefined);
+      assert.equal(current(env.store, kept).line, 0);
+    });
+
+    await pressKey(document, 'undo');
+    await eventually(() => {
+      assert.equal(current(env.store, inFirst).line, 3);
+      assert.equal(current(env.store, inSecond).line, 12);
+      assert.equal(current(env.store, kept).line, 9);
+    });
+  });
+
+  it('a rewrite of most of the document records the bookmarks it removes, and undo brings them back', async () => {
+    const [upper, lower] = await addBookmarks(env.store, FILES.lines, [{ line: 3 }, { line: 4 }]);
+    assert.ok(upper && lower);
+    const document = (await openFixture(FILES.lines)).document;
+    // VS Code turns this replacement into many small deletes: a rewrite. The new text is three lines long.
+    const edit = new WorkspaceEdit();
+    edit.replace(document.uri, new Range(new Position(0, 0), document.lineAt(document.lineCount - 1).range.end), ['one', 'two', 'three'].join('\n'));
+    assert.ok(await workspace.applyEdit(edit));
+    assert.equal(document.lineCount, 3);
+    // Both texts are gone and both lines are past the end: they clamp to the last line, and the lower one finds it taken.
+    await eventually(() => assert.equal(env.store.get(lower), undefined));
+    assert.equal(current(env.store, upper).line, 2);
+    assert.equal(env.hooks.removedHistorySize(fixturePath(FILES.lines)), 1);
+
+    // Undoing a rewrite is another diff, of many small inserts: the removed bookmark finds its text again.
+    await pressKey(document, 'undo');
+    await eventually(() => assert.equal(current(env.store, lower).line, 4));
+    assert.equal(current(env.store, lower).lineText, '04 elder flower');
+  });
+
+  it('undo of a rewrite does not bring back a bookmark deleted before it, though the same text is on another line', async () => {
+    const [bookmark] = await addBookmarks(env.store, FILES.lines, [{ line: 5 }]);
+    assert.ok(bookmark);
+    const document = (await openFixture(FILES.lines)).document;
+    // Line 15 gets the text of the bookmarked line 5, so the text exists twice.
+    const copy = new WorkspaceEdit();
+    copy.replace(document.uri, document.lineAt(15).range, '05 fig leaf');
+    assert.ok(await workspace.applyEdit(copy));
+    await pressKey(document, 'editor.action.deleteLines', { cursors: [[5, 0]] });
+    await eventually(() => assert.equal(env.store.get(bookmark), undefined));
+    // A rewrite of the whole text, then its undo.
+    const rewrite = new WorkspaceEdit();
+    rewrite.replace(document.uri, new Range(new Position(0, 0), document.lineAt(document.lineCount - 1).range.end), ['one', 'two', 'three'].join('\n'));
+    assert.ok(await workspace.applyEdit(rewrite));
+    assert.equal(document.lineCount, 3);
+    await pressKey(document, 'undo');
+    assert.equal(document.lineCount, 20);
+    await sleep(300);
+    assert.equal(env.store.get(bookmark), undefined, 'the bookmark did not come back on the copy');
+  });
+
+  it('undo of the delete brings the bookmark back after a rewrite and the undo of that rewrite', async () => {
+    const [bookmark] = await addBookmarks(env.store, FILES.lines, [{ line: 5 }]);
+    assert.ok(bookmark);
+    const document = (await openFixture(FILES.lines)).document;
+    await pressKey(document, 'editor.action.deleteLines', { cursors: [[5, 0]] });
+    await eventually(() => assert.equal(env.store.get(bookmark), undefined));
+    const rewrite = new WorkspaceEdit();
+    rewrite.replace(document.uri, new Range(new Position(0, 0), document.lineAt(document.lineCount - 1).range.end), ['one', 'two', 'three'].join('\n'));
+    assert.ok(await workspace.applyEdit(rewrite));
+    assert.equal(document.lineCount, 3);
+    await pressKey(document, 'undo');
+    assert.equal(document.lineCount, 20);
+    await pressKey(document, 'undo');
+    assert.equal(document.lineCount, 21);
+    await eventually(() => assert.equal(current(env.store, bookmark).line, 5));
+    assert.equal(current(env.store, bookmark).lineText, '05 fig leaf');
+  });
+
+  it('keeps the removed bookmarks of a document that only a diff editor shows', async () => {
+    const [bookmark] = await addBookmarks(env.store, FILES.lines, [{ line: 5 }]);
+    assert.ok(bookmark);
+    const document = await fixtureDocument(FILES.lines);
+    // The document is shown as the modified side of a diff only: no text tab shows it.
+    await commands.executeCommand('vscode.diff', fixtureUri(FILES.second), document.uri, 'second.txt <-> lines.txt', { preview: false });
+    await waitFor(() => window.visibleTextEditors.some((editor) => editor.document === document), 'the diff editor');
+    assert.equal(hasTab(document.uri), false);
+    const edit = new WorkspaceEdit();
+    edit.delete(document.uri, new Range(5, 0, 6, 0));
+    assert.ok(await workspace.applyEdit(edit));
+    await eventually(() => assert.equal(env.store.get(bookmark), undefined));
+    assert.equal(env.hooks.removedHistorySize(fixturePath(FILES.lines)), 1);
+
+    // Another tab opens: the tabs changed, and the history of a document nothing shows would go.
+    await openFixture(FILES.other, { viewColumn: ViewColumn.Beside });
+    await sleep(300);
+    assert.equal(env.hooks.removedHistorySize(fixturePath(FILES.lines)), 1, 'the history of a file shown in a diff stays');
+  });
+
+  it('drops the removed bookmarks of a document that no tab shows', async () => {
+    const [bookmark] = await addBookmarks(env.store, FILES.lines, [{ line: 5 }]);
+    assert.ok(bookmark);
+    const document = (await openFixture(FILES.lines)).document;
+    await pressKey(document, 'editor.action.deleteLines', { cursors: [[5, 0]] });
+    await eventually(() => assert.equal(env.store.get(bookmark), undefined));
+    assert.equal(env.hooks.removedHistorySize(fixturePath(FILES.lines)), 1);
+    await openFixture(FILES.second);
+    for (const group of window.tabGroups.all) {
+      for (const tab of group.tabs) {
+        if (tab.input instanceof TabInputText && tab.input.uri.toString() === document.uri.toString()) {
+          await window.tabGroups.close(tab);
+        }
+      }
+    }
+    await eventually(() => assert.equal(env.hooks.removedHistorySize(fixturePath(FILES.lines)), 0));
+  });
+
+  it('a reload of the store puts a bookmark whose line was changed back on the line with its text', async () => {
+    const [bookmark] = await addBookmarks(env.store, FILES.lines, [{ line: 3 }]);
+    assert.ok(bookmark);
+    await openFixture(FILES.lines);
+    // A change that names its path is not validated: another section knows what it means.
+    env.store.update([{ key: bookmark, patch: { line: 7 } }]);
+    await sleep(300);
+    assert.equal(current(env.store, bookmark).line, 7);
+    // A reload tells the store changed as a whole: bookmarks are checked against the open files.
+    await env.store.reload();
+    await eventually(() => assert.equal(current(env.store, bookmark).line, 3));
+    assert.equal(current(env.store, bookmark).lineText, '03 date palm');
+  });
+});
