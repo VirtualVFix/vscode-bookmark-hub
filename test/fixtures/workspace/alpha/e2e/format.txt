@@ -1,0 +1,9 @@
+function alpha() {
+return 'alpha';
+}
+function beta() {
+return 'beta';
+}
+function gamma() {
+return 'gamma';
+}

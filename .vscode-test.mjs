@@ -29,6 +29,8 @@ function common(name) {
 
 const multi = freshFixture('multi');
 const single = freshFixture('single');
+// No folder is opened from this copy: the empty window's tests open its files by absolute path.
+freshFixture('empty');
 
 export default defineConfig([
   {
@@ -44,5 +46,11 @@ export default defineConfig([
     label: 'single',
     files: 'out/test/integration/single/**/*.test.js',
     workspaceFolder: `${single}/alpha`,
+  },
+  {
+    // No folder at all: the welcome view's state and the add commands' "open a folder" text.
+    ...common('empty'),
+    label: 'empty',
+    files: 'out/test/integration/empty/**/*.test.js',
   },
 ]);
