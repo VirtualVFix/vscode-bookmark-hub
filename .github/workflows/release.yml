@@ -79,9 +79,10 @@ jobs:
       - name: Build the .vsix
         run: npm run package
 
+      # Its own name: the CI job of this run uploads a `vsix` artifact too, and publish must get this one.
       - uses: actions/upload-artifact@v7
         with:
-          name: vsix
+          name: release-vsix
           path: "*.vsix"
           if-no-files-found: error
 
@@ -129,7 +130,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: vsix
+          name: release-vsix
 
       - uses: actions/setup-node@v7
         with:
