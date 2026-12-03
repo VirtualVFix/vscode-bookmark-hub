@@ -119,8 +119,8 @@ describe('e2e: bookmarks survive edits', () => {
     assert.deepEqual(await onDisk(env, returnGamma.id), { line: 9, lineText: "return 'gamma';" });
   });
 
-  // BUG: a formatter that reorders lines leaves bookmarks on the old line numbers: VS Code's minimal diff edits inside lines, so lineText follows the new text instead.
-  it.skip('Format Document that reorders the functions keeps each bookmark on its text', async () => {
+  // VS Code sends the reorder as a minimal diff of small in-line edits, not as one replace.
+  it('Format Document that reorders the functions keeps each bookmark on its text', async () => {
     useFormatter(env, REORDERED);
     const { editor, bookmarks } = await formatFileWithBookmarks(env, [0, 4, 7]);
     await pressKey(editor.document, 'editor.action.formatDocument');
@@ -129,8 +129,7 @@ describe('e2e: bookmarks survive edits', () => {
     await waitFor(() => linesNow(env, bookmarks).join() === '8,5,1', 5000, `lines 8, 5, 1, now ${linesNow(env, bookmarks).join()}`);
   });
 
-  // BUG: same as above through a WorkspaceEdit replacing the whole document: the bookmark on "return 'gamma';" ends on line 9 ("return 'alpha';").
-  it.skip('a whole-document WorkspaceEdit that reorders the functions keeps each bookmark on its text', async () => {
+  it('a whole-document WorkspaceEdit that reorders the functions keeps each bookmark on its text', async () => {
     const { editor, bookmarks } = await formatFileWithBookmarks(env, [7]);
     const edit = new WorkspaceEdit();
     edit.replace(editor.document.uri, wholeRange(editor.document), REORDERED);

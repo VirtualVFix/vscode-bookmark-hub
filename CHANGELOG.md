@@ -30,7 +30,7 @@ All notable changes to Bookmark Hub are listed here, newest first.
 - Added List, List from All Files and List from All Projects with a live preview. Escape restores the editor, its selections and its scroll position.
 - Added Clear and Clear from All Files with the `confirmClear` question.
 - Added Export with `export.pattern`: the variables `$project`, `$file`, `$path`, `$line`, `$column`, `$label` and `$content`, a table header built from the pattern, and escaping in tables.
-- Added following edits. Bookmarks stay with their text through Enter, deleted and joined lines, moved lines, pasted text, formatters that re-indent or add lines, and files reloaded from disk. A formatter that reorders lines can leave bookmarks on their old line numbers. `keepOnLineDelete` keeps a bookmark when its line is deleted.
+- Added following edits. Bookmarks stay with their text through Enter, deleted and joined lines, moved lines, pasted text, formatters that re-indent, add or reorder lines, and files reloaded from disk. `keepOnLineDelete` keeps a bookmark when its line is deleted.
 - Added undo. Bookmarks that an edit removed come back when you undo it.
 - Added a check of each file's bookmarks against their line text when the file opens or the storage file reloads.
 - Added the Bookmarks submenus in the editor context and title menus, the line number menu, and the setting `bookmarkHub.showCommandsInContextMenu`.

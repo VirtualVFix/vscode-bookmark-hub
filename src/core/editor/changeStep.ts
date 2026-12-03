@@ -28,6 +28,8 @@ export interface Resolution {
   readonly bookmarks: TrackedBookmark[];
   readonly unplaced: Unplaced[];
   readonly span: Span;
+  /** Ids of bookmarks a deleted line left on the line that took its place (keepOnLineDelete). */
+  readonly held: readonly string[];
 }
 
 /** The document and bookmarks after one change. */
@@ -36,6 +38,7 @@ export interface StepResult {
   readonly bookmarks: TrackedBookmark[];
   readonly unplaced: Unplaced[];
   readonly span: Span;
+  readonly held: readonly string[];
 }
 
 /** What the change left of the text before and after its range, and the lines it wrote. */
@@ -64,6 +67,8 @@ interface Edit {
 interface Resolved {
   readonly kept: TrackedBookmark[];
   readonly unplaced: Unplaced[];
+  /** Ids of bookmarks kept only because their line was deleted and keepOnLineDelete is on. */
+  readonly held?: readonly string[];
 }
 
 /** Whether `text` has more than whitespace. */
@@ -100,6 +105,7 @@ function resolveRegion(inside: readonly TrackedBookmark[], edit: Edit): Resolved
   const taken = new Set<number>();
   const kept: TrackedBookmark[] = [];
   const unplaced: Unplaced[] = [];
+  const held: string[] = [];
 
   const settle = (b: TrackedBookmark, line: number): void => {
     if (taken.has(line)) {
@@ -143,12 +149,13 @@ function resolveRegion(inside: readonly TrackedBookmark[], edit: Edit): Resolved
 
   for (const b of deleted) {
     if (edit.keepOnLineDelete) {
+      held.push(b.id);
       settle(b, lastNew);
     } else {
       unplaced.push(unplacedFrom(b, edit));
     }
   }
-  return { kept, unplaced };
+  return { kept, unplaced, held };
 }
 
 /** Bookmarks of a whole-document replacement: each goes to a line with its text. */
@@ -232,8 +239,8 @@ export function resolveChange(
       inside.push(b);
     }
   }
-  const resolved = inside.length === 0 ? { kept: [], unplaced: [] } : resolveInside(inside, edit, change);
-  return { written, bookmarks: [...result, ...resolved.kept], unplaced: resolved.unplaced, span };
+  const resolved: Resolved = inside.length === 0 ? { kept: [], unplaced: [] } : resolveInside(inside, edit, change);
+  return { written, bookmarks: [...result, ...resolved.kept], unplaced: resolved.unplaced, span, held: resolved.held ?? [] };
 }
 
 /**
@@ -249,5 +256,5 @@ export function applyChange(
   const source: ChangeSource = { lineAt: (line) => lines[line] ?? '', lineCount: lines.length, lastLine: lines[lines.length - 1] ?? '' };
   const resolution = resolveChange(source, bookmarks, change, keepOnLineDelete);
   spliceLines(lines, resolution.span, resolution.written);
-  return { lines, bookmarks: resolution.bookmarks, unplaced: resolution.unplaced, span: resolution.span };
+  return { lines, bookmarks: resolution.bookmarks, unplaced: resolution.unplaced, span: resolution.span, held: resolution.held };
 }

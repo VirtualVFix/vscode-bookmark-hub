@@ -324,8 +324,9 @@ Bookmarks stay with their text while you edit. Every open file that has bookmark
 | Join two lines (Backspace at the start of the lower line, Delete at the end of the upper line, Join Lines) | The lower line's bookmark moves up with its text, unless the upper line has one. Then the lower one is removed |
 | Replace several lines with text that contains its line (Move Line Up or Down, paste over a selection, a formatter's block edit) | Goes to the matching line in the new text, the nearest one to where it was. On a tie, the upper one |
 | Replace several lines with text that does not contain its line | Is treated like a deleted line |
-| Replace the whole file (the file reloaded from disk, or a formatter that rewrites it in a way VS Code sends as one big edit) | Goes to the nearest line with its text. When the text is nowhere, it keeps its line number, or the last line when the file got shorter. A formatter that reorders lines is not covered, see Limits |
-| Edit with several cursors | Each edit counts in turn, so the result is the same as making them one by one |
+| Replace the whole file (the file reloaded from disk, or a formatter that rewrites it in a way VS Code sends as one big edit) | Goes to the nearest line with its text. When the text is nowhere, it keeps its line number, or the last line when the file got shorter |
+| Edit with several cursors | Each edit counts in turn, so the result is the same as making them one by one, unless the edits reorder lines (next row) |
+| Reorder lines with small edits inside them (a formatter that sorts members or organizes imports) | Goes to the nearest changed line with its old text |
 | Edit a line so that two bookmarks share a line | The upper bookmark stays and the lower one is removed |
 
 "Its text" means the text of the line without the whitespace at both ends.
@@ -347,7 +348,8 @@ Bookmarks stay with their text while you edit. Every open file that has bookmark
 - A formatter that changes a few lines is an ordinary edit: bookmarks on those lines stay, and their line text follows.
 - When an edit rewrites most of the file in many small pieces, every bookmark looks for its own text, like after a whole-file replace. A bookmark whose text is gone keeps its line number and takes the text that line has now.
 - Re-indenting formatters and formatters that add blank lines keep their bookmarks on their lines.
-- A formatter that reorders lines (sorting members, organizing imports) can leave bookmarks on their old line numbers, with the new line text. VS Code sends such an edit as small in-line changes, so the rewrite rule above doesn't apply to it.
+- A formatter that reorders lines (sorting members, organizing imports) moves each bookmark to the nearest changed line that has its old text. VS Code sends such an edit as small changes inside lines, so a bookmark moves only when the edit swapped lines around. Its line must now have the old text of another changed line, and the old texts of the changed lines must pass along from line to line back to the line it leaves.
+- Edits with several cursors that shift values along lines, like `item 1`, `item 2`, `item 3` becoming `item 2`, `item 3`, `item 4`, are not a reorder. The bookmarks stay and take the new text. A bookmark on a blank line never moves this way.
 - Deleting every line of a file is not a rewrite: the bookmarks on the deleted lines are removed, and undo brings them back.
 
 The cases where this reads differently from what you may expect are listed under Limits.
@@ -775,7 +777,8 @@ Agents that can't fetch web pages need the text itself: copy the guide's Rules a
 - Joining a line onto an empty or whitespace-only upper line reads as a delete of that upper line. A bookmark on the upper line is removed, and the lower line's bookmark stays on its text.
 - When you delete a bookmarked line and the line right below it has the same text (two blank lines, two equal lines), the bookmark stays on the line that is left. It can't tell the two apart.
 - Whole-file rewrites are detected by their shape: two or more changes that remove at least 80% of the old text and write at least half of the new text, or leave no old line with text untouched. Two mid-line multi-cursor deletes that together cover the whole file can look like one.
-- A formatter that reorders lines can leave bookmarks on their old line numbers, with the new line text.
+- A formatter that reorders lines and also rewrites some of them (organize imports that drops a name from one import) can leave the bookmarks of the rewritten lines on their old line numbers, with the new line text.
+- Edits that swap the text of lines in place, like toggling `true` and `false` on two lines with two cursors, move the bookmarks with the text, as a reorder would.
 - A pure delete never matches by text. Select all and Delete removes the bookmarks, and so does a file reloaded empty from disk. Undo brings them back.
 - Undo of a whole-file rewrite moves bookmarks by their text again. A bookmark whose text appears on several lines, or whose text the rewrite changed, can end up on a different line than before.
 - Only a document that is shown in a tab keeps its undo history, up to 100 removed bookmarks per file, oldest dropped first. When no tab shows the file, the history is dropped.

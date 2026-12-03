@@ -62,7 +62,7 @@ function mergeRanges(ranges: readonly LineRange[]): LineRange[] {
 }
 
 /** Whether each span lies above the one before it, so no later change moves the lines of an earlier one but by a shift. */
-function isDescending(spans: readonly Span[]): boolean {
+export function isDescending(spans: readonly Span[]): boolean {
   return spans.every((span, index) => index === 0 || span.last < (spans[index - 1]?.first ?? 0));
 }
 
