@@ -30,8 +30,8 @@ describe('bookmarkRowLabel', () => {
     assert.equal(bookmarkRowLabel(unlabeled), 'const options = read();');
   });
 
-  it('shows "Line N", 1-based, when there is no label and the line text is empty', () => {
-    assert.equal(bookmarkRowLabel(mark(alpha, 'b3', 'src/main.ts', 12, { lineText: '' })), 'Line 13');
+  it('shows "Blank line" when there is no label and the line text is empty', () => {
+    assert.equal(bookmarkRowLabel(mark(alpha, 'b3', 'src/main.ts', 12, { lineText: '' })), 'Blank line');
   });
 });
 

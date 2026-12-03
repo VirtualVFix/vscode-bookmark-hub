@@ -2,7 +2,7 @@
 import * as assert from 'node:assert/strict';
 import { commands } from 'vscode';
 import { COMMANDS } from '../../../src/constants';
-import { NOTHING_TO_CLEAR, NOTHING_TO_CLEAR_IN_FILE } from '../../../src/editor/messages';
+import { clearAllQuestion, clearFileQuestion, NOTHING_TO_CLEAR, NOTHING_TO_CLEAR_IN_FILE } from '../../../src/editor/messages';
 import { addBookmarks, assertStoreEmpty, FILES, linesOf, messageMark, openFixture, setSetting, textsSince, useEditorEnv, type EditorEnv } from './helpers';
 
 /** Replaces the Clear question with one that records its messages and answers `answer`. */
@@ -36,8 +36,7 @@ describe('editor: clear', () => {
     await addBookmarks(env.store, FILES.lines, [{ line: 1 }, { line: 4 }]);
     await openFixture(FILES.lines);
     await commands.executeCommand(COMMANDS.clear);
-    assert.equal(asked.length, 1);
-    assert.ok(asked[0], 'the question has a text');
+    assert.deepEqual(asked, [clearFileQuestion(2, 'lines.txt')]);
     assert.deepEqual(linesOf(env.store, FILES.lines), [1, 4]);
   });
 
@@ -47,7 +46,7 @@ describe('editor: clear', () => {
     await addBookmarks(env.store, FILES.lines, [{ line: 1 }, { line: 4 }]);
     await openFixture(FILES.lines);
     await commands.executeCommand(COMMANDS.clear);
-    assert.equal(asked.length, 1);
+    assert.deepEqual(asked, [clearFileQuestion(2, 'lines.txt')]);
     assert.deepEqual(linesOf(env.store, FILES.lines), []);
   });
 
@@ -97,7 +96,7 @@ describe('editor: clear from all files', () => {
     const asked = answerClear(env, false);
     await addInBothProjects();
     await commands.executeCommand(COMMANDS.clearFromAllFiles);
-    assert.equal(asked.length, 1);
+    assert.deepEqual(asked, [clearAllQuestion(3)]);
     assert.deepEqual(linesOf(env.store, FILES.lines), [1]);
     assert.deepEqual(linesOf(env.store, FILES.second), [2]);
     assert.deepEqual(linesOf(env.store, FILES.other), [3]);
@@ -108,7 +107,7 @@ describe('editor: clear from all files', () => {
     const asked = answerClear(env, true);
     await addInBothProjects();
     await commands.executeCommand(COMMANDS.clearFromAllFiles);
-    assert.equal(asked.length, 1);
+    assert.deepEqual(asked, [clearAllQuestion(3)]);
     assert.deepEqual(env.store.openBookmarks(), []);
   });
 

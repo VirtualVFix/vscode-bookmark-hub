@@ -1,0 +1,10 @@
+notes 00 amber
+notes 01 birch
+notes 02 cedar
+notes 03 daisy
+notes 04 ember
+notes 05 fern
+notes 06 garnet
+notes 07 heather
+notes 08 indigo
+notes 09 jasmine

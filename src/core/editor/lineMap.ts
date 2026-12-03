@@ -1,8 +1,9 @@
 // The following-edits engine: maps bookmarks through text changes.
 import { applyChange, resolveChange, type ChangeSource, type Unplaced } from './changeStep';
 import { nearestInRanges, type LineRange } from './nearest';
-import { changedRanges, mapLineStart, type Span } from './ranges';
+import { addChange, changedRanges, mapLineStart, type Span } from './ranges';
 import { relocate, type RelocateOptions } from './relocate';
+import { followReorderedText } from './reorder';
 import { trimmedLine } from './text';
 import { movedBetween, withPlace, type LineChange, type Moved, type TrackedBookmark } from './tracked';
 
@@ -78,6 +79,46 @@ interface Run {
   readonly bookmarks: TrackedBookmark[];
   readonly unplaced: Unplaced[];
   readonly spans: Span[];
+  /** Inclusive line ranges the changes touched, in final coordinates. */
+  readonly changedLines: readonly LineRange[];
+  /**
+   * Trimmed text of the lines the event replaced, as the document had them before the event. A bottom-up run builds it
+   * on first use; an in-order run reads each line before a change overwrites it, so it builds it as it goes.
+   */
+  readonly replaced: () => ReadonlySet<string>;
+  /** Ids of bookmarks a deleted line left on the line that took its place. */
+  readonly held: ReadonlySet<string>;
+}
+
+/** The trimmed text of the old lines each change replaces. Bottom up, the changes share no line, so these are the old lines. */
+function replacedBottomUp(lines: readonly string[], changes: readonly LineChange[]): Set<string> {
+  const texts = new Set<string>();
+  for (const change of changes) {
+    for (let line = change.start.line; line <= change.end.line; line += 1) {
+      texts.add(trimmedLine(lines[line] ?? ''));
+    }
+  }
+  return texts;
+}
+
+/** Adds the trimmed text of lines `low..high` of `lines` to `texts`, except the ones in `touched`: earlier changes wrote those. */
+function addUntouchedTexts(texts: Set<string>, lines: readonly string[], low: number, high: number, touched: readonly LineRange[]): void {
+  let line = low;
+  for (const [from, to] of touched) {
+    if (to < line) {
+      continue;
+    }
+    if (from > high) {
+      break;
+    }
+    for (; line < from; line += 1) {
+      texts.add(trimmedLine(lines[line] ?? ''));
+    }
+    line = Math.max(line, to + 1);
+  }
+  for (; line <= high; line += 1) {
+    texts.add(trimmedLine(lines[line] ?? ''));
+  }
 }
 
 /**
@@ -89,6 +130,7 @@ function runBottomUp(lines: readonly string[], bookmarks: readonly TrackedBookma
   const unplaced: Unplaced[] = [];
   const spans: Span[] = [];
   const written: (readonly string[])[] = [];
+  const held = new Set<string>();
   let lineCount = lines.length;
   let lastLine = lines[lines.length - 1] ?? '';
   for (const change of changes) {
@@ -96,6 +138,7 @@ function runBottomUp(lines: readonly string[], bookmarks: readonly TrackedBookma
     const step = resolveChange(source, current, change, keepOnLineDelete);
     current = step.bookmarks;
     pushPending(unplaced, step.unplaced, step.span);
+    step.held.forEach((id) => held.add(id));
     spans.push(step.span);
     written.push(step.written);
     lineCount += step.written.length - (step.span.last - step.span.first + 1);
@@ -103,7 +146,7 @@ function runBottomUp(lines: readonly string[], bookmarks: readonly TrackedBookma
       lastLine = step.written[step.written.length - 1] ?? '';
     }
   }
-  return { lines: assemble(lines, changes, written), bookmarks: current, unplaced, spans };
+  return { lines: assemble(lines, changes, written), bookmarks: current, unplaced, spans, changedLines: changedRanges(spans), replaced: () => replacedBottomUp(lines, changes), held };
 }
 
 /** The general run: one change after another on a copy of the document, in any order. */
@@ -113,13 +156,23 @@ function runInOrder(lines: readonly string[], bookmarks: readonly TrackedBookmar
   let current = [...bookmarks];
   const unplaced: Unplaced[] = [];
   const spans: Span[] = [];
+  const replaced = new Set<string>();
+  const held = new Set<string>();
+  let touched: LineRange[] = [];
   for (const change of changes) {
+    if (changes.length > 1) {
+      // Read before the change runs, since it overwrites these lines. Lines an earlier change wrote have no pre-event text.
+      addUntouchedTexts(replaced, copy, change.start.line, change.end.line, touched);
+    }
     const step = applyChange(copy, current, change, keepOnLineDelete);
     current = step.bookmarks;
     pushPending(unplaced, step.unplaced, step.span);
+    step.held.forEach((id) => held.add(id));
     spans.push(step.span);
+    touched = addChange(touched, step.span);
   }
-  return { lines: copy, bookmarks: current, unplaced, spans };
+  // The ranges the changes touched are what `touched` ends as; `changedRanges` would carry them through again.
+  return { lines: copy, bookmarks: current, unplaced, spans, changedLines: touched, replaced: () => replaced, held };
 }
 
 /** Adds what a change left unplaced to `pending`, after carrying the older ones through that change. */
@@ -143,10 +196,25 @@ export function applyChanges(
   const run = runsBottomUp(changes)
     ? runBottomUp(lines, bookmarks, changes, options.keepOnLineDelete)
     : runInOrder(lines, bookmarks, changes, options.keepOnLineDelete);
-  const changedLines = changedRanges(run.spans);
+  const { changedLines } = run;
   // Only an event with several changes can put a line's text back elsewhere (move line is a delete and an insert).
-  const removed = changes.length > 1 ? retryUnplaced(run.unplaced, run.lines, changedLines, run.bookmarks) : run.unplaced.map((p) => p.bookmark.id);
-  return { lines: run.lines, moved: movedBetween(bookmarks, run.bookmarks), removed, changedLines, spans: run.spans };
+  if (changes.length < 2) {
+    return { lines: run.lines, moved: movedBetween(bookmarks, run.bookmarks), removed: run.unplaced.map((p) => p.bookmark.id), changedLines, spans: run.spans };
+  }
+  const removed = retryUnplaced(run.unplaced, run.lines, changedLines, run.bookmarks);
+  // A formatter's minimal diff is many in-line edits that each keep their line; the bookmarks follow their text instead.
+  const placed = followReorderedText({
+    before: bookmarks,
+    after: run.bookmarks,
+    oldLines: lines,
+    newLines: run.lines,
+    replacedTexts: run.replaced,
+    ranges: changedLines,
+    spans: run.spans,
+    heldIds: run.held,
+    writesText: changes.some((change) => change.text !== ''),
+  });
+  return { lines: run.lines, moved: movedBetween(bookmarks, placed), removed, changedLines, spans: run.spans };
 }
 
 /** Checks bookmarks against a document whose old text is unknown, like one changed while it was closed. */

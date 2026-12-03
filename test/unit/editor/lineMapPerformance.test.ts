@@ -77,6 +77,70 @@ describe('applyChanges on many changes', function () {
     assert.deepEqual(outcome.lines.slice(0, 3), ['line 1', 'line 3', 'line 5']);
   });
 
+  describe('a big reorder sent as small in-line edits', () => {
+    /** Function `k` of a generated file: one, two or three body lines, so the reversed file doesn't line up with the old one. */
+    function functionLines(k: number): string[] {
+      const body = k % 3 === 0 ? [`  a(${k});`, `  b(${k});`] : k % 3 === 1 ? [`  c(${k});`] : [`  d(${k});`, '', `  e(${k});`];
+      return [`function f${k}() {`, ...body, '}', ''];
+    }
+
+    /** One change per differing line, cutting the common start and end, bottom up: VS Code's minimal diff of a same-length text. */
+    function inLineDiff(before: readonly string[], after: readonly string[]): LineChange[] {
+      const result: LineChange[] = [];
+      for (let line = before.length - 1; line >= 0; line -= 1) {
+        const from = before[line] ?? '';
+        const to = after[line] ?? '';
+        if (from === to) {
+          continue;
+        }
+        let prefix = 0;
+        while (prefix < from.length && prefix < to.length && from[prefix] === to[prefix]) {
+          prefix += 1;
+        }
+        let suffix = 0;
+        while (suffix < from.length - prefix && suffix < to.length - prefix && from[from.length - 1 - suffix] === to[to.length - 1 - suffix]) {
+          suffix += 1;
+        }
+        result.push({ start: { line, character: prefix }, end: { line, character: from.length - suffix }, text: to.slice(prefix, to.length - suffix) });
+      }
+      return result;
+    }
+
+    const FUNCTIONS = 2000;
+    const order = Array.from({ length: FUNCTIONS }, (_, k) => k);
+    const before = order.flatMap(functionLines);
+    const after = [...order].reverse().flatMap(functionLines);
+    const diff = inLineDiff(before, after);
+    // Lines whose text is unique (function heads and calls), spread over the file.
+    const unique = before.flatMap((text, line) => (text.includes('(') ? [line] : []));
+    const step = Math.floor(unique.length / 100);
+    const marked: TrackedBookmark[] = Array.from({ length: 100 }, (_, index) => {
+      const line = unique[index * step] ?? 0;
+      return { id: `m${line}`, line, lineText: (before[line] ?? '').trim() };
+    });
+
+    it(`reverses ${before.length} lines of functions with ${diff.length} in-line changes and ${marked.length} bookmarks in under ${BUDGET_MS} ms, each bookmark on its text`, () => {
+      assert.ok(before.length >= 9999, `precondition: about 10 000 lines, got ${before.length}`);
+      assert.ok(diff.length > 6000, `precondition: thousands of in-line changes, got ${diff.length}`);
+      assert.equal(isRewrite(before, diff), false, 'precondition: not a rewrite, so the engine handles the event');
+      const started = performance.now();
+      const outcome = applyChanges(before, marked, diff, { keepOnLineDelete: false });
+      const elapsed = performance.now() - started;
+      assert.deepEqual(outcome.lines, after);
+      const moved = new Map(outcome.moved.map((m) => [m.id, m]));
+      const wrong = marked.filter((b) => {
+        const final = moved.get(b.id) ?? b;
+        return outcome.removed.includes(b.id) || final.line !== after.indexOf(before[b.line] ?? '') || final.lineText !== b.lineText;
+      });
+      assert.deepEqual(
+        wrong.map((b) => b.id),
+        [],
+        'every bookmark ends on the line with its text',
+      );
+      assert.ok(elapsed < BUDGET_MS, `took ${elapsed.toFixed(0)} ms`);
+    });
+  });
+
   it('gives the same lines and bookmarks for changes in descending order as for the same changes applied one by one', () => {
     const small = ['alpha', 'beta', 'gamma', 'delta', 'epsilon', 'zeta', 'eta'];
     const marks: TrackedBookmark[] = [

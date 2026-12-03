@@ -1,5 +1,785 @@
 # Bookmark Hub
+[![Version](https://img.shields.io/github/package-json/v/VirtualVFix/vscode-bookmark-hub?label=version)](CHANGELOG.md)
+[![Language](https://img.shields.io/badge/language-TypeScript-3178C6?logo=typescript&logoColor=white)](https://github.com/VirtualVFix/vscode-bookmark-hub)
+[![VS Code](https://img.shields.io/badge/VS%20Code-%5E1.81.0-007ACC)](https://code.visualstudio.com/)
+[![License](https://img.shields.io/github/license/VirtualVFix/vscode-bookmark-hub)](LICENSE)
 
-Mark lines and jump between them, with bookmarks of every project in one side bar.
+**Project files**:
 
-Work in progress.
+> [CHANGELOG.md](CHANGELOG.md): what changed in each version
+> [docs/agents-bookmark-hub.md](docs/agents-bookmark-hub.md): how AI agents should read and add bookmarks for Bookmark Hub
+> [docs/release-bookmark-hub.md](docs/release-bookmark-hub.md): CI, version bumps and releases
+> [LICENSE](LICENSE): MIT license
+
+Bookmark Hub marks lines in your files and jumps between them. A bookmark keeps the full path of its file, so the side bar can show the bookmarks of the open projects and of every other project you keep in a shared folder. It works with one folder and with multi-root workspaces, and it replaces the Bookmarks extension (`alefragnani.bookmarks`).
+
+## Links
+- [Multi-root workspaces](https://code.visualstudio.com/docs/editing/workspaces/multi-root-workspaces)
+- [Theme color IDs](https://code.visualstudio.com/api/references/theme-color)
+- [Bookmarks, the extension Bookmark Hub replaces](https://github.com/alefragnani/vscode-bookmarks)
+- [Bookmark Hub repository](https://github.com/VirtualVFix/vscode-bookmark-hub)
+
+## Install
+Bookmark Hub needs VS Code 1.81 or newer. It runs in Restricted Mode. It does not support virtual workspaces, because bookmarks need files on disk. Install it from the `.vsix` file:
+
+```sh
+code --install-extension vscode-bookmark-hub-<version>.vsix
+```
+
+To build the `.vsix` from the source:
+
+```sh
+npm ci
+npm run package
+```
+
+## What it does
+- Toggles a bookmark on the cursor lines, with an optional label and one of seven colors.
+- Draws a gutter icon and an overview ruler mark for each bookmark, and can show its label after the end of the line.
+- Jumps to the next and previous bookmark, across the files of the open projects.
+- Lists the bookmarks of the file, of the open projects or of all projects, with a live preview.
+- Selects bookmarked lines, and grows or shrinks a selection from bookmark to bookmark.
+- Keeps each bookmark on its line while you edit. It follows lines added or removed, moved lines, formatters that re-indent or add lines, undo and files changed outside VS Code.
+- Stores bookmarks in `.vscode/bookmark-hub.json` of each project, or in one folder for all projects. Paths are absolute.
+- Shows a Bookmark Hub view in the activity bar with the open projects and the other projects, as a tree or a list, with search, sort, a count badge and missing file handling.
+- Imports the bookmarks of the Bookmarks extension and moves the bookmarks of a project that changed folders.
+
+The Bookmark Hub view with an open project and an other project:
+
+![The Bookmark Hub side bar with open projects and other projects](docs/images/side-bar.png)
+
+Bookmarks in the gutter with their colors, and their labels after the line:
+
+![Bookmarks in the gutter and their labels after the line](docs/images/gutter.png)
+
+List from All Files with the preview of the highlighted bookmark behind it:
+
+![The list of all bookmarks as a quick pick](docs/images/list.png)
+
+## Storage
+`bookmarkHub.storage.mode` picks where the storage files live. Both modes keep one file per project, in the same format, with absolute paths.
+
+| Mode | Where | Storage file |
+|------|-------|--------------|
+| `project` (default) | `.vscode/` of each project | `<project>/.vscode/bookmark-hub.json` |
+| `folder` | One folder for all projects, set in `bookmarkHub.storage.folder` | `<folder>/<name>-<hash>.json` |
+
+Two windows on two projects never write the same file. A bookmark in a file outside every open folder goes into the file of the window's first folder.
+
+### The folder mode file name
+- `<name>` is the base name of the project's root folder. Every character outside `A-Z`, `a-z`, `0-9`, `.`, `_` and `-` becomes `-`, a run of dashes becomes one dash, and the result is cut to 50 characters. A root with no base name, like `/`, gives `project`.
+- `<hash>` is the first 8 hex characters of the SHA-1 of the root path, as VS Code writes it (`Uri.fsPath`), without a trailing separator.
+- `/w/alpha` gives `alpha-afcf74e2.json`. `/Users/dev/projects/my app` gives `my-app-4d8d9df6.json`.
+
+The hash keeps two projects with the same folder name apart.
+
+### The storage folder
+`bookmarkHub.storage.folder` is used in `folder` mode only.
+
+- An absolute path. `~` and `~/...` expand to your home folder.
+- Empty (the default) means the `projects` folder inside the extension's global storage, like `~/Library/Application Support/Code/User/globalStorage/virtualvfix.vscode-bookmark-hub/projects` on macOS. It works without setup.
+- A relative path writes a warning to the output channel and falls back to the global storage folder.
+- The setting is machine-scoped, so Settings Sync doesn't carry one computer's path to another.
+- Bookmark Hub reads every `.json` file in the folder as a project. Keep other JSON files out of it.
+
+### The file format
+Both modes write the same text: 2-space JSON with a final newline, bookmarks sorted by path, then line, then column.
+
+```json
+{
+  "version": 1,
+  "project": { "name": "alpha", "root": "/Users/me/projects/alpha" },
+  "bookmarks": [
+    {
+      "id": "b3f1c2d4",
+      "path": "/Users/me/projects/alpha/src/main.ts",
+      "line": 11,
+      "column": 4,
+      "label": "Entry point",
+      "color": "blue",
+      "lineText": "export function activate(context: ExtensionContext) {",
+      "created": "2026-11-29T12:00:00Z"
+    }
+  ]
+}
+```
+
+| Field | Meaning |
+|-------|---------|
+| `version` | The format version, `1`. A file with a higher number is read but never written |
+| `project.name` | The name shown in the side bar and the lists. For an open project it follows the folder's name |
+| `project.root` | The absolute path of the project's folder. It is the project's identity |
+| `id` | 8 lowercase hex characters, unique inside the file |
+| `path` | The absolute path of the bookmarked file. It may be outside the project |
+| `line`, `column` | 0-based, like VS Code's `Position`. The editor shows them 1-based |
+| `label` | Optional. Left out when the bookmark has no label |
+| `color` | Optional. One of `red`, `orange`, `yellow`, `green`, `blue`, `purple`. Left out for the default color |
+| `lineText` | The trimmed text of the line when the bookmark was set, last moved or its line last edited. It finds the line again after edits |
+| `created` | When the bookmark was made, in UTC to the second |
+
+[docs/agents-bookmark-hub.md](docs/agents-bookmark-hub.md) has the exact rules for writing this file by hand or from a script.
+
+### How files are written
+- Writes wait 500 ms after the last change, because typing keeps moving bookmarks. The extension writes the pending changes when VS Code closes.
+- A file is written to a temp file in the same folder and renamed over the target, so a crash never leaves half a file.
+- Before a write, Bookmark Hub checks whether the file changed on disk. If it did, it reads the file again and merges by bookmark `id`: a bookmark that is new or edited on either side is kept, and a bookmark one side removed stays removed, unless the window changed it too. When both sides changed the same bookmark, the window's copy wins.
+- It watches the storage files. A change from another window, a `git pull` or a script loads without a reload. A change that arrives while you have unsaved edits is merged with them.
+- A project with no bookmarks has no file. The file is deleted when its last bookmark goes, and it is created with the first bookmark.
+- A file that can't be read is tried once more after a short wait. If it still fails, it is copied to `<file>.bak` (like `bookmark-hub.json.bak`), a warning names both files, and the project starts empty. Other projects' unreadable files are skipped without a copy.
+- A file with a `version` above 1 is read but never written, and the log says so once. Relocate Project refuses to touch it.
+- In `project` mode, when the file's `project.root` is not the folder it sits in (you moved or copied the folder), the paths under the old root are rewritten to the new one on load, the project is saved, and the log says so.
+
+### Switching modes
+When you change `storage.mode` or `storage.folder`, Bookmark Hub asks "Move bookmarks to the new location?" in a modal.
+
+| Answer | What happens |
+|--------|--------------|
+| Move | Writes the bookmarks of the open projects to the new location, merged by id with what is there, and deletes the old files |
+| Keep Both | Writes them to the new location and keeps the old files |
+| Escape | Copies nothing. The window reads what the new location holds |
+
+Each window moves only its own open projects. The question doesn't come when no open project has bookmarks, or when the files wouldn't change place, such as a change of `storage.folder` while the mode is `project`.
+
+### Keep the file out of Git
+In `project` mode the file holds absolute paths, so it belongs to this computer. Add it to `.gitignore`:
+
+```gitignore
+.vscode/bookmark-hub.json
+.vscode/bookmark-hub.json.bak
+```
+
+The `folder` mode keeps the files outside your repositories, so there is nothing to ignore.
+
+## Adding bookmarks
+- Toggle works on the active line of every cursor, each line once. A new bookmark stores the cursor's column and the trimmed text of the line. The line number menu puts it at the start of the line (stored column 0, shown as column 1).
+- Only files saved on disk can have bookmarks. Untitled files, the Search Editor, output and `git:` documents get "Bookmarks work only in files saved on disk."
+- A window without a folder gets "Open a folder to keep bookmarks."
+- A line has one bookmark at most. Toggle removes every bookmark on a line it removes.
+- Adding a bookmark turns a preview tab into a normal tab, so the file stays open.
+
+With several cursors, `bookmarkHub.multicursor.toggleMode` decides:
+
+| Value | Toggle | Toggle Labeled |
+|-------|--------|----------------|
+| `allLinesAtOnce` | If some cursor line has no bookmark, adds one on each of those lines and leaves the others. If every cursor line has one, removes them all | Same, but a new bookmark gets the label. If every cursor line has one, edits their labels instead of removing them |
+| `eachLineIndependently` | Each cursor line flips on its own | Asks for the label, then does the same as Toggle: a bookmarked line loses its bookmark, a free line gets a labeled one |
+
+### Labels
+- Toggle Labeled opens an input box with the prompt "Enter a label for the bookmark" and the placeholder "Label". Escape does nothing. Empty text with nothing to add shows "Type a label to add a labeled bookmark."
+- A label is one line: newlines become spaces and the ends are trimmed. Empty text means no label.
+- The input box starts with the old label when exactly one cursor line has a labeled bookmark and no suggestion applies.
+- Add Labeled Bookmark... in the line number menu starts empty and ignores `label.suggestion`. It does nothing on a line that has a bookmark, and it checks that before it asks.
+- Edit Label... changes the label of the bookmarks on the cursor lines, or of a side bar row's bookmark. The box starts with the label of the main cursor's bookmark. Empty text removes the label. The stored column stays.
+
+`bookmarkHub.label.suggestion` picks where the label of Toggle Labeled comes from. A suggestion wins over the old label, and it comes from the first selection.
+
+| Value | Toggle Labeled |
+|-------|----------------|
+| `dontUse` | Asks, starting from the old label |
+| `useWhenSelected` | With a selection, uses the selected text as the label and does not ask. Without one, asks |
+| `suggestWhenSelected` | Asks, starting from the selected text |
+| `suggestWhenSelectedOrLineWhenNoSelected` | Asks, starting from the selected text, or the text of the line when nothing is selected |
+
+### Colors
+Set Color... opens a quick pick with seven colors: Default, Red, Orange, Yellow, Green, Blue, Purple. Each has a swatch. The current color of the main bookmark is highlighted and says "Current". It works on the same bookmarks as Edit Label..., from the palette or from a side bar row.
+
+| Color | Dark theme | Light theme |
+|-------|------------|-------------|
+| Default | `gutterIconFillColor` and `gutterIconBorderColor` | The same |
+| Red | `#F14C4C` | `#E51400` |
+| Orange | `#D18616` | `#D18616` |
+| Yellow | `#CCA700` | `#BF8803` |
+| Green | `#89D185` | `#388A34` |
+| Blue | `#3794FF` | `#1A85FF` |
+| Purple | `#B180D7` | `#652D90` |
+
+These are VS Code's own `charts.*` colors, so a named color follows the theme in the overview ruler.
+
+## Appearance
+Bookmarks show in the editors you can see, for files on disk only. They redraw when you edit, change editor, change a bookmark or change a setting.
+
+- Gutter icon: a bookmark ribbon in the bookmark's color, for light and dark themes.
+- Overview ruler mark, in the lane `overviewRulerLane` names. `none` draws no mark. The default color uses the theme color `bookmarkHub.overviewRuler`. A named color uses the matching `charts.*` theme color.
+- Whole line background and border from two theme colors that are transparent by default, so you see nothing until you set them.
+- The label after the end of the line, when `editor.showLabels` is on and the bookmark has a label.
+- A bookmark whose line is past the end of the file draws nothing.
+
+| Theme color | Default | Used for |
+|-------------|---------|----------|
+| `bookmarkHub.lineBackground` | Transparent | Background of a bookmarked line |
+| `bookmarkHub.lineBorder` | Transparent, `contrastActiveBorder` in high contrast themes | Border around a bookmarked line |
+| `bookmarkHub.overviewRuler` | `#157EFB88` | Overview ruler mark of bookmarks with the default color |
+| `bookmarkHub.labelForeground` | `editorCodeLens.foreground` | Text of a label after the end of its line |
+
+Set them in `workbench.colorCustomizations`:
+
+```json
+{
+  "workbench.colorCustomizations": {
+    "bookmarkHub.lineBackground": "#157EFB22",
+    "bookmarkHub.lineBorder": "#157EFB66"
+  }
+}
+```
+
+A gutter color setting that is not a plain CSS color (a hex value, a name, `rgb()` or `hsl()`) falls back to `#157EFB`. Changing `gutterIconFillColor`, `gutterIconBorderColor`, `overviewRulerLane` or `editor.showLabels` redraws every editor at once.
+
+## Jumping
+Jump to Next and Jump to Previous go through the bookmarks of the open projects only. Bookmarks of other projects are never part of it.
+
+The order is: projects in the order of the workspace folders, then files by path (numbers by value and case ignored, so `file2` comes before `file10`), then bookmarks by line and column. Files that no longer exist are skipped. The file you are in takes its place in that order even when it has no bookmarks.
+
+| Situation | Result |
+|-----------|--------|
+| A bookmark lies ahead in the file | Goes to the first bookmark on a line below the cursor line (Next) or the last above it (Previous). The column is ignored for this |
+| Nothing ahead, `navigateThroughAllFiles` on | Goes on to the next or previous file with bookmarks |
+| Nothing ahead, `navigateThroughAllFiles` off | Stays in the file |
+| Nothing further, `wrapNavigation` on | Wraps to the first (Next) or last (Previous) bookmark of the file or of all files |
+| Nothing further, `wrapNavigation` off | Shows "No more bookmarks." when `showNoMoreBookmarksWarning` is on, else nothing |
+| `navigateThroughAllFiles` off and no bookmark in this file | "This file has no bookmarks." |
+| No bookmark in the open projects | "There are no bookmarks to jump to." |
+| No file editor is active | Next goes to the first bookmark in the order, Previous to the last |
+
+- The cursor lands on the bookmark's stored column, kept inside the line. A file that is visible already is used where it is. Another file opens in the current group.
+- `revealLocation` `top` puts the line at the top of the editor. `center` centers it, but does not scroll when the target is the line the cursor is already on and it is in view.
+- A side bar click runs Open Bookmark. It opens the file by its absolute path, also for another project, with the same cursor and reveal rules. A file that no longer exists gets the warning "File not found: <path>". You see it only when the file went away before the side bar marked its row as missing, because a missing row has no click action.
+
+## Selecting
+These commands use the bookmarks of the current file only.
+
+- Select Lines: one selection per bookmarked line, from the start of the line to its end. The first one scrolls into view.
+- Expand Selection to Next: the anchor stays and the cursor end goes to the line and column of the first bookmark on a line below the selection. Previous does the same upward from the first line of the selection. The new selection runs from the anchor to the bookmark, so the part of the old selection on the far side of the anchor is dropped.
+- With no selection, the cursor is the anchor.
+- With `navigateThroughAllFiles` on, Expand Selection never wraps. With it off and `wrapNavigation` on, it wraps to the other end of the file. With nothing further it shows "No more bookmarks." in the status bar for 2 seconds.
+- Shrink Selection needs exactly one selection that is not empty. It moves the moving end back to the nearest bookmark inside the selection. It never wraps. With none inside, the status bar says "No bookmark inside the selection." for 2 seconds.
+
+## Lists
+- List shows the bookmarks of the current file. List from All Files shows the open projects'. List from All Projects adds the projects that are not open, in the `folder` storage mode (in `project` mode there are none).
+- When a list spans several projects, each project gets a separator row with its name. Open projects come first, then the others sorted by name.
+- Files are sorted by path, then line, then column. Files that no longer exist are left out.
+
+| Part of a row | Content |
+|---------------|---------|
+| Icon | The bookmark ribbon in the bookmark's color |
+| Label | The label, else the text of the line, else "Blank line" for a blank line |
+| Description | `Ln 12, Col 5` |
+| Detail | Not in List. In the other two: the file's path relative to its project, or the absolute path for a file outside it |
+
+- The placeholder reads "Type a line number or some text to find a bookmark". The search matches the label, the description and, in the two all-files lists, the path, so you can type `12` for line 12.
+- Moving through the list previews the bookmark in a preview tab. The focus stays in the list, so you keep typing.
+- Enter opens the file for real, in a normal tab, with the cursor on the bookmark.
+- Escape puts the window back: it closes the tabs the list opened, shows the original editor again, and restores its selections and scroll position.
+- Nothing to list: "This file has no bookmarks." for List, "There are no bookmarks to list." for the other two.
+
+## Clear
+- Clear removes the bookmarks of the current file. Clear from All Files removes the open projects'. Other projects are cleared from their project row in the side bar.
+- The question is a modal warning with a Clear button. It counts what it removes: "Clear 3 bookmarks in main.ts?", "Clear 1 bookmark in main.ts?", "Clear 12 bookmarks in the open projects?". Side bar rows name their file or project: "Clear 12 bookmarks in alpha?".
+- `bookmarkHub.confirmClear` decides when it asks. Every editor command, from the palette, menus or keys, counts as `commandPalette`. The side bar's buttons count as `sideBar`. Clear from All Files asks the same way from the palette and from the side bar title button.
+- Nothing to clear: "This file has no bookmarks to clear." or "No bookmarks to clear.", and no question.
+
+## Export
+Export opens a new untitled Markdown document with the bookmarks of the open projects. Files that no longer exist and projects without bookmarks are left out. Nothing to export: "The open projects have no bookmarks to export."
+
+The document has a `# Bookmarks` heading, then a `## <project name>` section per project. Rows are sorted by file, then line, then column. The text is not saved anywhere until you save it. `bookmarkHub.export.pattern` is one line per bookmark:
+
+| Variable | Replaced by |
+|----------|-------------|
+| `$project` | The project's name |
+| `$file` | The file's path relative to its project, with `/`. The absolute path when the file is outside the project |
+| `$path` | The absolute path |
+| `$line` | The line number, starting at 1 |
+| `$column` | The column, starting at 1 |
+| `$label` | The label, or nothing |
+| `$content` | The stored text of the line |
+
+- All variables are replaced in one pass, so a value that contains `$line` stays as it is. A variable name has no word boundary: `$filename` gives the file's path followed by `name`.
+- When the trimmed pattern starts and ends with `|`, each project gets a header row and a separator row. The header is the pattern with each variable replaced by its title (Project, File, Path, Line, Column, Label, Content). The text between variables stays.
+- In a table, every value has `\` doubled and `|` written as `\|`. Other patterns get no header and no escaping.
+- An empty pattern falls back to the default.
+
+The default pattern gives this:
+
+```markdown
+# Bookmarks
+
+## alpha
+
+| File | Line | Column | Label | Content |
+| --- | --- | --- | --- | --- |
+| src/main.ts | 12 | 5 | Entry point | run(); |
+```
+
+A pattern like `- $file:$line $label` gives one list line per bookmark and no header.
+
+## Following edits
+Bookmarks stay with their text while you edit. Every open file that has bookmarks is followed, not only the active one, so a rename refactor keeps the bookmarks of the files it changes. A bookmark's stored line and line text follow the edit. The stored column stays as it was.
+
+| You do | The bookmark |
+|--------|--------------|
+| Add or remove lines above it | Moves down or up by the number of lines |
+| Press Enter at the start of its line, or inside the leading whitespace | Moves down with its text |
+| Press Enter in the middle or at the end of its line | Stays on its line |
+| Type inside its line | Stays, and its stored line text follows the new text |
+| Delete its whole line (Delete Line, or a selection from its start to the start of the next line) | Is removed. With `keepOnLineDelete` it moves to the line that takes its place (the new last line when you delete the end of the file), unless that line has a bookmark. Then it is removed |
+| Join two lines (Backspace at the start of the lower line, Delete at the end of the upper line, Join Lines) | The lower line's bookmark moves up with its text, unless the upper line has one. Then the lower one is removed |
+| Replace several lines with text that contains its line (Move Line Up or Down, paste over a selection, a formatter's block edit) | Goes to the matching line in the new text, the nearest one to where it was. On a tie, the upper one |
+| Replace several lines with text that does not contain its line | Is treated like a deleted line |
+| Replace the whole file (the file reloaded from disk, or a formatter that rewrites it in a way VS Code sends as one big edit) | Goes to the nearest line with its text. When the text is nowhere, it keeps its line number, or the last line when the file got shorter |
+| Edit with several cursors | Each edit counts in turn, so the result is the same as making them one by one, unless the edits reorder lines (next row) |
+| Reorder lines with small edits inside them (a formatter that sorts members or organizes imports) | Goes to the nearest changed line with its old text |
+| Edit a line so that two bookmarks share a line | The upper bookmark stays and the lower one is removed |
+
+"Its text" means the text of the line without the whitespace at both ends.
+
+**Undo and redo**:
+
+- Undo of an edit that removed bookmarks brings them back, on the line where their text is again. They keep their label, color and creation time. Redo removes them again.
+- Undo brings back only what the edit removed. It does not bring back a bookmark you removed with Toggle, Clear, or the side bar.
+- Bookmarks are put back only where the undo changed text, or one line from it. An undo far from the old place does not pick up a bookmark because the same text happens to be there.
+
+**Files that changed while closed**:
+
+- When a file opens in VS Code, each of its bookmarks is checked against the line text it stored. A bookmark whose line still has its text stays. The others go to the nearest line with their text, and keep their line number (the last line when the file got shorter) when the text is nowhere.
+- The same check runs for the open files when a storage file is reloaded from disk, like after a `git pull` or when you run Refresh.
+- A file that is never opened is not checked. Its bookmarks stay as stored.
+
+**Formatters and other whole-file rewrites**:
+
+- A formatter that changes a few lines is an ordinary edit: bookmarks on those lines stay, and their line text follows.
+- When an edit rewrites most of the file in many small pieces, every bookmark looks for its own text, like after a whole-file replace. A bookmark whose text is gone keeps its line number and takes the text that line has now.
+- Re-indenting formatters and formatters that add blank lines keep their bookmarks on their lines.
+- A formatter that reorders lines (sorting members, organizing imports) moves each bookmark to the nearest changed line that has its old text. VS Code sends such an edit as small changes inside lines, so a bookmark moves only when the edit swapped lines around. Its line must now have the old text of another changed line, and the old texts of the changed lines must pass along from line to line back to the line it leaves.
+- Edits with several cursors that shift values along lines, like `item 1`, `item 2`, `item 3` becoming `item 2`, `item 3`, `item 4`, are not a reorder. The bookmarks stay and take the new text. A bookmark on a blank line never moves this way.
+- Deleting every line of a file is not a rewrite: the bookmarks on the deleted lines are removed, and undo brings them back.
+
+The cases where this reads differently from what you may expect are listed under Limits.
+
+## Side bar
+The activity bar has a Bookmark Hub icon. It opens one view, Bookmarks. The view has a Collapse All button, and the icon carries a count badge.
+
+### Rows
+Rows are projects, files and bookmarks. A project or file with no bookmarks to show is left out, so an empty store gives an empty tree and the welcome text shows.
+
+| Situation | Top level of the tree |
+|-----------|-----------------------|
+| One open folder, tree view | Its files, each with its bookmarks under it |
+| One open folder, list view | Its bookmarks, no file rows |
+| Several open folders | One project row per folder that has bookmarks, with files (tree) or bookmarks (list) under it |
+| Other projects shown | Two groups, Open projects and Other projects, with project rows under each |
+
+- Files inside the project come first, then files outside it. Each part is sorted by path, ignoring case and reading numbers by value.
+- A bookmark row shows the bookmark's color icon. Its label is the bookmark's label, else the text of its line, else "Blank line". Its description is `line:column`, both 1-based, like `12:5`. The tooltip has the label, `path:line:column` and the line text.
+- A file row shows the file icon of your icon theme, the file name, and the folder as description. The folder is relative to the project, and empty for a file at the project root. For a file outside the project it is the absolute folder, with your home folder shown as `~` on macOS and Linux. The tooltip is the full path.
+- A project row shows the project name, and the root path as tooltip.
+- `bookmarkHub.sideBar.expanded` starts project and file rows expanded. It applies at once, no reload.
+- Screen readers get short row labels, like "Greeting, line 4, column 1, sample.ts".
+- Changes show within about 100 ms. Only the rows that changed are redrawn, so open and closed rows and the selection stay as they are.
+
+### Tree and list
+- View as List (title button) drops the file level. Bookmarks sit right under their project, grouped by file, then ordered by the sort mode. The description shows the file name first: `main.ts 12:5`.
+- View as Tree brings the file level back. The title shows whichever of the two is not active.
+- Hide Position (the `...` menu) removes `line:column` from bookmark rows. Show Position brings it back. In list view a row keeps its file name.
+- The view mode and Hide Position are saved in VS Code's global state, so they are the same in every window and after a restart. The search text is not saved.
+
+### Other projects
+- Open projects shows when at least one open project has a bookmark to show. It starts expanded.
+- Other projects shows only in the `folder` storage mode, with `bookmarkHub.sideBar.showOtherProjects` on, when the storage folder holds projects that are not open in this window. It always starts collapsed.
+- The files of other projects are read the first time you expand the group. After that the group stays current, also when another window writes a file.
+- Several open folders with no other projects get no groups, only project rows.
+- Clicking a bookmark of another project opens its file by its full path.
+- An other project row has Open in New Window, which opens the project's folder in a new window, and Relocate Project... and Clear. Its description is the root path.
+
+### Search
+- The Search button opens an input box titled "Search Bookmarks" with the placeholder "Label, file name or line text" and the prompt "Leave empty to show all bookmarks". It starts with the current search.
+- A bookmark matches when its label, its file's base name or its line text contains the text. Case and spaces at both ends are ignored.
+- Escape does nothing. Empty text clears the search.
+- While a search is on, the view message reads `Showing bookmarks that match "text"`. When nothing matches it reads `No bookmarks match "text"`. With other projects shown, the Other projects group always stays, so the second message does not show then.
+- Files and projects with no match are left out. The search also applies to other projects once they are loaded.
+- While a search is on, the magnifier is replaced by Clear Search, which removes the filter and the message.
+
+### Sort
+`bookmarkHub.sideBar.sort` orders the bookmarks inside each file.
+
+| Value | Order |
+|-------|-------|
+| `line` (default) | By line, then column |
+| `label` | Labeled bookmarks by label, ignoring case, then unlabeled ones by line |
+| `created` | By creation time, oldest first |
+
+### Buttons and menus
+| Where | Entries |
+|-------|---------|
+| Title buttons | Add Bookmark, Search or Clear Search, View as List or View as Tree, Clear from All Files, Refresh |
+| `...` menu | Hide Position or Show Position, Open Settings |
+| Bookmark row | Buttons: Edit Label, Delete. Menu: Edit Label..., Set Color..., Delete |
+| Missing bookmark row | Buttons and menu: Relocate..., Remove |
+| File row | Button and menu: Clear |
+| Missing file row | Buttons and menu: Relocate..., Clear |
+| Open project row | Menu: Relocate Project..., Clear |
+| Other project row | Buttons: Open in New Window. Menu: Open in New Window, Relocate Project..., Clear |
+
+- Add Bookmark adds an unlabeled bookmark at the cursor of the active editor, then selects its row. It says "Open a file first." with no editor, "Bookmarks work only in files saved on disk." for a document that is not a file on disk, "Open a folder to keep bookmarks." in a window without a folder, and "This line already has a bookmark." when the line has one (its row is selected).
+- Delete and Remove never ask. Clear asks when `confirmClear` says so.
+- Refresh reads the storage files again and checks the files again.
+
+### Count badge
+`bookmarkHub.sideBar.countBadge` sets the number on the Bookmark Hub icon.
+
+| Value | Number | Tooltip |
+|-------|--------|---------|
+| `all` (default) | Bookmarks in the open projects | "1 bookmark" or "12 bookmarks" |
+| `files` | Files of the open projects that have bookmarks | "1 file with bookmarks" or "3 files with bookmarks" |
+| `off` | No badge | None |
+
+No badge shows when the count is 0. The badge ignores the search and other projects.
+
+### Follow cursor
+`bookmarkHub.sideBar.followCursor` (off by default). When it is on and the view is visible, moving the cursor onto a line that has a bookmark selects that bookmark's row and expands its parents. It does not take focus from the editor, and does nothing when the view is hidden or the bookmark is filtered out.
+
+### Welcome views
+The text shows when the tree is empty. `bookmarkHub.sideBar.hideWelcome` turns all of them off. More than one can show at once.
+
+| When | Text and link |
+|------|---------------|
+| No folder is open | "Open a folder to keep bookmarks." with Open Folder |
+| A folder is open and `.vscode/bookmarks.json` of the Bookmarks extension is found | "This workspace has bookmarks saved by the Bookmarks extension." with Import Them |
+| A folder is open, no editor is open | "No bookmarks yet. Open a file, put the cursor on a line and run Bookmarks: Toggle." with Go to File |
+| A folder is open, an editor is open | "No bookmarks yet. Put the cursor on a line and add one." with Add Bookmark |
+
+## Missing files
+A bookmark whose file doesn't exist stays in storage, so a file that comes back, or a branch you switch to, finds it again.
+
+- In the side bar the file's rows get a warning icon, are dimmed, and show "File not found" as a tooltip. The check runs when a row is drawn, again when files are created, deleted or renamed in VS Code, and on Refresh. A file that comes back loses its warning on its own.
+- Lists, jumping, Select commands and Export skip missing files.
+- Relocate... on a missing file row or bookmark row asks you to pick a file. The picker opens in the project root, is titled "Relocate <file name>" where the system shows dialog titles, and its button reads "Relocate". Every bookmark of the old path in that project moves to the picked file.
+- A line has one bookmark. When a bookmark's line in the picked file already has one, that bookmark stays on the old path, and the message says how many stayed: "1 bookmark was not moved: its line in the new file already has a bookmark." or "3 bookmarks were not moved: their lines in the new file already have bookmarks."
+- Remove deletes that one bookmark. Clear on a missing file row removes its bookmarks.
+
+## File renames
+A file or folder renamed or moved in VS Code takes its bookmarks along. Paths are rewritten by whole segments, so renaming `src` does not touch `src2`. A file moved into another open project moves its bookmarks into that project's storage file and keeps their ids unless one is taken.
+
+## Import
+Import from Bookmarks Extension reads `.vscode/bookmarks.json` in each open folder and adds its bookmarks.
+
+Only projects that had `bookmarks.saveBookmarksInProject` turned on in the Bookmarks extension have this file. Without that setting the Bookmarks extension keeps its data in VS Code's internal workspace state, and no other extension can read that. To import such a project, turn the setting on in Bookmarks first so it writes the file, then run the import.
+
+- It reads the current format (`{"files": [...]}`) and both older ones (a top-level array, and a top-level `bookmarks`).
+- Paths may be relative to the folder, with `../` parts, start with `$ROOTPATH$`, or be absolute. `Untitled-N` entries are skipped.
+- The text of each line is read from the file when it exists. Labels are kept, and all imported bookmarks have the default color.
+- A bookmark on a path and line that already has one is skipped. The message says how many.
+- The imported bookmarks go into the current storage, like new ones. The file of the Bookmarks extension stays as it was.
+- When an open folder has the file, the side bar's welcome view offers Import Them. Bookmark Hub looks for the file at startup and when the workspace folders change, not when a file appears later. The palette command always works.
+
+## Relocate Project
+Use it when a project folder moved or was renamed, so its stored bookmarks point to paths that no longer exist.
+
+1. Run Bookmarks: Relocate Project..., or choose Relocate Project... on a project row in the side bar (then the project is already picked).
+2. Pick the stored project. In `folder` mode every file of the storage folder is offered. In `project` mode only the open projects' files are.
+3. Pick its new root: one of the open projects, or Choose Folder... for a folder dialog.
+
+Paths under the old root are rewritten to the new root, the bookmarks are merged into the new project's file (an id that collides with a different bookmark gets a new one), and the old file is deleted. If the new file can't be written, nothing moves.
+
+## Messages
+Texts you can search for. Messages in `<angle brackets>` change with the case.
+
+### Editor
+| Text | Kind | When |
+|------|------|------|
+| "Open a folder to keep bookmarks." | Info | Toggle, Toggle Labeled, Add Bookmark and Add Labeled Bookmark... in a window without a folder, and the side bar's Add Bookmark in such a window |
+| "Open a file first." | Info | A command that needs the active editor, with no editor open |
+| "Bookmarks work only in files saved on disk." | Info | The same commands when the active editor shows something that is not a file on disk, and Add Bookmark or Add Labeled Bookmark... on such a document |
+| "No more bookmarks." | Info | A jump finds nothing further, `wrapNavigation` is off and `showNoMoreBookmarksWarning` is on |
+| "No more bookmarks." | Status bar, 2 seconds | Expand Selection finds nothing further |
+| "This file has no bookmarks." | Info | Jump with `navigateThroughAllFiles` off and no bookmark in the file. Select Lines, Expand Selection and Shrink Selection on a file without bookmarks. List with nothing to list |
+| "There are no bookmarks to jump to." | Info | A jump finds no bookmark in the open projects |
+| "No bookmark inside the selection." | Status bar, 2 seconds | Shrink Selection finds no bookmark inside the selection |
+| "Select some text first." | Info | Shrink Selection with an empty selection |
+| "Shrink Selection works with one selection only." | Info | Shrink Selection with several selections |
+| "This file has no bookmarks to clear." | Info | Clear on a file without bookmarks |
+| "No bookmarks to clear." | Info | Clear from All Files with no bookmarks in the open projects, from the palette or the side bar |
+| "The open projects have no bookmarks to export." | Info | Export with no bookmark in an existing file of the open projects |
+| "Type a label to add a labeled bookmark." | Info | Toggle Labeled or Add Labeled Bookmark... with empty text, when a bookmark would be added |
+| "File not found: <path>" | Warning | Open Bookmark on a file that no longer exists and that the side bar hasn't marked missing yet |
+| "There is no bookmark on this line." | Info | Edit Label or Set Color with no bookmark on the cursor lines |
+| "This bookmark no longer exists." | Info | Edit Label or Set Color on a side bar row whose bookmark was removed in the meantime |
+| "There are no bookmarks to list." | Info | List from All Files or List from All Projects with nothing to list |
+
+### Clear questions
+They are modal warnings with a Clear button.
+
+| Text | When |
+|------|------|
+| "Clear <n> bookmark(s) in <file name>?" like "Clear 3 bookmarks in main.ts?" and "Clear 1 bookmark in main.ts?" | Clear, and Clear on a file row |
+| "Clear <n> bookmarks in the open projects?" like "Clear 12 bookmarks in the open projects?" | Clear from All Files, from the palette and from the side bar title button |
+| "Clear <n> bookmark(s) in <project name>?" like "Clear 12 bookmarks in alpha?" | Clear on a project row |
+
+### Side bar
+| Text | Kind | When |
+|------|------|------|
+| "This line already has a bookmark." | Info | Add Bookmark on a line that has one |
+| `Showing bookmarks that match "<text>"` | View message | A search is on |
+| `No bookmarks match "<text>"` | View message | A search is on and nothing matches |
+| "File not found" | Tooltip | A row of a missing file |
+| "1 bookmark was not moved: its line in the new file already has a bookmark." | Info | Relocate... left one bookmark on the old path |
+| "<n> bookmarks were not moved: their lines in the new file already have bookmarks." | Info | Relocate... left several bookmarks on the old path |
+| "1 bookmark", "12 bookmarks", "1 file with bookmarks", "3 files with bookmarks" | Badge tooltip | The count badge |
+
+### Storage
+| Text | Kind | When |
+|------|------|------|
+| "Move bookmarks to the new location?" | Modal, with Move and Keep Both | `storage.mode` or `storage.folder` changed and an open project has bookmarks. The detail reads "Move writes the bookmarks of this window to the new location and deletes the old files. Keep Both writes them and leaves the old files." |
+| "No .vscode/bookmarks.json found in the open folders." | Info | Import with no such file |
+| "Imported <n> bookmarks." and "Imported <n> bookmarks, skipped <m> already there." | Info | Import finished. "1 bookmark" when the count is 1 |
+| "No stored projects to relocate." | Info | Relocate Project with no stored project |
+| "<name> has no bookmarks to move." | Info | Relocate Project on a project without bookmarks |
+| "<name> is already at that folder. Nothing moved." | Info | The new root is the project's own root |
+| "Moved <n> bookmarks to <name>." | Info | Relocate Project finished. "1 bookmark" when the count is 1 |
+| "Could not move the bookmarks of <name>. See the Bookmark Hub log." | Warning | Relocate Project failed |
+| "Could not move the bookmarks: the file of <name> was written by a newer version of Bookmark Hub." | Warning | Relocate Project with a file that has a newer `version` |
+| "Moved the bookmarks, but could not delete <file>." | Warning | Relocate Project moved the bookmarks but the old file stayed |
+| "Could not save the bookmarks of <name>. See the Bookmark Hub log." | Warning | A write failed. The bookmarks stay in memory and are tried again at the next change |
+
+### Prompts and pickers
+| Text | Where |
+|------|-------|
+| "Enter a label for the bookmark" | Prompt of Toggle Labeled and Add Labeled Bookmark... |
+| "Enter a new label, or leave it empty to remove the label" | Prompt of Edit Label... |
+| "Label" | Placeholder of the label input boxes |
+| "Select a bookmark color" | Placeholder of Set Color... |
+| "Current" | Description of the current color in Set Color... |
+| "Type a line number or some text to find a bookmark" | Placeholder of the three lists |
+| "Search Bookmarks", "Label, file name or line text", "Leave empty to show all bookmarks" | Title, placeholder and prompt of the side bar search |
+| "Relocate Project", "Pick the project to move" | Title and placeholder of the project pick |
+| "Relocate Project", "Pick the new folder of <name>", "Choose Folder..." | Title, placeholder and last entry of the new root pick |
+| "New folder of <name>", "Select Folder" | Title and button of the folder dialog that Choose Folder... opens |
+| "Relocate <file name>", "Relocate" | Title and button of the file dialog of a missing file's Relocate... |
+
+## Settings
+All settings use the `bookmarkHub.` prefix.
+
+| Setting | Values | Default | What it does |
+|---------|--------|---------|--------------|
+| `storage.mode` | `project`, `folder` | `project` | Where the storage files live. `project` writes `.vscode/bookmark-hub.json` in each project. `folder` writes one file per project into `storage.folder` and lets the side bar show other projects |
+| `storage.folder` | Absolute path, `~` allowed | `""` | The folder of the `folder` mode. Empty uses the `projects` folder in the extension's global storage. Machine-scoped |
+| `navigateThroughAllFiles` | `true`, `false` | `true` | Jump to Next and Previous go on to the other files of the open projects when the current file has no more bookmarks |
+| `wrapNavigation` | `true`, `false` | `true` | Jump to Next and Previous wrap around at the last and first bookmark. Expand Selection wraps inside the file only when `navigateThroughAllFiles` is off |
+| `showNoMoreBookmarksWarning` | `true`, `false` | `true` | Shows "No more bookmarks." when a jump finds nothing further. Only when `wrapNavigation` is off |
+| `keepOnLineDelete` | `true`, `false` | `false` | When you delete a bookmarked line, the bookmark moves to the line that takes its place instead of going away |
+| `label.suggestion` | `dontUse`, `useWhenSelected`, `suggestWhenSelected`, `suggestWhenSelectedOrLineWhenNoSelected` | `dontUse` | Where the label of a new labeled bookmark comes from. See Labels |
+| `multicursor.toggleMode` | `allLinesAtOnce`, `eachLineIndependently` | `allLinesAtOnce` | What Toggle does with several cursors |
+| `revealLocation` | `top`, `center` | `center` | Where the editor shows a line you jump to |
+| `confirmClear` | `never`, `always`, `commandPalette`, `sideBar` | `never` | When Clear and Clear from All Files ask first. `commandPalette` covers the palette, menus and keys. `sideBar` covers the side bar's buttons |
+| `gutterIconFillColor` | CSS color | `#157EFB` | Fill of the gutter icon of bookmarks with the default color, also the side bar icon |
+| `gutterIconBorderColor` | CSS color | `#157EFB` | Border of that icon |
+| `overviewRulerLane` | `none`, `left`, `center`, `right`, `full` | `full` | Lane of the overview ruler where bookmarks are marked. `none` draws no mark |
+| `showCommandsInContextMenu` | `true`, `false` | `true` | Shows the Bookmarks submenus in the editor context and title menus, and the entries in the line number menu |
+| `editor.showLabels` | `true`, `false` | `false` | Shows each label as dimmed text after the end of its line |
+| `export.pattern` | Text | `\| $file \| $line \| $column \| $label \| $content \|` | One line of the export per bookmark. See Export |
+| `sideBar.expanded` | `true`, `false` | `false` | Starts the side bar with every project and file expanded |
+| `sideBar.countBadge` | `all`, `files`, `off` | `all` | The number on the Bookmark Hub icon. `all` counts bookmarks, `files` counts files with bookmarks |
+| `sideBar.hideWelcome` | `true`, `false` | `false` | Hides the help text the side bar shows when it has no bookmarks |
+| `sideBar.sort` | `line`, `label`, `created` | `line` | Order of the bookmarks inside each file in the side bar |
+| `sideBar.followCursor` | `true`, `false` | `false` | Selects the bookmark of the cursor's line in the side bar as the cursor moves |
+| `sideBar.showOtherProjects` | `true`, `false` | `true` | In the `folder` storage mode, shows the projects that aren't open in this window under Other projects |
+
+## Commands
+These 20 appear in the command palette. The palette shows each title after its category: "Bookmarks: Toggle", "Bookmarks (Selection): Select Lines".
+
+| Command | Title | What it does |
+|---------|-------|--------------|
+| `bookmarkHub.toggle` | Toggle | Adds a bookmark on each cursor line that has none, or removes them when every cursor line has one |
+| `bookmarkHub.toggleLabeled` | Toggle Labeled | Like Toggle, but asks for a label first. When every cursor line already has a bookmark it edits their labels |
+| `bookmarkHub.jumpToNext` | Jump to Next | Goes to the next bookmark, across the files of the open projects when `navigateThroughAllFiles` is on |
+| `bookmarkHub.jumpToPrevious` | Jump to Previous | Goes to the previous bookmark |
+| `bookmarkHub.list` | List | Quick pick of the bookmarks in the current file, with a live preview |
+| `bookmarkHub.listFromAllFiles` | List from All Files | Quick pick of the bookmarks of the open projects |
+| `bookmarkHub.listFromAllProjects` | List from All Projects | Like List from All Files, plus the projects that are not open in this window |
+| `bookmarkHub.clear` | Clear | Removes every bookmark of the current file |
+| `bookmarkHub.clearFromAllFiles` | Clear from All Files | Removes every bookmark of the open projects |
+| `bookmarkHub.selectLines` | Select Lines | Selects every bookmarked line of the current file, one selection per line |
+| `bookmarkHub.expandSelectionToNext` | Expand Selection to Next | Moves the cursor end of the selection to the next bookmark below it |
+| `bookmarkHub.expandSelectionToPrevious` | Expand Selection to Previous | Moves the cursor end of the selection to the previous bookmark above it |
+| `bookmarkHub.shrinkSelection` | Shrink Selection | Pulls the moving end of the selection back to the nearest bookmark inside it |
+| `bookmarkHub.editLabel` | Edit Label... | Changes the label of the bookmarks on the cursor lines. In the side bar it changes the row's bookmark |
+| `bookmarkHub.setColor` | Set Color... | Picks one of seven colors for those bookmarks |
+| `bookmarkHub.export` | Export | Opens the bookmarks of the open projects as Markdown in a new untitled document |
+| `bookmarkHub.importFromBookmarks` | Import from Bookmarks Extension | Adds the bookmarks of `.vscode/bookmarks.json` in the open folders. See Import |
+| `bookmarkHub.relocateProject` | Relocate Project... | Moves a stored project's bookmarks to another folder. See Relocate Project |
+| `bookmarkHub.refresh` | Refresh | Reads the storage files again and checks the files of the side bar again |
+| `bookmarkHub.openSettings` | Open Settings | Opens the Settings editor filtered to Bookmark Hub |
+
+The other 18 are hidden from the palette, because they need a menu, the side bar or a row. They show in the Keyboard Shortcuts editor.
+
+| Command | Title | What it does |
+|---------|-------|--------------|
+| `bookmarkHub.openBookmark` | Open Bookmark | Opens a bookmark's file with the cursor on it. A side bar row click runs it |
+| `bookmarkHub.gutter.add` | Add Bookmark | Line number menu: adds a bookmark at column 1 of the clicked line |
+| `bookmarkHub.gutter.addLabeled` | Add Labeled Bookmark... | Line number menu: asks for a label, then adds the bookmark |
+| `bookmarkHub.gutter.remove` | Remove Bookmark | Line number menu: removes the bookmark on the clicked line |
+| `bookmarkHub.sideBar.add` | Add Bookmark | Side bar title button: adds an unlabeled bookmark at the cursor |
+| `bookmarkHub.sideBar.search` | Search | Side bar title button: asks for the search text |
+| `bookmarkHub.sideBar.clearSearch` | Clear Search | Side bar title button: removes the search |
+| `bookmarkHub.sideBar.viewAsTree` | View as Tree | Shows the side bar as a tree |
+| `bookmarkHub.sideBar.viewAsList` | View as List | Shows the side bar as a list |
+| `bookmarkHub.sideBar.showPosition` | Show Position | Shows `line:column` on bookmark rows |
+| `bookmarkHub.sideBar.hidePosition` | Hide Position | Hides `line:column` on bookmark rows |
+| `bookmarkHub.sideBar.clearFromAllFiles` | Clear from All Files | Side bar title button: removes every bookmark of the open projects |
+| `bookmarkHub.sideBar.deleteBookmark` | Delete | Removes the row's bookmark without asking |
+| `bookmarkHub.sideBar.clearFile` | Clear | Removes the bookmarks of the row's file |
+| `bookmarkHub.sideBar.clearProject` | Clear | Removes the bookmarks of the row's project |
+| `bookmarkHub.sideBar.openInNewWindow` | Open in New Window | Opens the other project's folder in a new window |
+| `bookmarkHub.sideBar.relocateFile` | Relocate... | Moves the bookmarks of a missing file to a file you pick |
+| `bookmarkHub.sideBar.removeMissing` | Remove | Removes a missing file's bookmark without asking |
+
+Run from the palette or a key, the side bar row commands get no row and do nothing.
+
+### Keybindings
+| Key (Windows and Linux, macOS) | Command | When |
+|--------------------------------|---------|------|
+| `Ctrl+Alt+K`, `Cmd+Alt+K` | Toggle | Editor has focus |
+| `Ctrl+Alt+L`, `Cmd+Alt+L` | Jump to Next | Editor has focus |
+| `Ctrl+Alt+J`, `Cmd+Alt+J` | Jump to Previous | Editor has focus |
+| `Shift+Alt+L` | Expand Selection to Next | Editor has focus |
+| `Shift+Alt+J` | Expand Selection to Previous | Editor has focus |
+| `Shift+Alt+K` | Shrink Selection | Editor has focus |
+
+The other commands have no key. Add one in Keyboard Shortcuts.
+
+### Menus
+With `bookmarkHub.showCommandsInContextMenu` on (the default), these menus show for files on disk:
+
+| Menu | Entries |
+|------|---------|
+| Editor context menu, submenu Bookmarks | Toggle, Toggle Labeled, Jump to Next, Jump to Previous |
+| Editor title menu, submenu Bookmarks | List, Clear, Select Lines |
+| Line number context menu (right click on a line number) | Add Bookmark and Add Labeled Bookmark... on a line without a bookmark, Remove Bookmark on a line with one |
+
+The line number menu knows which lines have bookmarks through the context key `bookmarkHub.linesWithBookmarks`: the 1-based lines of the active editor's bookmarks. It stays current after toggles, store changes, edits and editor switches.
+
+## Moving from Bookmarks
+Bookmark Hub doesn't read the old settings or keybindings. Both extensions bind the same keys and use the palette category "Bookmarks", so turn Bookmarks off while you use Bookmark Hub.
+
+1. In Bookmarks, turn on `bookmarks.saveBookmarksInProject` so it writes `.vscode/bookmarks.json`. See Import for why.
+2. Install Bookmark Hub and open the folder. Choose Import Them in the side bar, or run Bookmarks: Import from Bookmarks Extension.
+3. Check the bookmarks, then turn Bookmarks off.
+4. Copy your settings by hand, and rename the commands in your `keybindings.json` from `bookmarks.` to `bookmarkHub.`.
+
+| Bookmarks | Bookmark Hub | What changed |
+|-----------|--------------|--------------|
+| `bookmarks.saveBookmarksInProject` | `bookmarkHub.storage.mode` | `project` writes `.vscode/bookmark-hub.json` with absolute paths. There is no workspace state mode. `folder` is new |
+| None | `bookmarkHub.storage.folder` | New, for the `folder` mode |
+| `bookmarks.keepBookmarksOnLineDelete` | `bookmarkHub.keepOnLineDelete` | Renamed |
+| `bookmarks.navigateThroughAllFiles`, `wrapNavigation`, `showNoMoreBookmarksWarning`, `showCommandsInContextMenu`, `multicursor.toggleMode`, `label.suggestion`, `revealLocation`, `overviewRulerLane`, `export.pattern`, `confirmClear`, `gutterIconFillColor`, `gutterIconBorderColor` | The same names with the `bookmarkHub.` prefix | Same values. See the next table for the behavior that changed |
+| `bookmarks.sideBar.expanded`, `sideBar.countBadge`, `sideBar.hideWelcome` | The same names with the prefix | Same values. `sideBar.expanded` applies without a reload |
+| `bookmarks.gutterIconPath`, `backgroundLineColor` | None | Dropped. The icon takes the two color settings, and the line background is a theme color |
+| `bookmarks.useWorkaroundForFormatters`, `experimental.enableNewStickyEngine` | None | Dropped. One engine follows edits, including formatters that re-indent or add lines |
+| `bookmarks.label.inline.*` | `bookmarkHub.editor.showLabels` and the theme color `bookmarkHub.labelForeground` | One switch and one color. Margin and font style and weight can't be set |
+| `bookmarks.lineBackground`, `lineBorder`, `overviewRuler` (theme colors) | `bookmarkHub.lineBackground`, `lineBorder`, `overviewRuler` | Renamed |
+| `bookmarks.labelInlineMessageTextColor` | `bookmarkHub.labelForeground` | Renamed. The background color has no equivalent |
+| `bookmarks.<command>` | `bookmarkHub.<command>` | Same names for the commands that exist in both. The Bookmarks extension's Search runs List from All Files, and Bookmark Hub's Search filters the side bar |
+
+| Topic | Bookmarks | Bookmark Hub |
+|-------|-----------|--------------|
+| Where bookmarks live | VS Code's workspace state, or `.vscode/bookmarks.json` with `saveBookmarksInProject`. Paths are relative to the folder, with `../../..` for files outside it | `.vscode/bookmark-hub.json` or one shared folder. Paths are absolute, so any window can open a bookmark of any project |
+| Other projects | No such idea | The side bar and List from All Projects show them in `folder` mode |
+| Multi-root workspaces | One store bound to the first folder, unless `saveBookmarksInProject` is on | One file per folder, always |
+| Window without a folder | Keeps bookmarks in workspace state | "Open a folder to keep bookmarks." |
+| Files that can have bookmarks | Also untitled files, kept for the session | Files saved on disk only. Others get a message |
+| Which files follow edits | The active editor's file | Every open file that has bookmarks, so a rename refactor keeps the bookmarks of the files it edits |
+| Undo | Ignores undo | Undo brings back the bookmarks the undone edit removed, and redo removes them again |
+| Joining two lines | Deletes the upper line's bookmark and keeps the lower one | Keeps the upper line's bookmark. The lower one moves up only when the upper line has none |
+| Two bookmarks on a line | Allowed | One per line. When an edit puts two on one line, the upper one stays |
+| Files changed outside VS Code | Never noticed | Each file's bookmarks are checked against their line text when it opens or the storage file reloads |
+| Several editors side by side | Redraws only the active editor | Draws every visible editor |
+| Toggle Labeled on a bookmarked line | Edits the label and moves the stored column to the cursor | Edits the label and keeps the stored column. With `eachLineIndependently` it removes the bookmark, like Bookmarks |
+| Empty label when adding | Warning "You must define a label for the bookmark." | Info "Type a label to add a labeled bookmark." |
+| Jump across files | Walks one folder's files in the order they were first opened | Open projects in folder order, files sorted by path, bookmarks by line and column. Missing files are skipped. With no editor open, Next goes to the first bookmark and Previous to the last |
+| Nothing to jump to | Silent | "There are no bookmarks to jump to." |
+| Lists | Label with a `$(tag)` prefix, one folder, Escape restores only the cursor | A bookmark icon in its color, a separator per project, List from All Projects, missing files left out. Escape restores the editor, its selections and its scroll position |
+| Clear | Clear from All Files asks even when there is nothing to clear, and with `sideBar` it never asks | Nothing to clear is an info message with no question. Clear from All Files asks with `sideBar` too, and covers the open projects only |
+| Export | One flat list, a fixed table header, escaping of three values, variables replaced one after another | A `# Bookmarks` heading and a section per project, a header built from your pattern, escaping of every value in a table, one-pass replacement, and the new `$project` and `$path`. No "exported" message |
+| Menus | `showCommandsInContextMenu` hides only the editor context submenu | It also hides the editor title submenu and the line number entries. The line number menu stays current after edits |
+| Side bar title | Bookmarks, with views Explorer and Help and Feedback | Bookmark Hub, with one view, Bookmarks |
+| Side bar Search | Opens List from All Files | A real filter on label, file name and line text, with a Clear Search button |
+| Side bar Add Bookmark | Opens a label prompt on a labeled line | Adds an unlabeled bookmark. Says so when the line has one and selects its row |
+| Side bar view | One order, the stored order | Sort by line, label or creation time, and follow cursor |
+| Bookmark colors | None | Seven colors, set with Set Color... |
+| Missing files | Kept silently, the tree shows an empty file row | Dimmed with a warning icon, with Relocate... and Remove. Lists, jumping and export skip them |
+| File renames | Rewritten for the active folder, by text prefix | Rewritten for every project by whole segments, also across open projects |
+| Dropped | Remote development, walkthrough, What's New, Support, Help and Feedback, translations | Not in Bookmark Hub. Remote windows may come back |
+
+## Output channel
+Bookmark Hub writes to the Bookmark Hub channel in the Output panel, a log channel that shows each line with its level. It logs:
+
+- storage files that were unreadable, newer than this version, or had unusable entries
+- moved projects and storage folder settings that were ignored
+- reads and writes that failed
+- imports and relocations that failed
+- editor and side bar failures that don't stop the extension
+
+| Level | Text | When |
+|-------|------|------|
+| Warning | `The storage folder "<setting>" is not an absolute path. Using <folder> instead.` | `storage.folder` is a relative path |
+| Warning | `<file> was written by a newer version (<n>). Its bookmarks are shown but the file is left alone.` | A storage file has a `version` above 1. Once per file |
+| Warning | `Skipped <n> unusable entry in <file>.` or `Skipped <n> unusable entries in <file>.` | Bookmarks with a bad id, path, line or column, or a repeated id |
+| Info | `The project moved from <old root> to <new root>. Updating the paths in <file>.` | `project` mode, the file's `project.root` is not its folder |
+| Warning | `Could not read <file>. A copy is at <file>.bak. Starting with no bookmarks.` | A storage file can't be read, at startup or on a reload |
+| Warning | `Could not read <file>. A copy is at <file>.bak. Writing the bookmarks in memory over it.` | A write found the file unreadable |
+| Warning | `Could not read <file> and could not copy it to <file>.bak (<error>). <what happens next>` | The copy failed too |
+| Warning | `Could not read <file>. Keeping the bookmarks in memory.` | A reload after an outside change found the file unreadable |
+| Warning | `Skipping <file>: <reason>` | An other project's file can't be used. Reasons: `Not valid JSON: <error>`, `The top level is not an object.`, `The version is not a positive integer.`, `The project needs a name and a root.`, `The bookmarks are not an array.` |
+| Warning | `Gave up writing <file>: the bookmarks kept changing. They stay in memory.` | Flushing a project never settled |
+| Warning | `Cannot restore a bookmark of <root>: the project is not known to this window.` | An undo or restore for a project that is gone |
+| Warning | `Could not import <file>: <reason>` | The Bookmarks extension's file is not valid JSON (`Not valid JSON: <error>`) or has no list of files (`No list of files found.`) |
+| Warning | `Could not read <file>: <error>` | Import can't read the file |
+| Warning | `Could not look for bookmarks.json: <error>` | The check for the Bookmarks extension's file failed |
+| Error | `Could not read <file>: <error>` | A storage file read failed |
+| Error | `Could not re-read <file>: <error>` | A reload after a change failed |
+| Error | `Could not write <file>: <error>` | A write failed |
+| Error | `Skipping <file>: <error>` | An other project's file can't be read |
+| Error | `Could not handle a change of the workspace: <error>` | Adding, removing or renaming a folder, or a setting change, failed |
+| Error | `Could not handle a change of <file name>: <error>` | A change of another project's file failed |
+| Error | `Could not re-check the other projects: <error>` | The check after the watchers started failed |
+| Error | `Relocate Project failed: <error>` | Relocate Project failed |
+| Error | `Could not write the latest edits to <file>: <error>` | Relocate Project moved the bookmarks but a later edit didn't reach the new file |
+| Error | `Could not delete <file> after moving its bookmarks: <error>` | Relocate Project left the old file behind |
+| Warning | `Could not preview a bookmark: <error>` | A list preview failed. The list keeps working |
+| Warning | `Could not map the bookmarks of <path> through an edit, checking them against the text: <error>` | The edit engine failed on one edit. The file's bookmarks are checked against its text instead |
+| Warning | `The bookmark store did not become ready, bookmarks are not checked against open files: <error>` | The store failed to start |
+| Error | `The Bookmarks view could not start: <error>` | The side bar failed to start |
+| Error | `The Bookmarks view could not refresh: <error>` | A refresh of the side bar failed |
+| Warning | `Could not set <context key>: <error>` | A menu context key could not be set. Only the title menus suffer |
+| Info | `Could not reveal a bookmark row: <error>` | Follow cursor could not select a row |
+
+## For AI agents
+[docs/agents-bookmark-hub.md](docs/agents-bookmark-hub.md) tells coding agents (Claude Code, Codex, Copilot and others) how to read and add bookmarks in a project that uses Bookmark Hub: where the storage file is, the exact format, the rules for ids, paths, lines and colors, how to write the file safely while VS Code is open, which settings an agent may set, and a checklist.
+
+An agent reads it when your project points to it. Add this to your project's `AGENTS.md` or `CLAUDE.md`:
+
+```md
+## Bookmarks
+When you read or add bookmarks for the Bookmark Hub extension, follow
+https://github.com/VirtualVFix/vscode-bookmark-hub/blob/main/docs/agents-bookmark-hub.md
+```
+
+Agents that can't fetch web pages need the text itself: copy the guide's Rules and Checklist sections into the same file instead.
+
+## Limits
+- Bookmarks work only in files saved on disk (`file:` documents). Untitled files, the Search Editor, output and `git:` documents get a message. Bookmarks follow edits only while the file is open in VS Code.
+- Virtual workspaces are not supported, because paths must be on disk. Remote windows (SSH, containers, WSL) are not supported yet.
+- A line has one bookmark at most.
+- Jumping, lists, Select commands, Clear from All Files and Export cover the open projects. Other projects show in List from All Projects and in the side bar, in `folder` mode.
+- Only projects that had `saveBookmarksInProject` turned on in the Bookmarks extension can be imported.
+- There is no file lock. Two windows that save the same storage file within a few milliseconds can each read the other's new bookmark as a deletion. Windows on different projects never share a file.
+- `bookmarkHub.referenceFileFound`, which makes the welcome view offer Import Them, updates at startup and when the workspace folders change, not when a `bookmarks.json` appears later. Import from Bookmarks Extension always works from the palette.
+- A file that is never opened is not checked against its bookmarks' line text, so its bookmarks stay as stored.
+- The stored column does not follow edits. A jump puts the cursor at the stored column, kept inside the line.
+- Joining a line onto an empty or whitespace-only upper line reads as a delete of that upper line. A bookmark on the upper line is removed, and the lower line's bookmark stays on its text.
+- When you delete a bookmarked line and the line right below it has the same text (two blank lines, two equal lines), the bookmark stays on the line that is left. It can't tell the two apart.
+- Whole-file rewrites are detected by their shape: two or more changes that remove at least 80% of the old text and write at least half of the new text, or leave no old line with text untouched. Two mid-line multi-cursor deletes that together cover the whole file can look like one.
+- A formatter that reorders lines and also rewrites some of them (organize imports that drops a name from one import) can leave the bookmarks of the rewritten lines on their old line numbers, with the new line text.
+- Edits that swap the text of lines in place, like toggling `true` and `false` on two lines with two cursors, move the bookmarks with the text, as a reorder would.
+- A pure delete never matches by text. Select all and Delete removes the bookmarks, and so does a file reloaded empty from disk. Undo brings them back.
+- Undo of a whole-file rewrite moves bookmarks by their text again. A bookmark whose text appears on several lines, or whose text the rewrite changed, can end up on a different line than before.
+- Only a document that is shown in a tab keeps its undo history, up to 100 removed bookmarks per file, oldest dropped first. When no tab shows the file, the history is dropped.
+- On VS Code 1.81, deleting the selected row in the side bar moves the selection to the neighbor row.

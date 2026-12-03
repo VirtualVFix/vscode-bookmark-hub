@@ -53,6 +53,12 @@ async function clearAfterAsking(context: ActionsContext, bookmarks: readonly Boo
   }
 }
 
+/** Add Bookmark with no editor. Worded like the editor commands' text, kept here so the side bar doesn't import them. */
+export const ADD_NO_EDITOR = 'Open a file first.';
+
+/** Add Bookmark in a document that isn't a file on disk (an untitled or git document, say). */
+export const ADD_NOT_A_FILE = 'Bookmarks work only in files saved on disk.';
+
 /** The actions of one side bar. */
 export function createActions(context: ActionsContext): SideBarActions {
   const { store } = context;
@@ -63,8 +69,12 @@ export function createActions(context: ActionsContext): SideBarActions {
   return {
     async add() {
       const editor = window.activeTextEditor;
-      if (editor === undefined || editor.document.uri.scheme !== 'file') {
-        context.ui.info('Open a file to add a bookmark.');
+      if (editor === undefined) {
+        context.ui.info(ADD_NO_EDITOR);
+        return;
+      }
+      if (editor.document.uri.scheme !== 'file') {
+        context.ui.info(ADD_NOT_A_FILE);
         return;
       }
       const path = editor.document.uri.fsPath;
