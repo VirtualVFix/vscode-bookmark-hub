@@ -1,7 +1,23 @@
 // What the editor section gives its integration tests through `BookmarkHubApi.test.editor`.
 import type { DecorationRenderOptions, QuickPick, QuickPickItem } from 'vscode';
+import type { Log } from '../contracts';
 import type { BookmarkColor } from '../model';
 import type { EditorUi } from './ui';
+
+/** One line the editor section logged. */
+export interface EditorLoggedLine {
+  readonly level: 'info' | 'warn' | 'error';
+  readonly message: string;
+}
+
+/** A `Log` that passes every line to `log` and also keeps it in `lines`, for tests to read what the editor logged. */
+export function recordingEditorLog(log: Log, lines: EditorLoggedLine[]): Log {
+  const record = (level: EditorLoggedLine['level']) => (message: string) => {
+    lines.push({ level, message });
+    log[level](message);
+  };
+  return { info: record('info'), warn: record('warn'), error: record('error') };
+}
 
 /** The decorations last drawn in one visible editor. Lines are 0-based. */
 export interface DecorationSnapshot {
@@ -40,6 +56,8 @@ export interface EditorTestHooks {
   lastQuickPick(): QuickPick<QuickPickItem> | undefined;
   /** Every message `ui.info`, `ui.warn` and `ui.status` showed, oldest first. */
   readonly messages: { kind: 'info' | 'warning' | 'status'; text: string }[];
+  /** Every line the editor section logged since activation, oldest first. */
+  readonly logged: readonly EditorLoggedLine[];
   /** The 1-based lines in `bookmarkHub.linesWithBookmarks`. */
   linesWithBookmarks(): readonly number[];
   /** How many bookmarks removed by edits the document at `path` keeps for undo. */

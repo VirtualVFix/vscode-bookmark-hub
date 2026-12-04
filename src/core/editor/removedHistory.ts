@@ -1,6 +1,7 @@
 // Bookmarks removed by edits, kept per document so an undo can bring them back.
 import { nearestInRanges, type LineRange } from './nearest';
 import { mapLineStart, mapLineThrough, type Span } from './ranges';
+import { textStateOf } from './textState';
 import { trimmedLine } from './text';
 
 /** A removed bookmark with its line carried through later edits, and where inside the removed block it sat. */
@@ -10,10 +11,12 @@ interface Entry<T> {
   readonly offset: number;
   /** True for a bookmark a rewrite removed or found in the history: its line means nothing in the new text, so later edits don't move it. */
   readonly loose: boolean;
+  /** The `textStateOf` the document had before the event that removed it. Only an undo or redo that lands on this text takes it back. */
+  readonly stateBefore?: string;
 }
 
 /** `item` with its line carried through `spans`, and the offset it had inside the first span that removed it. */
-function carried<T extends { line: number }>(item: T, spans: readonly Span[]): Entry<T> {
+function carried<T extends { line: number }>(item: T, spans: readonly Span[], stateBefore?: string): Entry<T> {
   let line = item.line;
   let offset: number | undefined;
   for (const span of spans) {
@@ -22,7 +25,7 @@ function carried<T extends { line: number }>(item: T, spans: readonly Span[]): E
     }
     line = mapLineStart(line, span);
   }
-  return { item: { ...item, line }, offset: offset ?? 0, loose: false };
+  return { item: { ...item, line }, offset: offset ?? 0, loose: false, stateBefore };
 }
 
 /** A bounded list of bookmarks removed by edits, newest last. */
@@ -37,17 +40,16 @@ export class RemovedHistory<T extends { id: string; line: number; lineText: stri
 
   /**
    * Adds removed bookmarks, with `line` as it was before the edit. `spans` are the edit's changes: each entry's line is
-   * carried through them, so it lands on the place the edit removed it from.
+   * carried through them, so it lands on the place the edit removed it from. `stateBefore` is the `textStateOf` the
+   * document had before the removing event: an entry recorded with one comes back only to lines with that state.
    */
-  // TODO(bh-aed): stub, `_stateBefore` is the `textStateOf` the document had before the removing event.
-  record(items: readonly T[], spans: readonly Span[] = [], _stateBefore?: string): void {
-    this.add(items.map((item) => carried(item, spans)));
+  record(items: readonly T[], spans: readonly Span[] = [], stateBefore?: string): void {
+    this.add(items.map((item) => carried(item, spans, stateBefore)));
   }
 
   /** Adds bookmarks a rewrite of the text removed, at the line they had in the old text. Later edits don't move them. */
-  // TODO(bh-aed): stub, `_stateBefore` as in `record`.
-  recordLoose(items: readonly T[], _stateBefore?: string): void {
-    this.add(items.map((item) => ({ item, offset: 0, loose: true })));
+  recordLoose(items: readonly T[], stateBefore?: string): void {
+    this.add(items.map((item) => ({ item, offset: 0, loose: true, stateBefore })));
   }
 
   /**
@@ -106,13 +108,22 @@ export class RemovedHistory<T extends { id: string; line: number; lineText: stri
     const taken = new Set(occupied);
     const found: { item: T; line: number }[] = [];
     const left: Entry<T>[] = [];
+    // Hashing the document costs a pass over it, so it's done once per take and only when some entry has a state.
+    let state: string | undefined;
     // Newest first, so when several entries want one line the newest gets it.
     for (let i = this.entries.length - 1; i >= 0; i--) {
       const entry = this.entries[i];
       if (entry === undefined) {
         continue;
       }
-      const { item, offset } = entry;
+      const { item, offset, stateBefore } = entry;
+      if (stateBefore !== undefined) {
+        state ??= textStateOf(lines);
+        if (stateBefore !== state) {
+          left.push(entry);
+          continue;
+        }
+      }
       const line = nearestInRanges(rangesFor(item), item.line + offset, (candidate) => !taken.has(candidate) && trimmedLine(lines[candidate] ?? '') === item.lineText);
       if (line === undefined) {
         left.push(entry);

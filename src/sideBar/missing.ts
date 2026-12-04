@@ -1,6 +1,7 @@
 // Which bookmarked files no longer exist. Checked lazily with `workspace.fs.stat`, remembered per path, and dimmed in
 // the tree through a file decoration on a scheme of our own.
 import { FileDecoration, ThemeColor, Uri, workspace, type FileDecorationProvider } from 'vscode';
+import { isFileType } from '../core/editor/fileType';
 import { isSameOrInside } from '../core/paths';
 
 /** The URI scheme of the `resourceUri` of a missing row. The decoration provider answers for it and nothing else. */
@@ -18,7 +19,7 @@ export function createMissingDecorationProvider(): FileDecorationProvider {
   };
 }
 
-/** What `workspace.fs.stat` says about files, kept per path until it is dropped. */
+/** What `workspace.fs.stat` says about files (a directory counts as missing), kept per path until it is dropped. */
 export class MissingFiles {
   /** Path to "is missing". */
   private readonly known = new Map<string, boolean>();
@@ -68,7 +69,7 @@ export class MissingFiles {
 
   private start(path: string): Promise<void> {
     const lookup: Promise<void> = Promise.resolve(workspace.fs.stat(Uri.file(path))).then(
-      () => this.settle(path, lookup, false),
+      (stat) => this.settle(path, lookup, !isFileType(stat.type)),
       () => this.settle(path, lookup, true),
     );
     this.pending.set(path, lookup);

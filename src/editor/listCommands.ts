@@ -13,14 +13,14 @@ import {
 } from 'vscode';
 import { COMMANDS } from '../constants';
 import { bookmarkItemText, listGroups, type ListGroup } from '../core/editor/listItems';
-import type { Log } from '../contracts';
+import type { BookmarkStore, Log } from '../contracts';
 import { isAgentBookmark, type Bookmark, type ProjectBookmarks } from '../model';
 import { agentThemeIcon } from '../shared/agentIcon';
 import { readSettings } from '../shared/settings';
 import { existingPaths, pathOf, textTabs, type TextTab } from './documents';
 import { bookmarkIconPath } from './icons';
 import { LIST_PLACEHOLDER, NO_BOOKMARKS_IN_FILE, NOTHING_TO_LIST } from './messages';
-import { showPlace } from './navigationCommands';
+import { showBookmark } from './navigationCommands';
 import { activeFileEditor, registerCommand, type EditorServices } from './services';
 import { chooseFrom } from './ui';
 
@@ -138,6 +138,7 @@ class Previewer {
   private running: Promise<void> = Promise.resolve();
 
   constructor(
+    private readonly store: BookmarkStore,
     private readonly viewColumn: ViewColumn | undefined,
     private readonly log: Log,
   ) {}
@@ -152,7 +153,7 @@ class Previewer {
     this.running = this.running
       .then(async () => {
         if (this.latest === item) {
-          await showPlace(bookmark, { preview: true, preserveFocus: true, viewColumn: this.viewColumn });
+          await showBookmark(this.store, bookmark, { preview: true, preserveFocus: true, viewColumn: this.viewColumn });
         }
       })
       .catch((error: unknown) => this.log.warn(`Could not preview a bookmark: ${String(error)}`));
@@ -184,12 +185,12 @@ async function showList(services: EditorServices, scope: Scope): Promise<void> {
   pick.matchOnDetail = scope !== 'file';
   pick.items = items;
 
-  const previewer = new Previewer(origin.viewColumn, log);
+  const previewer = new Previewer(services.store, origin.viewColumn, log);
   pick.onDidChangeActive((active) => previewer.show(active[0]));
   const accepted = await chooseFrom(pick);
   await previewer.settled();
   if (accepted?.bookmark) {
-    await showPlace(accepted.bookmark, { preview: false });
+    await showBookmark(services.store, accepted.bookmark, { preview: false });
   } else {
     await restoreOrigin(origin);
   }
@@ -197,7 +198,7 @@ async function showList(services: EditorServices, scope: Scope): Promise<void> {
 
 /** Registers List, List from All Files and List from All Projects. */
 export function registerListCommands(context: ExtensionContext, services: EditorServices): void {
-  registerCommand(context, COMMANDS.list, () => showList(services, 'file'));
-  registerCommand(context, COMMANDS.listFromAllFiles, () => showList(services, 'allFiles'));
-  registerCommand(context, COMMANDS.listFromAllProjects, () => showList(services, 'allProjects'));
+  registerCommand(context, services, COMMANDS.list, () => showList(services, 'file'));
+  registerCommand(context, services, COMMANDS.listFromAllFiles, () => showList(services, 'allFiles'));
+  registerCommand(context, services, COMMANDS.listFromAllProjects, () => showList(services, 'allProjects'));
 }

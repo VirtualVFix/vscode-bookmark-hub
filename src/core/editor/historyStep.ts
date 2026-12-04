@@ -3,6 +3,7 @@
 import type { LineRange } from './nearest';
 import type { Span } from './ranges';
 import type { RemovedHistory } from './removedHistory';
+import { textStateOf } from './textState';
 
 /** How an event came about, as far as the history cares. */
 export type EditKind = 'edit' | 'undo' | 'redo';
@@ -27,27 +28,34 @@ export interface HistoryEvent<T> {
   readonly occupied: ReadonlySet<number>;
 }
 
-/** Settles `history` after `event` and returns the entries it brings back, with the line each lands on. */
+/**
+ * Settles `history` after `event` and returns the entries it brings back, with the line each lands on. An undo or a redo
+ * brings back only the entries recorded for the text it lands on, so it has to revert the very edit that removed them.
+ * Entries are recorded with the text before the event, and hashing it only happens when something was removed.
+ */
 export function settleHistory<T extends { id: string; line: number; lineText: string }>(
   history: RemovedHistory<T>,
   event: HistoryEvent<T>,
 ): { item: T; line: number }[] {
-  // TODO(bh-aed): stub, today's `remember` from following.ts: only an undo restores, by place and text.
   if (event.rewrite) {
+    // The new text has no lines to carry the entries to: they keep the lines of the old text, and an undo of the rewrite finds them there.
     history.freeze();
   } else {
     history.shift(event.spans);
   }
-  const restored =
-    event.kind === 'undo'
-      ? event.rewrite
-        ? history.takeNear(event.after, event.occupied)
-        : history.takeMatches(event.after, event.changedLines, event.occupied)
-      : [];
-  if (event.rewrite) {
-    history.recordLoose(event.removed);
-  } else {
-    history.record(event.removed, event.spans);
+  let restored: { item: T; line: number }[] = [];
+  if (event.kind !== 'edit') {
+    restored = event.rewrite
+      ? history.takeNear(event.after, event.occupied)
+      : history.takeMatches(event.after, event.changedLines, event.occupied);
+  }
+  if (event.removed.length > 0) {
+    const stateBefore = textStateOf(event.before);
+    if (event.rewrite) {
+      history.recordLoose(event.removed, stateBefore);
+    } else {
+      history.record(event.removed, event.spans, stateBefore);
+    }
   }
   return restored;
 }

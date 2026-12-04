@@ -21,6 +21,16 @@ All notable changes to Bookmark Hub are listed here, newest first.
 - README: a Contents list, a section on agent bookmarks, a For AI agents section with the four scenarios, and a More extensions table.
 - README: why `Cmd+Alt+K` (`Ctrl+Alt+K`) can run another extension's command instead of toggling a bookmark, and the `keybindings.json` line that takes the key back.
 - README: an "AI agents: supported" badge that links to the agents guide. The Project files list under the badges is gone, since the badges link to the changelog, the license and the guide.
+- Fixed the first jump into a file that changed on disk while it was closed. Jump to Next, Jump to Previous, a side bar row and List now land on the bookmark's current line, with the column kept inside the line. Before, the first jump used the old line.
+- Fixed jumps with `navigateThroughAllFiles` off treating files whose names differ only in number padding, like `file2.ts` and `file02.ts`, as one file. Each is now its own file, and a jump across files visits each once.
+- Fixed Undo bringing back a removed bookmark when it undid some other edit that put the same text near the place. Undo now restores a bookmark only when it reverts the edit that removed it. When an earlier edit and the removing edit fall into one undo step, one Undo goes back before both and the bookmark doesn't come back. This is listed under Limits.
+- Fixed Redo of an inserted line. It now brings back the bookmarks its undo removed, with their label, color and id.
+- Fixed a bookmark whose file was replaced by a folder of the same name. It now counts as missing: Jump, List and Export skip it, the side bar shows it as missing with Relocate and Remove, and the storage file keeps it. Links to files still work.
+- Fixed commands that run right at startup. They now wait until the bookmarks are loaded, so Toggle can't add a second bookmark on a saved one and List can't say there are none.
+- Fixed Add Bookmark in the side bar closing a preview tab. It now keeps the tab open, like Toggle.
+- Changed how commands check their arguments. Open Bookmark, Edit Label, Set Color and Keep as My Bookmark accept a bookmark named by its key only (`{ kind: 'bookmark', bookmark: { projectRoot, id } }`). Open Bookmark with a key the store doesn't know and no complete bookmark does nothing and writes a line to the output channel.
+- Fixed a large reorder of many bookmarked lines, like sorting a long file, slowing down quadratically.
+- Changed jumping within the current file. It no longer checks other files on disk.
 
 ## 0.1.0
 - First release.

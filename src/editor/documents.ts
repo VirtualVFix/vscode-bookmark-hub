@@ -1,5 +1,6 @@
 // Which documents can hold bookmarks, small helpers to read them, and the tabs that show them.
 import { TabInputText, TabInputTextDiff, Uri, window, workspace, type Tab, type TextDocument, type TextEditor, type ViewColumn } from 'vscode';
+import { isFileType } from '../core/editor/fileType';
 import { trimmedLine } from '../core/editor/text';
 
 /** Whether bookmarks can live in `document`: only files on disk, since the store keeps absolute paths. */
@@ -40,14 +41,13 @@ export function visibleEditorAt(path: string): TextEditor | undefined {
   return window.visibleTextEditors.find((editor) => pathOf(editor.document) === path);
 }
 
-/** Whether a file exists on disk or is open in VS Code (an unsaved but loaded file counts). */
+/** Whether a file exists on disk (a directory is not a file) or is open in VS Code (an unsaved but loaded file counts). */
 export async function fileExists(path: string): Promise<boolean> {
   if (openDocumentAt(path)) {
     return true;
   }
   try {
-    await workspace.fs.stat(Uri.file(path));
-    return true;
+    return isFileType((await workspace.fs.stat(Uri.file(path))).type);
   } catch {
     return false;
   }

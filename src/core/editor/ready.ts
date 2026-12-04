@@ -4,8 +4,14 @@
  * `handler` wrapped to wait for `ready` to settle (resolve or reject) before it runs with the same arguments.
  * Returns what the handler returns.
  */
-// TODO(bh-aed): stub. Runs the handler at once, without waiting for `ready`.
 export function afterReady(ready: Promise<void>, handler: (...args: unknown[]) => unknown): (...args: unknown[]) => Promise<unknown> {
-  void ready;
-  return async (...args: unknown[]) => handler(...args);
+  // A load error belongs to the store, which reports it: the command still runs, on whatever the store holds.
+  const settled = ready.then(
+    () => undefined,
+    () => undefined,
+  );
+  return async (...args: unknown[]) => {
+    await settled;
+    return handler(...args);
+  };
 }

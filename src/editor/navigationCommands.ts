@@ -12,9 +12,10 @@ import {
   type ViewColumn,
 } from 'vscode';
 import { COMMANDS } from '../constants';
-import { isBookmarkTarget } from '../contracts';
-import { navigationList, pickTarget, type NavPosition } from '../core/editor/navigation';
-import { keyOf, type RevealLocation } from '../model';
+import type { BookmarkStore } from '../contracts';
+import { planJump, type NavPosition } from '../core/editor/navigation';
+import { bookmarkToOpen } from '../core/editor/openTarget';
+import { keyOf, type Bookmark, type RevealLocation } from '../model';
 import { readSettings } from '../shared/settings';
 import { existingPaths, fileExists, isBookmarkable, pathOf, visibleEditorAt } from './documents';
 import { fileNotFound, NO_BOOKMARKS_IN_FILE, NO_BOOKMARKS_TO_JUMP_TO, NO_MORE_BOOKMARKS } from './messages';
@@ -35,6 +36,11 @@ export interface ShowOptions {
   readonly preserveFocus?: boolean;
   /** The group to use when the file isn't visible yet. A visible file is shown where it is. */
   readonly viewColumn?: ViewColumn;
+  /**
+   * Where the place is now. Read after the editor is shown: opening a file can move bookmarks (edits made outside
+   * VS Code are followed on open), so the place captured before may be a few lines off. Undefined: use the place given.
+   */
+  readonly current?: () => Place | undefined;
 }
 
 /** How far to scroll: `top` puts the line at the top; `center` centers it, but leaves a line that is in view and under the cursor. */
@@ -58,12 +64,18 @@ export async function showPlace(place: Place, options: ShowOptions = {}): Promis
     preview: options.preview,
     preserveFocus: options.preserveFocus,
   });
-  const line = Math.min(Math.max(place.line, 0), document.lineCount - 1);
-  const column = Math.min(Math.max(place.column, 0), document.lineAt(line).text.length);
+  const target = options.current?.() ?? place;
+  const line = Math.min(Math.max(target.line, 0), document.lineCount - 1);
+  const column = Math.min(Math.max(target.column, 0), document.lineAt(line).text.length);
   const position = new Position(line, column);
   editor.selection = new Selection(position, position);
   editor.revealRange(new Range(position, position), revealType(readSettings().revealLocation, cursorLineBefore === line));
   return editor;
+}
+
+/** Shows `bookmark` where the store has it once its file is open, falling back to where it was when the store lost it. */
+export function showBookmark(store: BookmarkStore, bookmark: Bookmark, options: ShowOptions = {}): Promise<TextEditor> {
+  return showPlace(bookmark, { ...options, current: () => store.get(keyOf(bookmark)) });
 }
 
 /** Jumps to the next or previous bookmark of the open projects, in the order the plan fixes. */
@@ -71,12 +83,6 @@ async function jump(services: EditorServices, direction: 'next' | 'previous'): P
   const { store, ui } = services;
   const settings = readSettings();
   const roots = store.openProjects().map((project) => project.root);
-  const all = store.openBookmarks();
-  const existing = await existingPaths(all.map((bookmark) => bookmark.path));
-  const ordered = navigationList(
-    all.filter((bookmark) => existing.has(bookmark.path)),
-    roots,
-  );
   const editor = window.activeTextEditor;
   let current: NavPosition | undefined;
   if (editor && isBookmarkable(editor.document)) {
@@ -84,10 +90,18 @@ async function jump(services: EditorServices, direction: 'next' | 'previous'): P
     const projectRoot = store.projectFor(path)?.root;
     current = { path, projectIndex: Math.max(0, roots.indexOf(projectRoot ?? '')), line: editor.selection.active.line };
   }
-  const result = pickTarget(ordered, roots, current, direction, { acrossFiles: settings.navigateThroughAllFiles, wrap: settings.wrapNavigation });
+  const result = await planJump({
+    direction,
+    current,
+    roots,
+    options: { acrossFiles: settings.navigateThroughAllFiles, wrap: settings.wrapNavigation },
+    fileBookmarks: (path) => store.bookmarksIn(path),
+    allBookmarks: () => store.openBookmarks(),
+    existing: existingPaths,
+  });
   switch (result.kind) {
     case 'target':
-      await showPlace(result.bookmark);
+      await showBookmark(store, result.bookmark);
       return;
     case 'noMore':
       if (!settings.wrapNavigation && settings.showNoMoreBookmarksWarning) {
@@ -103,21 +117,25 @@ async function jump(services: EditorServices, direction: 'next' | 'previous'): P
 
 /** Opens the bookmark a side bar row passes, warning when its file is gone. */
 async function openBookmark(services: EditorServices, target: unknown): Promise<void> {
-  if (!isBookmarkTarget(target)) {
+  // The row may be a moment old: the store knows where the bookmark is now.
+  const found = bookmarkToOpen(target, (key) => services.store.get(key));
+  if ('skip' in found) {
+    if (found.skip === 'gone') {
+      services.log.info('Open Bookmark: the bookmark is gone and the row has no place to open.');
+    }
     return;
   }
-  // The row may be a moment old: the store knows where the bookmark is now.
-  const bookmark = services.store.get(keyOf(target.bookmark)) ?? target.bookmark;
+  const { bookmark } = found;
   if (!(await fileExists(bookmark.path))) {
     services.ui.warn(fileNotFound(bookmark.path));
     return;
   }
-  await showPlace(bookmark);
+  await showBookmark(services.store, bookmark);
 }
 
 /** Registers Jump to Next, Jump to Previous and Open Bookmark. */
 export function registerNavigationCommands(context: ExtensionContext, services: EditorServices): void {
-  registerCommand(context, COMMANDS.jumpToNext, () => jump(services, 'next'));
-  registerCommand(context, COMMANDS.jumpToPrevious, () => jump(services, 'previous'));
-  registerCommand(context, COMMANDS.openBookmark, (target) => openBookmark(services, target));
+  registerCommand(context, services, COMMANDS.jumpToNext, () => jump(services, 'next'));
+  registerCommand(context, services, COMMANDS.jumpToPrevious, () => jump(services, 'previous'));
+  registerCommand(context, services, COMMANDS.openBookmark, (target) => openBookmark(services, target));
 }

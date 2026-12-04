@@ -1,7 +1,7 @@
 // Edit Label and Set Color: on the bookmarks at the cursor lines, or on the bookmark a side bar row passes.
 import type { ExtensionContext, QuickPickItem } from 'vscode';
 import { COMMANDS } from '../constants';
-import { isBookmarkTarget } from '../contracts';
+import { isBookmarkKeyTarget } from '../contracts';
 import { normalizeLabel } from '../core/editor/label';
 import { BOOKMARK_COLORS, keyOf, type Bookmark, type BookmarkColor } from '../model';
 import { readSettings } from '../shared/settings';
@@ -20,7 +20,7 @@ interface Targets {
 /** The bookmark of a side bar row, or the bookmarks on the active editor's cursor lines. Tells the user when there are none. */
 function targetsOf(services: EditorServices, arg: unknown): Targets | undefined {
   const { store, ui } = services;
-  if (isBookmarkTarget(arg)) {
+  if (isBookmarkKeyTarget(arg)) {
     const bookmark = store.get(arg.bookmark);
     if (!bookmark) {
       ui.info(BOOKMARK_GONE);
@@ -101,6 +101,6 @@ async function setColor(services: EditorServices, arg: unknown): Promise<void> {
 
 /** Registers Edit Label and Set Color. */
 export function registerEditCommands(context: ExtensionContext, services: EditorServices): void {
-  registerCommand(context, COMMANDS.editLabel, (arg) => editLabel(services, arg));
-  registerCommand(context, COMMANDS.setColor, (arg) => setColor(services, arg));
+  registerCommand(context, services, COMMANDS.editLabel, (arg) => editLabel(services, arg));
+  registerCommand(context, services, COMMANDS.setColor, (arg) => setColor(services, arg));
 }

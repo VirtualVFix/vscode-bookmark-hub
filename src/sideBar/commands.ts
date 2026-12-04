@@ -3,6 +3,7 @@
 import { commands, type Disposable } from 'vscode';
 import { COMMANDS } from '../constants';
 import { isBookmarkTarget, isFileTarget, isProjectTarget, type BookmarkStore } from '../contracts';
+import { afterReady } from '../core/editor/ready';
 import { bookmarkNodeId, fileNodeId, projectNodeId, type BookmarkNode, type FileNode, type ProjectNode } from '../core/sideBar/nodes';
 import type { SideBarParts } from './parts';
 
@@ -38,7 +39,7 @@ export function registerSideBarCommands(env: CommandsEnv): Disposable[] {
   const projectRow = (arg: unknown): ProjectNode | undefined =>
     isProjectTarget(arg) ? { kind: 'project', id: projectNodeId(arg.project.root, arg.open, 0), project: arg.project, open: arg.open } : undefined;
 
-  const register = (command: string, handler: (arg: unknown) => Promise<void>): Disposable => commands.registerCommand(command, handler);
+  const register = (command: string, handler: (arg: unknown) => Promise<void>): Disposable => commands.registerCommand(command, afterReady(store.ready, handler));
   /** A row command: runs `action` when the argument makes a row, and does nothing otherwise. */
   const registerRow = <Row>(command: string, toRow: (arg: unknown) => Row | undefined, action: (row: Row) => Promise<void>): Disposable =>
     register(command, async (arg) => {

@@ -6,6 +6,7 @@ import type { BookmarkStore } from '../contracts';
 import type { BookmarkNode, FileNode, ProjectNode } from '../core/sideBar/nodes';
 import { clearQuestion, relocateSkippedText } from '../core/sideBar/rows';
 import { keyOf, type Bookmark, type ProjectBookmarks } from '../model';
+import { keepTabOpen } from '../editor/tabs';
 import { confirmClear } from '../shared/confirm';
 import type { MissingFiles } from './missing';
 import type { SideBarActions } from './parts';
@@ -88,6 +89,8 @@ export function createActions(context: ActionsContext): SideBarActions {
         return;
       }
       store.add([{ path, line: cursor.line, column: cursor.character, lineText: editor.document.lineAt(cursor.line).text.trim() }]);
+      // Like Toggle: adding a bookmark is an intent to keep the file, so the next preview shouldn't replace its tab.
+      await keepTabOpen(editor.document);
     },
 
     async search() {

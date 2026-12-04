@@ -4,6 +4,7 @@ import { TextDocumentChangeReason, window, workspace, type Disposable, type Text
 import type { BookmarkStore, BookmarkStoreChange, Log } from '../contracts';
 import { applyChanges, relocateAll, type LineChange, type Moved, type Span, type TrackedBookmark } from '../core/editor/lineMap';
 import type { RelocateOptions } from '../core/editor/relocate';
+import { settleHistory, type EditKind } from '../core/editor/historyStep';
 import { RemovedHistory } from '../core/editor/removedHistory';
 import { isRewrite } from '../core/editor/rewrite';
 import { trimmedLine } from '../core/editor/text';
@@ -75,59 +76,63 @@ interface EventLines {
 }
 
 /**
- * Settles the removed-bookmark history after an event: carries it through the event's changes, on an undo brings back
- * the entries whose text the undo put back, and records the bookmarks of `before` the event dropped. Returns `after`
- * plus the restored bookmarks.
+ * Adapts one event to `settleHistory`: works out which bookmarks of `before` the event dropped, and returns `after`
+ * plus the bookmarks the history brings back, placed on the text of their new lines.
  */
 function remember(
   entry: Tracked,
   before: readonly Working[],
   after: readonly Working[],
   event: EventLines,
-  lines: readonly string[],
-  isUndo: boolean,
+  lines: { readonly before: readonly string[]; readonly after: readonly string[] },
+  kind: EditKind,
 ): Working[] {
-  if (event.rewrite) {
-    // The new text has no lines to carry the entries to: they keep the lines of the old text, and an undo of the rewrite finds them there.
-    entry.history.freeze();
-  } else {
-    entry.history.shift(event.spans);
-  }
-  const result = [...after];
-  if (isUndo) {
-    const occupied = new Set(after.map((item) => item.line));
-    const matches = event.rewrite ? entry.history.takeNear(lines, occupied) : entry.history.takeMatches(lines, event.changedLines, occupied);
-    for (const { item, line } of matches) {
-      result.push({ bookmark: item, line, lineText: trimmedLine(lines[line] ?? ''), restored: true });
-    }
-  }
   const kept = new Set(after.map((item) => item.bookmark));
   const removed = before.filter((item) => !kept.has(item.bookmark)).map((item) => item.bookmark);
-  if (event.rewrite) {
-    entry.history.recordLoose(removed);
-  } else {
-    entry.history.record(removed, event.spans);
-  }
-  return result;
+  const restored = settleHistory(entry.history, {
+    before: lines.before,
+    after: lines.after,
+    spans: event.spans,
+    changedLines: event.changedLines,
+    rewrite: event.rewrite,
+    kind,
+    removed,
+    occupied: new Set(after.map((item) => item.line)),
+  });
+  return [
+    ...after,
+    ...restored.map(({ item, line }) => ({ bookmark: item, line, lineText: trimmedLine(lines.after[line] ?? ''), restored: true })),
+  ];
 }
 
 /** Runs the engine on one event: updates the shadow and returns the bookmarks as they are after the event. */
-function followEdit(entry: Tracked, working: readonly Working[], changes: readonly LineChange[], isUndo: boolean): Working[] {
+function followEdit(entry: Tracked, working: readonly Working[], changes: readonly LineChange[], kind: EditKind): Working[] {
   const keepOnLineDelete = working.length > 0 && readSettings().keepOnLineDelete;
-  const outcome = applyChanges(entry.lines, asTracked(working), changes, { keepOnLineDelete });
+  const linesBefore = entry.lines;
+  const outcome = applyChanges(linesBefore, asTracked(working), changes, { keepOnLineDelete });
   entry.lines = outcome.lines;
   const followed = applyEngine(working, outcome.moved, outcome.removed);
-  return remember(entry, working, followed, outcome, outcome.lines, isUndo);
+  return remember(entry, working, followed, outcome, { before: linesBefore, after: outcome.lines }, kind);
 }
 
 /**
  * Handles an event that rewrites most of the document: every bookmark looks for its own text, like after a whole
  * replacement. The history keeps the lines of the old text, since the new text has no lines to carry them to.
  */
-function followRewrite(entry: Tracked, document: TextDocument, working: readonly Working[], isUndo: boolean): Working[] {
+function followRewrite(entry: Tracked, document: TextDocument, working: readonly Working[], kind: EditKind): Working[] {
+  // The old lines are the state the removed bookmarks are recorded with, so they are saved before the shadow is replaced.
+  const linesBefore = entry.lines;
   entry.lines = linesOf(document);
   const checked = relocate(entry.lines, working, { refreshClampedText: true });
-  return remember(entry, working, checked, { spans: [], changedLines: [], rewrite: true }, entry.lines, isUndo);
+  return remember(entry, working, checked, { spans: [], changedLines: [], rewrite: true }, { before: linesBefore, after: entry.lines }, kind);
+}
+
+/** How the history sees an event: VS Code says so for an undo or a redo, anything else is an edit. */
+function kindOf(reason: TextDocumentChangeReason | undefined): EditKind {
+  if (reason === TextDocumentChangeReason.Undo) {
+    return 'undo';
+  }
+  return reason === TextDocumentChangeReason.Redo ? 'redo' : 'edit';
 }
 
 /** The changes of an event as the engine takes them. */
@@ -275,14 +280,14 @@ export class FollowingEdits implements Disposable {
     const bookmarks = this.store.bookmarksIn(path);
     const working = toWorking(bookmarks);
     const changes = lineChanges(event);
-    const isUndo = event.reason === TextDocumentChangeReason.Undo;
+    const kind = kindOf(event.reason);
     if (isRewrite(entry.lines, changes)) {
-      this.commit(bookmarks, followRewrite(entry, document, working, isUndo));
+      this.commit(bookmarks, followRewrite(entry, document, working, kind));
       return;
     }
     let followed: Working[];
     try {
-      followed = followEdit(entry, working, changes, isUndo);
+      followed = followEdit(entry, working, changes, kind);
     } catch (error) {
       this.log.warn(`Could not map the bookmarks of ${path} through an edit, checking them against the text: ${String(error)}`);
       this.commit(bookmarks, recheck(entry, document, working));

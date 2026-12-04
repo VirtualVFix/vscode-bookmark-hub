@@ -2,6 +2,7 @@
 import { commands, type ExtensionContext } from 'vscode';
 import { COMMANDS } from '../constants';
 import { isProjectTarget, type ProjectTarget } from '../contracts';
+import { afterReady } from '../core/editor/ready';
 import { clearAgentQuestion, noAgentBookmarksText, OPEN_PROJECTS } from '../core/agent/text';
 import { isAgentBookmark, keyOf, type Bookmark } from '../model';
 import { confirmClear } from '../shared/confirm';
@@ -45,5 +46,5 @@ async function clearAgentBookmarks(services: AgentServices, arg: unknown): Promi
 
 /** Registers Clear Agent Bookmarks. */
 export function registerClearAgentCommand(context: ExtensionContext, services: AgentServices): void {
-  context.subscriptions.push(commands.registerCommand(COMMANDS.clearAgentBookmarks, (arg: unknown) => clearAgentBookmarks(services, arg)));
+  context.subscriptions.push(commands.registerCommand(COMMANDS.clearAgentBookmarks, afterReady(services.store.ready, (arg: unknown) => clearAgentBookmarks(services, arg))));
 }

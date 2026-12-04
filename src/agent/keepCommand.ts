@@ -1,9 +1,10 @@
 // Keep as My Bookmark: takes the agent mark off, so the bookmark becomes the user's own.
 import { commands, window, type ExtensionContext } from 'vscode';
 import { COMMANDS } from '../constants';
-import { isBookmarkTarget } from '../contracts';
+import { isBookmarkKeyTarget } from '../contracts';
+import { afterReady } from '../core/editor/ready';
 import { NO_AGENT_BOOKMARK_ON_LINE, OPEN_A_FILE_TO_KEEP } from '../core/agent/text';
-import { isAgentBookmark, keyOf, type Bookmark } from '../model';
+import { isAgentBookmark, keyOf, type Bookmark, type BookmarkKey } from '../model';
 import type { AgentServices } from './services';
 
 /** Removes the agent mark from `bookmarks` in one store call. */
@@ -12,8 +13,8 @@ function keep(services: AgentServices, bookmarks: readonly Bookmark[]): void {
 }
 
 /** From a bookmark row: keeps that bookmark, when the store still has it as an agent's. */
-function keepRow(services: AgentServices, bookmark: Bookmark): void {
-  const stored = services.store.get(keyOf(bookmark));
+function keepRow(services: AgentServices, key: BookmarkKey): void {
+  const stored = services.store.get(key);
   if (stored !== undefined && isAgentBookmark(stored)) {
     keep(services, [stored]);
   }
@@ -39,12 +40,15 @@ function keepAtCursors(services: AgentServices): void {
 /** Registers Keep as My Bookmark. */
 export function registerKeepAgentCommand(context: ExtensionContext, services: AgentServices): void {
   context.subscriptions.push(
-    commands.registerCommand(COMMANDS.keepAgentBookmark, (arg: unknown) => {
-      if (isBookmarkTarget(arg)) {
-        keepRow(services, arg.bookmark);
-      } else {
-        keepAtCursors(services);
-      }
-    }),
+    commands.registerCommand(
+      COMMANDS.keepAgentBookmark,
+      afterReady(services.store.ready, (arg: unknown) => {
+        if (isBookmarkKeyTarget(arg)) {
+          keepRow(services, arg.bookmark);
+        } else {
+          keepAtCursors(services);
+        }
+      }),
+    ),
   );
 }

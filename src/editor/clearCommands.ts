@@ -47,6 +47,6 @@ async function clearAll(services: EditorServices): Promise<void> {
 
 /** Registers Clear and Clear from All Files. */
 export function registerClearCommands(context: ExtensionContext, services: EditorServices): void {
-  registerCommand(context, COMMANDS.clear, () => clearFile(services));
-  registerCommand(context, COMMANDS.clearFromAllFiles, () => clearAll(services));
+  registerCommand(context, services, COMMANDS.clear, () => clearFile(services));
+  registerCommand(context, services, COMMANDS.clearFromAllFiles, () => clearAll(services));
 }
