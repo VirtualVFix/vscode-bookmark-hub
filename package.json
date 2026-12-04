@@ -2,7 +2,7 @@
   "name": "vscode-bookmark-hub",
   "displayName": "Bookmark Hub",
   "description": "Mark lines and jump between them, and see the bookmarks of every project in one side bar.",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "publisher": "virtualvfix",
   "author": "Mr.ToxFox",
   "license": "MIT",
