@@ -22,6 +22,8 @@ export class ProjectState {
   dirty = false;
   /** The last save failed, so `flush` stops retrying it. */
   saveFailed = false;
+  /** The user was told a save was refused on purpose (backup failed, outside the project in Restricted Mode). Cleared when a save works. */
+  blockedWarned = false;
   /** Set when the store dropped this state: timers and watcher events for it do nothing. */
   retired = false;
   timer: ReturnType<typeof setTimeout> | undefined;
@@ -68,6 +70,17 @@ export class ProjectState {
   /** Whether a bookmark has this id. */
   has(id: string): boolean {
     return this.byId.has(id);
+  }
+
+  /** Whether a new bookmark may not use this id: a bookmark has it, or the file still holds one that moved away with it. */
+  idTaken(id: string): boolean {
+    return this.byId.has(id) || this.file.held.some((entry) => entry.id === id);
+  }
+
+  /** The bookmarks last in step with the file, without the entries it holds for bookmarks that moved to another project. Memory lacks those. */
+  syncedBookmarks(): readonly Bookmark[] {
+    const heldIds = new Set(this.file.held.map((entry) => entry.id));
+    return heldIds.size === 0 ? this.file.synced : this.file.synced.filter((bookmark) => !heldIds.has(bookmark.id));
   }
 
   /** Adds a bookmark or replaces the one with the same id. */

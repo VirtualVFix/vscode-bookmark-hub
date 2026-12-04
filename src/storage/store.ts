@@ -1,19 +1,21 @@
 // The real bookmark store: bookmarks in memory, debounced and merged writes, watchers, other projects, renames and mode switches.
 import { basename } from 'node:path';
-import { RelativePattern, Uri, workspace, type Disposable, type Event, type FileSystemWatcher } from 'vscode';
+import { EventEmitter, RelativePattern, Uri, workspace, type Disposable, type Event, type FileSystemWatcher } from 'vscode';
 import { PROJECT_STORAGE_FILE } from '../constants';
 import type { BookmarkStore, BookmarkStoreChange } from '../contracts';
 import { newBookmarkId, timestamp } from '../core/ids';
 import type { Bookmark, BookmarkKey, BookmarkPatch, NewBookmark, ProjectBookmarks, ProjectInfo } from '../model';
 import { affectsSettings } from '../shared/settings';
 import { applySettings } from './locationSwitch';
-import { handleOtherFileEvent, otherFileNames, readOthers } from './otherProjects';
+import { applyWorkspaceFolders } from './folderChange';
+import { announceForeignFiles, handleOtherFileEvent, otherFileNames, startLoadingOthers } from './otherProjects';
 import { byPosition, type ProjectState } from './projectState';
 import { relocateBookmarks, type RelocateOutcome } from './relocate';
+import { reloadAll } from './reload';
 import { applyRenames } from './renames';
 import { noop, StoreCore, storageFilePath, type StoreOptions } from './storeCore';
 import type { StoredProjectChoice } from './ui';
-import { applyWorkspaceFolders, workspaceProjects } from './workspaceFolders';
+import { workspaceProjects } from './workspaceFolders';
 
 /**
  * How long after making watchers the store checks the watched files once more. VS Code starts a watcher asynchronously and gives no
@@ -48,6 +50,7 @@ export class FileBookmarkStore extends StoreCore implements BookmarkStore {
   readonly ready: Promise<void>;
   readonly onDidChange: Event<BookmarkStoreChange>;
 
+  private readonly changes: EventEmitter<BookmarkStoreChange>;
   private openCache: { readonly key: number; readonly bookmarks: readonly Bookmark[] } | undefined;
   private watchers: Disposable[] = [];
   /** In `folder` mode: the watcher was made before the folder existed and should be made again after the first write. */
@@ -59,11 +62,13 @@ export class FileBookmarkStore extends StoreCore implements BookmarkStore {
   private readonly subscriptions: Disposable[] = [];
 
   constructor(options: StoreOptions) {
-    super(options, workspaceProjects());
-    this.onDidChange = this.emitter.event;
+    const changes = new EventEmitter<BookmarkStoreChange>();
+    super(options, workspaceProjects(), changes);
+    this.changes = changes;
+    this.onDidChange = changes.event;
     this.watch();
     this.subscriptions.push(
-      workspace.onDidChangeWorkspaceFolders(() => this.later(() => applyWorkspaceFolders(this))),
+      workspace.onDidChangeWorkspaceFolders(() => this.later(() => applyWorkspaceFolders(this, workspaceProjects()))),
       workspace.onDidChangeConfiguration((event) => {
         if (affectsSettings(event, 'storageMode', 'storageFolder')) {
           this.later(() => applySettings(this));
@@ -122,7 +127,12 @@ export class FileBookmarkStore extends StoreCore implements BookmarkStore {
     if (this.mode !== 'folder') {
       return false;
     }
-    return (await otherFileNames(this)).length > 0;
+    const names = await otherFileNames(this);
+    if (!this.others) {
+      // What the side bar is told now: a later watcher event fires a change only when this set differs.
+      this.foreignNames = new Set(names);
+    }
+    return names.length > 0;
   }
 
   async loadOtherProjects(): Promise<readonly ProjectBookmarks[]> {
@@ -130,7 +140,7 @@ export class FileBookmarkStore extends StoreCore implements BookmarkStore {
       return [];
     }
     if (!this.others) {
-      await (this.othersLoading ?? this.startLoadingOthers(true));
+      await (this.othersLoading ?? startLoadingOthers(this, true));
     }
     return this.visibleOthers().map((state) => ({ project: state.info, open: false, bookmarks: state.list() }));
   }
@@ -144,7 +154,7 @@ export class FileBookmarkStore extends StoreCore implements BookmarkStore {
         continue;
       }
       const bookmark: Bookmark = {
-        id: newBookmarkId((id) => state.has(id)),
+        id: newBookmarkId((id) => state.idTaken(id)),
         projectRoot: state.root,
         path: input.path,
         line: input.line,
@@ -211,22 +221,11 @@ export class FileBookmarkStore extends StoreCore implements BookmarkStore {
   }
 
   reload(): Promise<void> {
-    return this.exclusive(async () => {
-      const before = this.allStates();
-      await Promise.all(before.map((state) => this.flushState(state)));
-      await Promise.all(this.open.map((state) => this.enqueue(state, () => this.reloadInto(state))));
-      if (this.others) {
-        // Edits made to other projects while the open ones were read are written before their states are dropped.
-        await this.dropOthers();
-        await this.startLoadingOthers(false);
-      }
-      const roots = new Set([...before, ...this.allStates()].map((state) => state.root));
-      this.emitter.fire({ projectRoots: [...roots] });
-    });
+    return reloadAll(this);
   }
 
-  async flush(): Promise<void> {
-    await Promise.all(this.allStates().map((state) => this.flushState(state)));
+  flush(): Promise<void> {
+    return this.flushEverything();
   }
 
   /** The projects Relocate Project can move: open projects with a file, and in `folder` mode every other project of the folder. */
@@ -269,7 +268,7 @@ export class FileBookmarkStore extends StoreCore implements BookmarkStore {
     for (const subscription of this.subscriptions.splice(0)) {
       subscription.dispose();
     }
-    this.emitter.dispose();
+    this.changes.dispose();
   }
 
   watch(): void {
@@ -297,18 +296,6 @@ export class FileBookmarkStore extends StoreCore implements BookmarkStore {
   /** The open project a new bookmark at `path` goes to: the one containing it, else the first. */
   private stateFor(path: string): ProjectState | undefined {
     return this.containing(path) ?? this.open[0];
-  }
-
-  /** Starts reading the other projects. A failed read is forgotten, so the next call tries again. */
-  private startLoadingOthers(announce: boolean): Promise<void> {
-    const loading = readOthers(this, announce);
-    this.othersLoading = loading;
-    loading.catch(() => {
-      if (this.othersLoading === loading) {
-        this.othersLoading = undefined;
-      }
-    });
-    return loading;
   }
 
   private makeWatchers(): void {
@@ -398,9 +385,14 @@ export class FileBookmarkStore extends StoreCore implements BookmarkStore {
   /** Reloads the loaded other projects (a gone file empties its project), then reads the files of the folder that aren't loaded yet. */
   private async recheckOthers(): Promise<void> {
     await this.othersLoading?.catch(noop);
-    // Looked at now, not when the watchers were made: nothing to check when other projects were never loaded.
+    // Looked at now, not when the watchers were made.
     const others = this.others;
-    if (this.disposed || !others || this.mode !== 'folder') {
+    if (this.disposed || this.mode !== 'folder') {
+      return;
+    }
+    if (!others) {
+      // Never loaded: only the names of the files are looked at.
+      await announceForeignFiles(this);
       return;
     }
     const loaded = [...others.values()];

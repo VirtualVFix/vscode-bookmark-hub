@@ -2,12 +2,14 @@
 import { randomBytes } from 'node:crypto';
 import * as nodePath from 'node:path';
 import type { Log } from '../../contracts';
-import type { Bookmark, ProjectInfo } from '../../model';
+import { STORAGE_FILE_VERSION, type Bookmark, type ProjectInfo } from '../../model';
+import { BackupFailedError } from './errors';
 import { sameStamp, type FileStamp, type StorageFileSystem } from './fileSystem';
 import { parseStorageFile, serializeStorageFile, type ParseResult } from './format';
 import { fillLineTexts } from './lineTexts';
 import { mergeById, sameBookmarkSets } from './merge';
 import { errorMessage } from './messages';
+import { guardWrites, isInsideAnyReal } from './realPaths';
 import { rebaseBookmarks } from './rewrite';
 
 /** What a `ProjectFile` needs. */
@@ -24,6 +26,10 @@ export interface ProjectFileOptions {
   readonly retryDelaysMs?: readonly number[];
   /** Temp file suffix generator, for tests. Default random hex. */
   readonly tempSuffix?: () => string;
+  /** The folder every write, rename, copy, delete and folder creation must stay inside by real path (project mode in Restricted Mode). Undefined, or returning undefined: no limit. A write outside throws `BoundaryError` before anything is touched. */
+  readonly writeBoundary?: () => string | undefined;
+  /** The folders that reads of bookmarked files (the line text of short entries) must stay inside by real path (Restricted Mode). Undefined, or returning undefined: no limit. A file outside is not read and its line text stays empty. */
+  readonly readRoots?: () => readonly string[] | undefined;
 }
 
 /** What `ProjectFile.load` returns. */
@@ -38,6 +44,8 @@ type ParsedFile = Extract<ParseResult, { ok: true }>;
 /** The outcome of reading the file once, with its retry. */
 type ReadOutcome =
   | { readonly kind: 'missing' }
+  /** Declares a version above the newest this build knows, in a shape it can't read: left alone, with no bookmarks. */
+  | { readonly kind: 'newer'; readonly stamp: FileStamp }
   | { readonly kind: 'unreadable'; readonly stamp: FileStamp }
   | { readonly kind: 'ok'; readonly parsed: ParsedFile; readonly stamp: FileStamp };
 
@@ -53,7 +61,6 @@ interface Interpreted {
 
 /** Waits before the retries of an unreadable file: 4 tries within 850 ms. A write by another program is usually done sooner. */
 export const READ_RETRY_DELAYS_MS: readonly number[] = [100, 250, 500];
-const NEWEST_VERSION = 1;
 /** How many times a save merges again after another program wrote the file under it. */
 const MAX_SAVE_ROUNDS = 3;
 
@@ -67,6 +74,8 @@ export class ProjectFile {
   readonly path: string;
 
   private readonly options: ProjectFileOptions;
+  /** `options.fs` with the write boundary in front of every change. */
+  private readonly fs: StorageFileSystem;
   /** Name and root written into the file. The name changes when the workspace folder is renamed. */
   private project: ProjectInfo;
   /** The bookmarks last read from or written to disk: the base of the next merge. */
@@ -74,9 +83,14 @@ export class ProjectFile {
   private lastStamp: FileStamp | undefined;
   private isWritable = true;
   private warnedNewerVersion = false;
+  /** True after a failed recovery copy: the file on disk may hold what we couldn't read, so nothing is written over it until a copy works or it reads. */
+  private needsBackup = false;
+  /** Bookmarks that moved to another project and stay in this file until that project's file has them. By id. */
+  private readonly heldById = new Map<string, Bookmark>();
 
   constructor(options: ProjectFileOptions) {
     this.options = options;
+    this.fs = guardWrites(options.fs, () => options.writeBoundary?.());
     this.project = options.project;
     this.path = options.path;
   }
@@ -91,17 +105,46 @@ export class ProjectFile {
     return this.base;
   }
 
-  /** False after reading a file with `version` above 1: never written. */
+  /** False after reading a file of a version above the newest this build knows, in any shape. A file that is gone makes it writable again. */
   get writable(): boolean {
     return this.isWritable;
   }
 
-  /** Reads the file. Missing: empty. Unreadable: retries after each of `retryDelaysMs`, then copy to `<path>.bak`, warn naming both, start empty. Newer version: read, not writable, warn once. Skipped entries: one warning. */
+  /** The bookmarks that moved to another project and are written with this file until `release`. */
+  get held(): readonly Bookmark[] {
+    return [...this.heldById.values()];
+  }
+
+  /** Writes `entries` with this file from now on, as ordinary entries, without showing them in the bookmarks `load`, `save` and `reloadMerged` return. Adds, or replaces the entry of the same id. */
+  hold(entries: readonly Bookmark[]): void {
+    for (const entry of entries) {
+      this.heldById.set(entry.id, entry);
+    }
+  }
+
+  /** Stops writing the held entries with these ids. They leave the file with the next save. */
+  release(ids: Iterable<string>): void {
+    for (const id of ids) {
+      this.heldById.delete(id);
+    }
+  }
+
+  /**
+   * Reads the file. Missing: empty. Unreadable: retries after each of `retryDelaysMs`, then copy to `<path>.bak`, warn naming both, start empty;
+   * when the copy fails the file is left alone and `save` writes nothing over it until a copy works or the file reads. Newer version (a
+   * version above 1, in any shape): not writable, no copy, warn once; its bookmarks are loaded when they can be read. Skipped entries: one warning.
+   * Held entries on disk are not returned.
+   */
   async load(): Promise<LoadResult> {
     const outcome = await this.read();
     if (outcome.kind === 'missing') {
       this.base = [];
       this.lastStamp = undefined;
+      return { bookmarks: [], needsSave: false };
+    }
+    if (outcome.kind === 'newer') {
+      this.base = [];
+      this.lastStamp = outcome.stamp;
       return { bookmarks: [], needsSave: false };
     }
     if (outcome.kind === 'unreadable') {
@@ -114,31 +157,41 @@ export class ProjectFile {
     const { bookmarks, rewritten, completed } = await this.interpret(outcome.parsed);
     this.base = bookmarks;
     this.lastStamp = outcome.stamp;
-    return { bookmarks, needsSave: rewritten || completed > 0 };
+    return { bookmarks: this.without(bookmarks, new Set(this.heldById.keys())), needsSave: rewritten || completed > 0 };
   }
 
   /**
-   * Writes `ours`. If the file's stamp differs from `stamp`, reads it and merges by id against the base first.
+   * Writes `ours` and the held entries that aren't in it. If the file's stamp differs from `stamp`, reads it and merges by id against the base first.
    * Empty result: deletes the file (no file is created for an empty project). Else writes `<path>.<suffix>.tmp` then renames over `path`
-   * (creating the parent folder first). Returns the bookmarks now on disk, which the caller puts in memory if they differ from `ours`.
+   * (creating the parent folder first). Returns the bookmarks now on disk, without the held entries, which the caller puts in memory if they differ from `ours`.
    * Right before the delete or the rename it stats again: if another program wrote in between, it merges again instead (up to
    * `MAX_SAVE_ROUNDS` rounds, then it goes ahead with the last merge).
    * Not writable: returns `ours` unchanged and writes nothing.
+   * While a recovery copy of an unreadable file is missing, it first reads the file again: readable, it merges as for any outside change;
+   * else it tries the copy again, and throws `BackupFailedError` when that fails too, with the file untouched.
+   * Throws `BoundaryError` when the write boundary says the file or its folder is outside it.
    */
   async save(ours: readonly Bookmark[]): Promise<readonly Bookmark[]> {
     if (!this.isWritable) {
       return ours;
     }
-    const { fs } = this.options;
+    const { fs } = this;
+    const { wanted, heldIds } = this.withHeld(ours);
     for (let round = 1; ; round++) {
+      if (this.needsBackup) {
+        await this.settleBackup();
+        if (!this.isWritable) {
+          return ours;
+        }
+      }
       const current = await fs.stat(this.path);
-      let merged: readonly Bookmark[] = ours;
+      let merged: readonly Bookmark[] = wanted;
       if (!sameStamp(current, this.lastStamp)) {
         const theirs = await this.readForMerge();
         if (!this.isWritable) {
           return ours;
         }
-        merged = mergeById(this.base, ours, theirs);
+        merged = mergeById(this.base, wanted, theirs);
       }
       // The last round skips the check: the merge is right for everything seen, and a save that never ends helps nobody.
       const isStale = round < MAX_SAVE_ROUNDS ? async () => !sameStamp(await fs.stat(this.path), current) : undefined;
@@ -162,7 +215,7 @@ export class ProjectFile {
       }
       this.base = merged;
       this.lastStamp = written.stamp;
-      return merged;
+      return this.without(merged, heldIds);
     }
   }
 
@@ -171,22 +224,35 @@ export class ProjectFile {
     return !sameStamp(await this.options.fs.stat(this.path), this.lastStamp);
   }
 
-  /** Re-reads after an outside change and merges with `ours` (memory, unsaved changes included). Returns the merged bookmarks and whether they differ from the disk content (a save is due). */
-  async reloadMerged(ours: readonly Bookmark[]): Promise<{ bookmarks: readonly Bookmark[]; needsSave: boolean }> {
+  /**
+   * Re-reads after an outside change and merges with `ours` (memory, unsaved changes included) and the held entries. Returns the merged bookmarks
+   * without the held entries, whether they differ from the disk content (a save is due), and whether the file could be read.
+   * An unreadable file or one of a newer version gives `ours` back and asks for no save.
+   */
+  async reloadMerged(ours: readonly Bookmark[]): Promise<{ bookmarks: readonly Bookmark[]; needsSave: boolean; readable: boolean }> {
     const outcome = await this.read();
     if (outcome.kind === 'unreadable') {
       // Leave the stamp alone, so the next event or save looks at the file again.
       this.options.log.warn(`Could not read ${this.path}. Keeping the bookmarks in memory.`);
-      return { bookmarks: ours, needsSave: false };
+      return { bookmarks: ours, needsSave: false, readable: false };
     }
+    if (outcome.kind === 'newer') {
+      this.lastStamp = outcome.stamp;
+      return { bookmarks: ours, needsSave: false, readable: true };
+    }
+    const { wanted, heldIds } = this.withHeld(ours);
     const onDisk = outcome.kind === 'ok' ? outcome.parsed.bookmarks : [];
     const interpreted = outcome.kind === 'ok' ? await this.interpret(outcome.parsed) : undefined;
     const theirs = interpreted?.bookmarks ?? [];
-    const merged = mergeById(this.base, ours, theirs);
+    const merged = mergeById(this.base, wanted, theirs);
     this.base = theirs;
     this.lastStamp = outcome.kind === 'ok' ? outcome.stamp : undefined;
     const completed = (interpreted?.completed ?? 0) > 0;
-    return { bookmarks: merged, needsSave: this.isWritable && (completed || !sameBookmarkSets(merged, onDisk)) };
+    return {
+      bookmarks: this.without(merged, heldIds),
+      needsSave: this.isWritable && (completed || !sameBookmarkSets(merged, onDisk)),
+      readable: true,
+    };
   }
 
   /** Uses `name` as the project name in the next write. */
@@ -194,16 +260,41 @@ export class ProjectFile {
     this.project = { ...this.project, name };
   }
 
-  /** Deletes the file and forgets the base. */
+  /**
+   * Deletes the file and forgets the base. While a recovery copy is missing it makes the copy first, and throws `BackupFailedError` when it can't.
+   * It also throws when the file reads fine by now: its bookmarks never reached memory, so a caller that moved memory elsewhere would lose them.
+   * A save that merges the file clears the flag. Throws when the file isn't writable (a newer version wrote it): its bytes stay.
+   */
   async deleteFile(): Promise<void> {
-    await this.options.fs.delete(this.path);
+    if (!this.isWritable) {
+      throw new Error(`${this.path} was written by a newer version, so it is not deleted.`);
+    }
+    if (this.needsBackup) {
+      const outcome = await this.readWithRetry();
+      if (outcome.kind === 'ok' || outcome.kind === 'newer') {
+        throw new BackupFailedError(`${this.path} reads again but its bookmarks were never loaded, so it is not deleted. Save first to merge them.`);
+      }
+      if (outcome.kind === 'unreadable') {
+        await this.backUpOrThrow('Deleting it.');
+      }
+      // A file that is gone needs no copy: the flag stays until a read says otherwise, and the delete is a no-op.
+    }
+    await this.fs.delete(this.path);
     this.base = [];
     this.lastStamp = undefined;
   }
 
-  /** Stats and reads the file, with a retry after each of the retry delays when a read or parse fails. */
+  /** Stats and reads the file, with a retry after each of the retry delays when a read or parse fails. A file that reads needs no recovery copy. */
   private async read(): Promise<ReadOutcome> {
-    const { fs } = this.options;
+    const outcome = await this.readWithRetry();
+    if (outcome.kind !== 'unreadable') {
+      this.needsBackup = false;
+    }
+    return outcome;
+  }
+
+  private async readWithRetry(): Promise<ReadOutcome> {
+    const { fs } = this;
     const delays = this.options.retryDelaysMs ?? READ_RETRY_DELAYS_MS;
     let stamp: FileStamp | undefined;
     for (let attempt = 0; attempt <= delays.length; attempt++) {
@@ -218,6 +309,11 @@ export class ProjectFile {
         if (parsed.ok) {
           return { kind: 'ok', parsed, stamp };
         }
+        if (parsed.newerVersion !== undefined) {
+          // No retry: text that parses as JSON isn't half a write.
+          this.markNewer(parsed.newerVersion, false);
+          return { kind: 'newer', stamp };
+        }
       } catch {
         // Fall through to the retry: the file may be in the middle of a write by another program.
       }
@@ -229,6 +325,34 @@ export class ProjectFile {
     return stamp === undefined ? { kind: 'missing' } : { kind: 'unreadable', stamp };
   }
 
+  /** Not writable from now on, and one warning for the file. `bookmarksShown` tells whether the reader could still take its bookmarks. */
+  private markNewer(version: number, bookmarksShown: boolean): void {
+    this.isWritable = false;
+    if (this.warnedNewerVersion) {
+      return;
+    }
+    this.warnedNewerVersion = true;
+    const effect = bookmarksShown ? 'Its bookmarks are shown but the file is left alone.' : 'Its bookmarks cannot be read here, so none are shown, and the file is left alone.';
+    this.options.log.warn(`${this.path} was written by a newer version (${version}). ${effect}`);
+  }
+
+  /**
+   * Before a save or delete while a recovery copy is missing: reads the file again. If it reads, the flag is gone and the save merges with it
+   * as with any outside change. If it doesn't, the copy is tried again; when that works the save may write over the file, else
+   * `BackupFailedError`.
+   */
+  private async settleBackup(): Promise<void> {
+    const outcome = await this.read();
+    if (outcome.kind === 'ok') {
+      // Forget the stamp, so the save reads the file and merges with what it holds.
+      this.lastStamp = undefined;
+    } else if (outcome.kind === 'unreadable') {
+      await this.backUpOrThrow('Writing the bookmarks in memory over it.');
+      // The stamp of the broken file makes the save write over it instead of merging against it.
+      this.lastStamp = outcome.stamp;
+    }
+  }
+
   /** The file's current bookmarks for a merge in `save`: none when it's gone, the base when it can't be read. */
   private async readForMerge(): Promise<readonly Bookmark[]> {
     const outcome = await this.read();
@@ -237,7 +361,10 @@ export class ProjectFile {
     }
     if (outcome.kind === 'unreadable') {
       // The write that follows replaces the file, so what it holds is kept in a copy first.
-      await this.backUp('Writing the bookmarks in memory over it.');
+      await this.backUpOrThrow('Writing the bookmarks in memory over it.');
+      return this.base;
+    }
+    if (outcome.kind === 'newer') {
       return this.base;
     }
     return (await this.interpret(outcome.parsed)).bookmarks;
@@ -247,10 +374,9 @@ export class ProjectFile {
   private async interpret(parsed: ParsedFile): Promise<Interpreted> {
     const { log, rewriteMovedRoot } = this.options;
     const { project } = this;
-    this.isWritable = parsed.version <= NEWEST_VERSION;
-    if (!this.isWritable && !this.warnedNewerVersion) {
-      this.warnedNewerVersion = true;
-      log.warn(`${this.path} was written by a newer version (${parsed.version}). Its bookmarks are shown but the file is left alone.`);
+    this.isWritable = parsed.version <= STORAGE_FILE_VERSION;
+    if (!this.isWritable) {
+      this.markNewer(parsed.version, true);
     }
     if (parsed.skipped > 0) {
       log.warn(`Skipped ${parsed.skipped} unusable ${parsed.skipped === 1 ? 'entry' : 'entries'} in ${this.path}.`);
@@ -263,7 +389,7 @@ export class ProjectFile {
       rewritten = true;
     }
     // After the rebase, so the line text comes from the file where it is now.
-    bookmarks = await fillLineTexts(bookmarks, parsed.needLineText, (path) => this.options.fs.readText(path));
+    bookmarks = await fillLineTexts(bookmarks, parsed.needLineText, (path) => this.readLineSource(path));
     // A file of a newer version is never written, so completing its entries would be a log line about a save that doesn't come.
     const completed = this.isWritable ? parsed.completed : 0;
     if (completed > 0) {
@@ -272,17 +398,55 @@ export class ProjectFile {
     return { bookmarks, rewritten, completed };
   }
 
-  /** Copies the unreadable file to `<path>.bak` and says so in the log, ending with `outcome` (what happens to the bookmarks next). */
-  private async backUp(outcome: string): Promise<void> {
+  /** The text of a bookmarked file for line texts. With read roots, a file whose real path is outside them isn't read: its line text stays empty. */
+  private async readLineSource(path: string): Promise<string> {
+    const roots = this.options.readRoots?.();
+    if (roots !== undefined && !(await isInsideAnyReal(this.options.fs, path, roots))) {
+      return '';
+    }
+    return this.fs.readText(path);
+  }
+
+  /**
+   * Copies the unreadable file to `<path>.bak` and says so in the log, ending with `outcome` (what happens to the bookmarks next).
+   * Returns whether the copy exists. When it doesn't, the file is flagged: nothing is written over it until a copy works or it reads.
+   */
+  private async backUp(outcome: string): Promise<boolean> {
     const backup = `${this.path}.bak`;
     try {
-      await this.options.fs.copy(this.path, backup);
+      await this.fs.copy(this.path, backup);
+      this.needsBackup = false;
       this.options.log.warn(`Could not read ${this.path}. A copy is at ${backup}. ${outcome}`);
+      return true;
     } catch (error) {
+      this.needsBackup = true;
       this.options.log.warn(
-        `Could not read ${this.path} and could not copy it to ${backup} (${errorMessage(error)}). ${outcome}`,
+        `Could not read ${this.path} and could not copy it to ${backup} (${errorMessage(error)}). The file is left alone, and nothing is saved over it until a copy works.`,
       );
+      return false;
     }
+  }
+
+  /** `backUp`, throwing `BackupFailedError` when the copy fails, so the save that needed it doesn't happen. */
+  private async backUpOrThrow(outcome: string): Promise<void> {
+    if (!(await this.backUp(outcome))) {
+      throw new BackupFailedError(`Could not copy ${this.path} to ${this.path}.bak, so the file is left alone and the bookmarks are not saved.`);
+    }
+  }
+
+  /**
+   * `ours` with the held entries whose ids it doesn't have (an entry of ours with the same id is the live one), and the ids of the held
+   * entries added, which are taken out again before bookmarks go back to the caller.
+   */
+  private withHeld(ours: readonly Bookmark[]): { wanted: readonly Bookmark[]; heldIds: ReadonlySet<string> } {
+    const ids = new Set(ours.map((bookmark) => bookmark.id));
+    const extra = this.held.filter((entry) => !ids.has(entry.id));
+    return { wanted: extra.length === 0 ? ours : [...ours, ...extra], heldIds: new Set(extra.map((entry) => entry.id)) };
+  }
+
+  /** `bookmarks` without the ones whose id is in `ids`. */
+  private without(bookmarks: readonly Bookmark[], ids: ReadonlySet<string>): readonly Bookmark[] {
+    return ids.size === 0 ? bookmarks : bookmarks.filter((bookmark) => !ids.has(bookmark.id));
   }
 
   /**
@@ -292,7 +456,7 @@ export class ProjectFile {
    * same folder keeps the stamp: a stat of the target afterwards could count another program's write as ours.
    */
   private async writeAtomically(text: string, isStale: (() => Promise<boolean>) | undefined): Promise<{ stamp: FileStamp | undefined } | undefined> {
-    const { fs } = this.options;
+    const { fs } = this;
     const suffix = this.options.tempSuffix?.() ?? randomBytes(4).toString('hex');
     const temp = `${this.path}.${suffix}.tmp`;
     try {

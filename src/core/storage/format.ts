@@ -17,7 +17,12 @@ export type ParseResult =
       /** Ids of the bookmarks whose `lineText` was missing, so it is `''` until the caller fills it from the file. */
       readonly needLineText: readonly string[];
     }
-  | { readonly ok: false; readonly error: string };
+  | {
+      readonly ok: false;
+      readonly error: string;
+      /** The file's `version` when it is an integer above the newest this build knows: a newer file, left alone whatever else is in it. */
+      readonly newerVersion?: number;
+    };
 
 /** Plain string compare, so the order doesn't depend on the locale. */
 function compareText(a: string, b: string): number {
@@ -121,14 +126,17 @@ export function parseStorageFile(text: string, options: { readonly now?: string 
     return { ok: false, error: 'The top level is not an object.' };
   }
   const { version, project, bookmarks: rawBookmarks } = data;
+  // Read before the other checks: a later version may change any other part of the shape, and the file is still that version's.
+  const newerVersion = typeof version === 'number' && Number.isInteger(version) && version > STORAGE_FILE_VERSION ? version : undefined;
+  const fail = (error: string): ParseResult => ({ ok: false, error, ...(newerVersion === undefined ? {} : { newerVersion }) });
   if (typeof version !== 'number' || !Number.isInteger(version) || version < 1) {
-    return { ok: false, error: 'The version is not a positive integer.' };
+    return fail('The version is not a positive integer.');
   }
   if (!isRecord(project) || typeof project['name'] !== 'string' || typeof project['root'] !== 'string' || project['root'] === '') {
-    return { ok: false, error: 'The project needs a name and a root.' };
+    return fail('The project needs a name and a root.');
   }
   if (!Array.isArray(rawBookmarks)) {
-    return { ok: false, error: 'The bookmarks are not an array.' };
+    return fail('The bookmarks are not an array.');
   }
   const info: ProjectInfo = { name: project['name'], root: project['root'] };
   const now = options.now ?? timestamp();

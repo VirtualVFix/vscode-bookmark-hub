@@ -11,6 +11,7 @@ interface ImportResult {
   readonly found: number;
   readonly imported: number;
   readonly skipped: number;
+  readonly outside: number;
 }
 
 async function runImport(): Promise<ImportResult | undefined> {
@@ -27,7 +28,7 @@ describe('storage: import from .vscode/bookmarks.json', () => {
   it('imports every bookmark of the file and reports the counts', async () => {
     const env = await storageEnv();
     captureInfo(env.hooks);
-    assert.deepEqual(await runImport(), { found: 1, imported: 4, skipped: 0 });
+    assert.deepEqual(await runImport(), { found: 1, imported: 4, skipped: 0, outside: 0 });
     assert.equal(env.store.openBookmarks().length, 4);
   });
 
@@ -97,7 +98,7 @@ describe('storage: import from .vscode/bookmarks.json', () => {
     const env = await storageEnv();
     captureInfo(env.hooks);
     await runImport();
-    assert.deepEqual(await runImport(), { found: 1, imported: 0, skipped: 4 });
+    assert.deepEqual(await runImport(), { found: 1, imported: 0, skipped: 4, outside: 0 });
     assert.equal(env.store.openBookmarks().length, 4);
   });
 
@@ -105,7 +106,7 @@ describe('storage: import from .vscode/bookmarks.json', () => {
     const env = await storageEnv();
     captureInfo(env.hooks);
     const existing = addBookmark(env.store, { path: join(env.alpha.root, 'src', 'main.ts'), line: 12, column: 2, label: 'mine' });
-    assert.deepEqual(await runImport(), { found: 1, imported: 3, skipped: 1 });
+    assert.deepEqual(await runImport(), { found: 1, imported: 3, skipped: 1, outside: 0 });
     assert.deepEqual(plain(env.store.get(existing)), plain(existing));
     assert.equal(env.store.bookmarksIn(existing.path).filter((bookmark) => bookmark.line === 12).length, 1);
   });
@@ -125,7 +126,7 @@ describe('storage: import from .vscode/bookmarks.json', () => {
     const hidden = `${file}.hidden`;
     renameSync(file, hidden);
     try {
-      assert.deepEqual(await runImport(), { found: 0, imported: 0, skipped: 0 });
+      assert.deepEqual(await runImport(), { found: 0, imported: 0, skipped: 0, outside: 0 });
       assert.equal(env.store.openBookmarks().length, 0);
       assert.equal(messages.length, 1, JSON.stringify(messages));
       assert.match(messages[0] ?? '', /no .*bookmarks\.json/i);

@@ -163,6 +163,15 @@ export function captureInfo(hooks: StorageTestHooks): string[] {
   return messages;
 }
 
+/** Captures `hooks.ui.warn` messages instead of showing them. */
+export function captureWarnings(hooks: StorageTestHooks): string[] {
+  const messages: string[] = [];
+  stubUi(hooks, 'warn', (message: string) => {
+    messages.push(message);
+  });
+  return messages;
+}
+
 /** Records every store change from now until `cleanupStorage`. */
 export function recordChanges(store: BookmarkStore): BookmarkStoreChange[] {
   const changes: BookmarkStoreChange[] = [];
@@ -170,11 +179,26 @@ export function recordChanges(store: BookmarkStore): BookmarkStoreChange[] {
   return changes;
 }
 
-/** Adds one bookmark and returns it. */
+/**
+ * Adds one bookmark and returns it. Without a `lineText` it takes the line's trimmed text from disk, as the editor would:
+ * a bookmark whose text doesn't match its line is moved when the file is open and the store changes without paths, and
+ * an earlier test may have left the file open. Pass `lineText: ''` for a bookmark that needs the empty text on purpose.
+ */
 export function addBookmark(store: BookmarkStore, input: Partial<NewBookmark> & { readonly path: string; readonly line: number }): Bookmark {
-  const [bookmark] = store.add([{ column: 0, lineText: '', ...input }]);
+  const [bookmark] = store.add([{ column: 0, lineText: lineTextOnDisk(input.path, input.line), ...input }]);
   assert.ok(bookmark, `store.add created no bookmark for ${input.path}`);
   return bookmark;
+}
+
+/** The trimmed text of 0-based `line` in the file at `path` on disk: '' past the end or when the file can't be read. */
+export function lineTextOnDisk(path: string, line: number): string {
+  let text: string;
+  try {
+    text = readFileSync(path, 'utf8');
+  } catch {
+    return '';
+  }
+  return (text.split(/\r?\n/)[line] ?? '').trim();
 }
 
 /**

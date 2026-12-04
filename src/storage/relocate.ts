@@ -1,24 +1,32 @@
 // Relocate Project, the store's side: rebase a stored project's bookmarks onto a new root and merge them into that project's file.
 import { basename } from 'node:path';
-import { newBookmarkId } from '../core/ids';
 import { mergeById, sameBookmark, sameBookmarkSets } from '../core/storage/merge';
-import { mergeIntoProject, rebaseBookmarks } from '../core/storage/rewrite';
+import { sameStorageFile } from '../core/storage/realPaths';
+import { rebaseBookmarks } from '../core/storage/rewrite';
 import type { Bookmark } from '../model';
+import { mergeIncoming } from './mergeIncoming';
 import type { ProjectState } from './projectState';
-import type { StoreCore } from './storeCore';
+import { noop, storageFilePath, type StoreCore } from './storeCore';
 
 /** What a relocation did. */
 export interface RelocateOutcome {
   readonly moved: number;
   /** Name of the project that got the bookmarks. */
   readonly targetName: string;
+  /** True when a write of the latest edits failed: the bookmarks are in the target, but the old project and its file stay. Run it again. */
+  readonly incomplete?: boolean;
+  /** True when nothing moved because the old and the new root have the same storage file under two names. `moved: 0` alone can also mean the project was emptied meanwhile. */
+  readonly sameFolder?: boolean;
 }
 
 /**
  * Moves the bookmarks of the project at `oldRoot` to `newRoot`: paths under the old root are rebased, the target project gets them
  * (merged by id, a clashing id gets a new one), and the old project's file is deleted. Fires one change. Call it with the other projects loaded.
  * Edits made to the old project while the target was being written go along. If the target can't be written, the copies are taken out again
- * and the error is thrown: nothing moved and no change is fired. If only a later write of those edits fails, the move is finished.
+ * and the error is thrown: nothing moved and no change is fired. If only a later write of those edits fails, the move is not finished:
+ * the outcome says `incomplete`, the old project keeps its bookmarks and its file (its latest edits save there), and the target keeps what
+ * it has for its own retry. Nothing moves when old and new root have the same storage file (two names of one folder): `moved` is 0 and `sameFolder` is true.
+ * An old file that still holds bookmarks which moved into another project is not deleted: it is written with those entries only, until that project's file has them.
  * If the old file can't be deleted, a warning says so and the move still counts. Undefined, with a warning and nothing changed, when either file
  * was written by a newer version: such a file is never written or deleted, and copying out of it would leave duplicates behind on the next read.
  */
@@ -28,11 +36,18 @@ export async function relocateBookmarks(core: StoreCore, oldRoot: string, newRoo
   if (!source || source.size === 0 || oldRoot === newRoot) {
     return { moved: 0, targetName };
   }
+  if (await sameStorageFile(core.fs, source.file.path, storageFilePath(core.mode, core.folder, newRoot))) {
+    // Another name for the same folder: copying and then deleting the source would delete the only file.
+    return { moved: 0, targetName, sameFolder: true };
+  }
   if (!source.file.writable) {
-    core.options.ui.warn(`Could not move the bookmarks: the file of ${source.info.name} was written by a newer version of Bookmark Hub.`);
-    return undefined;
+    return refuseNewerFile(core, source.info.name);
   }
   await core.flushState(source);
+  // The flush may have found a file of a newer version that another program wrote; it never wrote over it.
+  if (!source.file.writable) {
+    return refuseNewerFile(core, source.info.name);
+  }
   let copied = rebaseBookmarks(source.list(), oldRoot, newRoot, newRoot);
   let copiedVersion = source.version;
   const existing = core.stateOf(newRoot);
@@ -46,8 +61,7 @@ export async function relocateBookmarks(core: StoreCore, oldRoot: string, newRoo
     if (!existing) {
       core.others?.delete(newRoot);
     }
-    core.options.ui.warn(`Could not move the bookmarks: the file of ${targetName} was written by a newer version of Bookmark Hub.`);
-    return undefined;
+    return refuseNewerFile(core, targetName);
   }
   // What the target held before the copies went in: the state a failed move puts back.
   const previous = target.list();
@@ -62,29 +76,29 @@ export async function relocateBookmarks(core: StoreCore, oldRoot: string, newRoo
     throw error;
   }
   // Edits made to the old project while the target was written reach the target too. Checked right before the old project is emptied.
-  let catchUpWriteFailed = false;
   while (source.version !== copiedVersion) {
     const latest = rebaseBookmarks(source.list(), oldRoot, newRoot, newRoot);
     target.replaceAll(catchUp(target.list(), copied, latest, idsInTarget, newRoot));
     copied = latest;
     copiedVersion = source.version;
-    if (!catchUpWriteFailed) {
-      try {
-        await writeTarget(core, target);
-      } catch (error) {
-        // The target's file already holds the copies, so the move goes on: rolling back now would leave the bookmarks in two places.
-        // The later edits stay unsaved in the target's memory. For a target that is neither open nor a loaded other project nothing
-        // holds that memory, so those edits are lost; that takes an edit during the move plus a failed second write, and the log says so.
-        catchUpWriteFailed = true;
-        core.logError(`Could not write the latest edits to ${target.file.path}`, error);
-      }
+    try {
+      await writeTarget(core, target);
+    } catch (error) {
+      // The target's file holds the copies but not the latest edits, so the old project must not be emptied or deleted: it is the only
+      // place that has them. They stay in the target's memory for its own retry, unless nothing holds that memory (a target that is neither
+      // open nor a loaded other project); running the relocation again copies them from the old project.
+      core.logError(`Could not write the latest edits to ${target.file.path}`, error);
+      core.emitter.fire({ projectRoots: [oldRoot, newRoot] });
+      return { moved: copied.length, targetName, incomplete: true };
     }
   }
   core.clearTimer(source);
   source.dirty = false;
   source.replaceAll([]);
   try {
-    await core.enqueue(source, () => source.file.deleteFile());
+    // Entries held for a bookmark that moved to another project are in no other file yet: deleting the file would lose them, so the file
+    // keeps only those (saving no bookmarks of ours writes the held ones) until the move ends and a save leaves them out.
+    await core.enqueue(source, () => (source.file.held.length > 0 ? source.file.save([]).then(noop) : source.file.deleteFile()));
   } catch (error) {
     // The move itself succeeded, so it isn't reported as a failure: the user only needs to know the old file stayed behind.
     core.logError(`Could not delete ${source.file.path} after moving its bookmarks`, error);
@@ -95,6 +109,12 @@ export async function relocateBookmarks(core: StoreCore, oldRoot: string, newRoo
   }
   core.emitter.fire({ projectRoots: [oldRoot, newRoot] });
   return { moved: copied.length, targetName };
+}
+
+/** The warning and refusal for a project, old or target, whose file is of a newer version. */
+function refuseNewerFile(core: StoreCore, projectName: string): undefined {
+  core.options.ui.warn(`Could not move the bookmarks: the file of ${projectName} was written by a newer version of Bookmark Hub.`);
+  return undefined;
 }
 
 /** What `undoCopies` needs to know about the failed move. */
@@ -129,23 +149,10 @@ function undoCopies(core: StoreCore, target: ProjectState, move: FailedMove): vo
   }
 }
 
-/** `incoming` merged into `existing` by `mergeIntoProject`, with the id each incoming bookmark has in the result. */
-function mergeCopies(
-  existing: readonly Bookmark[],
-  incoming: readonly Bookmark[],
-  root: string,
-): { all: Bookmark[]; idsInTarget: Map<string, string> } {
-  const { all, added } = mergeIntoProject(existing, incoming, root, newBookmarkId);
-  const existingById = new Map(existing.map((bookmark) => [bookmark.id, bookmark]));
-  const idsInTarget = new Map<string, string>();
-  let next = 0;
-  for (const bookmark of incoming) {
-    const present = existingById.get(bookmark.id);
-    // `mergeIntoProject` leaves out an incoming bookmark that equals the one already there, and gives the others a place in `added`, in order.
-    const skipped = present !== undefined && sameBookmark(present, bookmark);
-    idsInTarget.set(bookmark.id, skipped ? bookmark.id : (added[next++]?.id ?? bookmark.id));
-  }
-  return { all, idsInTarget };
+/** `incoming` merged into `existing`, with the id each incoming bookmark has in the result, keyed by its id before. */
+function mergeCopies(existing: readonly Bookmark[], incoming: readonly Bookmark[], root: string): { all: Bookmark[]; idsInTarget: Map<string, string> } {
+  const { all, targetIds } = mergeIncoming(existing, incoming, root);
+  return { all, idsInTarget: new Map(incoming.map((bookmark, index) => [bookmark.id, targetIds[index] ?? bookmark.id])) };
 }
 
 /**

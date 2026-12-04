@@ -1,7 +1,7 @@
 // File and folder renames in VS Code (`onDidRenameFiles`): bookmark paths follow, by whole segments, across projects too.
 import * as assert from 'node:assert/strict';
-import { existsSync, mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { chmodSync, existsSync, mkdirSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { Uri, workspace, WorkspaceEdit } from 'vscode';
 import {
   addBookmark,
@@ -9,8 +9,10 @@ import {
   idsOnDisk,
   plain,
   projectStorageFile,
+  readStorageFile,
   recordChanges,
   storageEnv,
+  stubUi,
   track,
   waitFor,
   writeDocument,
@@ -96,5 +98,34 @@ describe('storage: renames', () => {
     await store.flush();
     assert.equal(existsSync(projectStorageFile(alpha.root)), false, 'alpha kept a file without bookmarks');
     assert.deepEqual(idsOnDisk(projectStorageFile(beta.root)), [bookmark.id]);
+  });
+
+  it("keeps a bookmark moved into beta in alpha's file until beta's read-only storage folder can be written", async () => {
+    const { store, hooks, alpha, beta } = await storageEnv();
+    const from = writeDocument(join(scratchFolder(alpha.root), 'travel.txt'), LINES);
+    const to = join(scratchFolder(beta.root), 'travel.txt');
+    const bookmark = addBookmark(store, { path: from, line: 2, label: 'traveller' });
+    await store.flush();
+    const warnings: string[] = [];
+    stubUi(hooks, 'warn', (message: string) => {
+      warnings.push(message);
+    });
+    const betaFolder = dirname(projectStorageFile(beta.root));
+    mkdirSync(betaFolder, { recursive: true });
+    chmodSync(betaFolder, 0o555);
+    try {
+      await rename(from, to);
+      const key = { projectRoot: beta.root, id: bookmark.id };
+      await waitFor(() => store.get(key) !== undefined, 5000, 'the bookmark in beta');
+      await store.flush();
+      assert.ok(warnings.length > 0, "the save into beta's read-only folder did not fail, so this test proves nothing");
+      assert.equal(existsSync(projectStorageFile(alpha.root)), true, "alpha's file is gone while beta's file can't hold the bookmark");
+      const held = readStorageFile(projectStorageFile(alpha.root)).bookmarks.find((stored) => stored.id === bookmark.id);
+      assert.deepEqual([held?.path, held?.label], [to, 'traveller']);
+    } finally {
+      chmodSync(betaFolder, 0o755);
+    }
+    await store.flush();
+    assert.ok(idsOnDisk(projectStorageFile(beta.root)).includes(bookmark.id), "beta's file doesn't hold the bookmark after its folder became writable");
   });
 });

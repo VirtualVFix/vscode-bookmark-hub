@@ -1,10 +1,12 @@
 // Switching storage.mode or storage.folder: the move question and what Move, Keep Both and Escape do with the files.
 import * as assert from 'node:assert/strict';
-import { existsSync, readdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, readdirSync, readFileSync, symlinkSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import type { Bookmark } from '../../../src/model';
 import {
   addBookmark,
+  captureInfo,
+  captureWarnings,
   cleanupStorage,
   folderStorageFile,
   idsOnDisk,
@@ -138,6 +140,68 @@ describe('storage: switching modes', () => {
     await switchToFolder(env, folder);
     await env.store.flush();
     assert.deepEqual(plain(env.store.get(inAlpha)), plain(inAlpha));
+  });
+
+  it('keeps both files on Move when the new location holds a malformed file', async () => {
+    const env = await storageEnv();
+    const { inAlpha, inBeta } = await bookmarksInBothProjects(env);
+    const folder = tempDir('switch-malformed');
+    const malformed = '{ "version": 1, "bookmarks": [ garbage';
+    const destination = folderStorageFile(folder, env.alpha.root);
+    writeOutside(destination, malformed);
+    const warnings = captureWarnings(env.hooks);
+    answerMove(env, 'move');
+    // Not `switchToFolder`: the store must stay in project mode, so there is no folder mode to wait for.
+    await setSetting('storage.folder', folder, env.hooks);
+    await setSetting('storage.mode', 'folder', env.hooks);
+    await env.store.flush();
+    assert.deepEqual(idsOnDisk(projectStorageFile(env.alpha.root)), [inAlpha.id], 'the old file of alpha lost its bookmarks');
+    assert.deepEqual(idsOnDisk(projectStorageFile(env.beta.root)), [inBeta.id], 'the old file of beta lost its bookmarks');
+    assert.equal(readFileSync(destination, 'utf8'), malformed, 'the malformed file was changed');
+    assert.equal(env.store.mode, 'project', 'the location switched although the move failed');
+    assert.deepEqual(plain(env.store.get(inAlpha)), plain(inAlpha));
+    assert.equal(warnings.length, 1, JSON.stringify(warnings));
+  });
+
+  it('deletes nothing on a Move to a storage.folder that links to the current folder', async () => {
+    const env = await storageEnv();
+    const real = tempDir('switch-alias-real');
+    await useFolderMode(env, real, undefined);
+    const inAlpha = addBookmark(env.store, { path: join(env.alpha.root, 'src', 'main.ts'), line: 3 });
+    await env.store.flush();
+    const file = folderStorageFile(real, env.alpha.root);
+    assert.deepEqual(idsOnDisk(file), [inAlpha.id]);
+    const alias = join(tempDir('switch-alias-link'), 'store');
+    symlinkSync(real, alias, 'dir');
+    const question = answerMove(env, 'move');
+    const infos = captureInfo(env.hooks);
+    await setSetting('storage.folder', alias, env.hooks);
+    await env.store.flush();
+    assert.equal(question.asked, 0, 'asked to move the bookmarks onto the folder they are in');
+    assert.ok(existsSync(file), 'deleted the only storage file');
+    assert.deepEqual(idsOnDisk(file), [inAlpha.id]);
+    assert.deepEqual(plain(env.store.get(inAlpha)), plain(inAlpha));
+    assert.equal(infos.length, 1, JSON.stringify(infos));
+  });
+
+  it('deletes nothing on a Move to a storage.folder that differs from the current one only in case, on a case-insensitive volume', async function () {
+    const env = await storageEnv();
+    const real = tempDir('switch-case');
+    const otherCase = join(dirname(real), basename(real).toUpperCase());
+    if (otherCase === real || !existsSync(otherCase)) {
+      // A case-sensitive volume has two folders for the two spellings: nothing to check here.
+      this.skip();
+    }
+    await useFolderMode(env, real, undefined);
+    const inAlpha = addBookmark(env.store, { path: join(env.alpha.root, 'src', 'main.ts'), line: 3 });
+    await env.store.flush();
+    const file = folderStorageFile(real, env.alpha.root);
+    const question = answerMove(env, 'move');
+    await setSetting('storage.folder', otherCase, env.hooks);
+    await env.store.flush();
+    assert.equal(question.asked, 0, 'asked to move the bookmarks onto the folder they are in');
+    assert.ok(existsSync(file), 'deleted the only storage file');
+    assert.deepEqual(idsOnDisk(file), [inAlpha.id]);
   });
 
   it('writes the new files and keeps the old ones on Keep Both', async () => {

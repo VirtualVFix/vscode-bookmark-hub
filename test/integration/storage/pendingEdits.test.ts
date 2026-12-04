@@ -2,14 +2,22 @@
 import * as assert from 'node:assert/strict';
 import { chmodSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import type { ProjectInfo } from '../../../src/model';
 import {
   addBookmark,
+  captureWarnings,
   cleanupStorage,
+  folderStorageFile,
   nextTurn,
   projectStorageFile,
   readStorageFile,
   storageEnv,
+  storageFileText,
+  storedBookmark,
   stubUi,
+  tempDir,
+  useFolderMode,
+  writeOutside,
 } from './helpers';
 
 describe('storage: pending edits', () => {
@@ -35,6 +43,34 @@ describe('storage: pending edits', () => {
     } finally {
       chmodSync(folder, 0o755);
     }
+  });
+
+  it("keeps an other project's edit through a Refresh while its storage folder is read-only, and writes it once access returns", async () => {
+    const env = await storageEnv();
+    const { store, hooks } = env;
+    const folder = tempDir('pending-other');
+    const zeta: ProjectInfo = { name: 'zeta', root: join(tempDir('pending-other-roots'), 'zeta') };
+    const stored = storedBookmark('eeee0001', join(zeta.root, 'src', 'a.ts'), 2, { label: 'before' });
+    const zetaFile = folderStorageFile(folder, zeta.root);
+    writeOutside(zetaFile, storageFileText(zeta, [stored]));
+    await useFolderMode(env, folder, undefined);
+    await store.loadOtherProjects();
+    const key = { projectRoot: zeta.root, id: stored.id };
+    assert.equal(store.get(key)?.label, 'before', 'zeta did not load as an other project');
+    const warnings = captureWarnings(hooks);
+    chmodSync(folder, 0o555);
+    try {
+      store.update([{ key, patch: { label: 'edited while read-only' } }]);
+      await store.flush();
+      assert.ok(warnings.length > 0, 'the save into a read-only folder did not fail, so this test proves nothing');
+      await store.reload();
+      assert.equal(store.get(key)?.label, 'edited while read-only', 'Refresh dropped the edit that could not be saved');
+    } finally {
+      chmodSync(folder, 0o755);
+    }
+    await store.flush();
+    const label = readStorageFile(zetaFile).bookmarks.find((candidate) => candidate.id === stored.id)?.label;
+    assert.equal(label, 'edited while read-only', 'the edit was not written once the folder was writable again');
   });
 
   it('keeps an update made while a reload is reading the files', async () => {

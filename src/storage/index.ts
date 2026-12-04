@@ -1,7 +1,7 @@
 // Section A's entry point: the file system adapter, the store, and the two storage commands.
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { ExtensionMode } from 'vscode';
+import { ExtensionMode, workspace } from 'vscode';
 import type { ActivateStorage } from '../contracts';
 import { readSettings } from '../shared/settings';
 import { registerImportCommand } from './importCommand';
@@ -26,11 +26,16 @@ export const activateStorage: ActivateStorage = (context, outputLog) => {
     defaultFolder: join(context.globalStorageUri.fsPath, 'projects'),
     home: homedir(),
     settings: readSettings,
+    isTrusted: () => workspace.isTrusted,
   });
   context.subscriptions.push(
     store,
-    registerImportCommand({ store, fs, ui, log }),
+    registerImportCommand({ store, fs, ui, log, isTrusted: () => workspace.isTrusted }),
     registerRelocateCommand({ store, ui, log }),
+    // Saves refused in Restricted Mode (a storage folder outside the project) go through now.
+    workspace.onDidGrantWorkspaceTrust(() => {
+      store.flush().catch((error: unknown) => store.logError('Could not save after the workspace was trusted', error));
+    }),
   );
   const testHooks: StorageTestHooks = {
     ui,

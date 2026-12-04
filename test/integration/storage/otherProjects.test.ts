@@ -11,6 +11,7 @@ import {
   idsOnDisk,
   plain,
   readStorageFile,
+  recordChanges,
   setSetting,
   storageEnv,
   storageFileText,
@@ -61,6 +62,24 @@ function zetaKey(others: OtherProjects, stored: StoredBookmark): BookmarkKey {
 
 describe('storage: other projects', () => {
   afterEach(cleanupStorage);
+
+  it('announces the first other project without a Refresh', async () => {
+    const env = await storageEnv();
+    const folder = tempDir('first-other');
+    await useFolderMode(env, folder, undefined);
+    addBookmark(env.store, { path: join(env.alpha.root, 'README.md'), line: 0 });
+    await env.store.flush();
+    assert.equal(await env.store.hasOtherProjects(), false);
+    // The folder watcher is live once it reports alpha's own file; the changes that brings are not counted.
+    await untilWatched(env.store, folderStorageFile(folder, env.alpha.root));
+    await env.hooks.settled();
+    const changes = recordChanges(env.store);
+    const roots = tempDir('first-other-roots');
+    const zeta: ProjectInfo = { name: 'zeta', root: join(roots, 'zeta') };
+    writeOutside(folderStorageFile(folder, zeta.root), storageFileText(zeta, [storedBookmark('dddd0001', join(zeta.root, 'a.ts'), 1)]));
+    await waitFor(() => changes.some((change) => change.paths === undefined), 5000, 'a change without paths after the first other project appeared');
+    assert.equal(await env.store.hasOtherProjects(), true);
+  });
 
   it('lists other projects in the storage folder without reading them', async () => {
     const env = await storageEnv();

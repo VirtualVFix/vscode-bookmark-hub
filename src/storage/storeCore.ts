@@ -1,17 +1,19 @@
 // The part of the store the other storage modules share: the projects in memory, the per-project disk queue and the debounced saves.
-// Its members are public for `store.ts`, `renames.ts`, `otherProjects.ts`, `workspaceFolders.ts`, `locationSwitch.ts` and `relocate.ts`.
+// Its members are public for `store.ts`, `renames.ts`, `moves.ts`, `otherProjects.ts`, `folderChange.ts`, `reload.ts`, `locationSwitch.ts` and `relocate.ts`.
+// It imports nothing from `vscode`, so the unit tests load it in mocha.
 // Nothing outside `src/storage` sees this class: the rest of the extension gets a `BookmarkStore`.
 import { basename, join } from 'node:path';
-import { EventEmitter } from 'vscode';
 import { PROJECT_STORAGE_FILE, WRITE_DEBOUNCE_MS } from '../constants';
 import type { BookmarkStoreChange, Log } from '../contracts';
 import { isSameOrInside } from '../core/paths';
 import type { StorageFileSystem } from '../core/storage/fileSystem';
+import { BackupFailedError, BoundaryError } from '../core/storage/errors';
 import { mergeById, sameBookmarkSets } from '../core/storage/merge';
 import { errorMessage } from '../core/storage/messages';
 import { resolveStorageFolder, storageFileName } from '../core/storage/naming';
 import { ProjectFile, type LoadResult } from '../core/storage/projectFile';
 import type { Bookmark, ProjectInfo, Settings, StorageMode } from '../model';
+import { forgetMoves, settleMoves, type PendingMove } from './moves';
 import { nextVersion, ProjectState } from './projectState';
 import type { StorageUi } from './ui';
 
@@ -24,6 +26,15 @@ export interface StoreOptions {
   readonly defaultFolder: string;
   readonly home: string;
   readonly settings: () => Settings;
+  /** Whether the workspace is trusted now. Undefined counts as trusted. */
+  readonly isTrusted?: () => boolean;
+  /** Waits before each retry of an unreadable storage file, for every file the store makes. Undefined: the production delays. Tests pass zeros. */
+  readonly readRetryDelaysMs?: readonly number[];
+}
+
+/** Where the store announces its changes. `FileBookmarkStore` passes a `vscode.EventEmitter`; unit tests pass a recorder. */
+export interface ChangeEmitter {
+  fire(change: BookmarkStoreChange): void;
 }
 
 /** The storage file of a project root in a mode: `<root>/.vscode/bookmark-hub.json`, or `<folder>/<name>-<hash>.json`. */
@@ -40,7 +51,7 @@ export function noop(): void {
 export abstract class StoreCore {
   readonly fs: StorageFileSystem;
   readonly log: Log;
-  readonly emitter = new EventEmitter<BookmarkStoreChange>();
+  readonly emitter: ChangeEmitter;
   mode: StorageMode;
   /** The resolved storage folder of `folder` mode, kept also while in `project` mode. */
   folder: string;
@@ -55,6 +66,15 @@ export abstract class StoreCore {
   generation = 0;
   /** Watcher events about files that aren't an open project's run one after another on this chain. */
   othersQueue: Promise<unknown> = Promise.resolve();
+  /**
+   * File names of other projects the side bar was told about while `others` was never loaded. A watcher event that finds a different set
+   * fires one change, so the side bar asks again. Undefined counts as empty; reset when others load or the location changes.
+   */
+  foreignNames: ReadonlySet<string> | undefined;
+  /** Dirty states of projects that left the window (a removed workspace folder, a dropped other project) and still try to save. */
+  parked: ProjectState[] = [];
+  /** Bookmarks that moved into another open project while the file they came from still holds them. */
+  moves: PendingMove[] = [];
   disposed = false;
 
   private structure: Promise<unknown> = Promise.resolve();
@@ -63,7 +83,9 @@ export abstract class StoreCore {
   constructor(
     readonly options: StoreOptions,
     projects: readonly ProjectInfo[],
+    emitter: ChangeEmitter,
   ) {
+    this.emitter = emitter;
     this.fs = options.fs;
     this.log = options.log;
     const settings = options.settings();
@@ -84,9 +106,9 @@ export abstract class StoreCore {
     return this.open.find((state) => state.root === root) ?? this.others?.get(root);
   }
 
-  /** Every project this window holds in memory. */
+  /** Every project this window holds in memory, parked ones last. They are there so a flush reaches them, not to be shown. */
   allStates(): ProjectState[] {
-    return [...this.open, ...(this.others?.values() ?? [])];
+    return [...this.open, ...(this.others?.values() ?? []), ...this.parked];
   }
 
   /** The open project with the longest root that contains `path`. */
@@ -124,35 +146,87 @@ export abstract class StoreCore {
 
   /**
    * Writes the loaded other projects' pending changes, then forgets them, so the next `loadOtherProjects` reads the folder again.
-   * A read of them still running drops its result.
+   * A read of them still running drops its result. A project whose write failed is parked: it keeps its edits and tries again on a flush.
    */
   async dropOthers(): Promise<void> {
+    await this.dropOthersKeepingDirty();
+  }
+
+  /**
+   * `dropOthers`, but the projects whose write failed are handed back for a read that puts them in the new set, which takes them out of
+   * `parked` with `unpark`. Until then they are parked, so a flush in between still reaches them.
+   */
+  async dropOthersKeepingDirty(): Promise<ProjectState[]> {
     const others = [...(this.others?.values() ?? [])];
     await Promise.all(others.map((state) => this.flushState(state)));
     this.generation++;
+    const kept: ProjectState[] = [];
     for (const state of this.others?.values() ?? []) {
-      this.retire(state);
+      if (state.dirty && !state.retired) {
+        this.park(state);
+        kept.push(state);
+      } else {
+        this.retire(state);
+      }
     }
     this.others = undefined;
     this.othersLoading = undefined;
+    return kept;
+  }
+
+  /** Keeps a dirty state of a project this window no longer shows, so a flush still writes it. It is retired once a save works. */
+  park(state: ProjectState): void {
+    state.open = false;
+    if (!this.parked.includes(state)) {
+      this.parked.push(state);
+    }
+    this.markDirty(state);
+  }
+
+  /** Takes a state out of `parked` because something else holds it now (the set of other projects). It stays dirty and keeps its timer. */
+  unpark(state: ProjectState): void {
+    this.parked = this.parked.filter((candidate) => candidate !== state);
+  }
+
+  /** Takes the parked state of a project back, when its storage file is the one the store uses now. */
+  takeParked(root: string, path: string): ProjectState | undefined {
+    const state = this.parked.find((candidate) => candidate.root === root && candidate.file.path === path);
+    if (state) {
+      this.parked = this.parked.filter((candidate) => candidate !== state);
+    }
+    return state;
   }
 
   /** Marks a state the store no longer holds, so its late timers and watcher events do nothing. */
   retire(state: ProjectState): void {
     state.retired = true;
+    this.parked = this.parked.filter((candidate) => candidate !== state);
     this.clearTimer(state);
+    forgetMoves(this, state);
   }
 
   /** A state for a project, with its storage file in `mode` and `folder`. */
   newState(info: ProjectInfo, open: boolean, mode: StorageMode, folder: string): ProjectState {
-    const file = new ProjectFile({
-      path: storageFilePath(mode, folder, info.root),
-      project: info,
+    return new ProjectState(info, open, this.makeFile(storageFilePath(mode, folder, info.root), info, mode, open && mode === 'project'));
+  }
+
+  /**
+   * A storage file with the store's rules for it. In Restricted Mode the file of a `project` mode project writes only inside that project's
+   * folder, and reads of bookmarked files stay inside the open folders. Both are looked at when used, so granting trust takes effect at once.
+   */
+  makeFile(path: string, project: ProjectInfo, mode: StorageMode, rewriteMovedRoot: boolean): ProjectFile {
+    const { isTrusted, readRetryDelaysMs } = this.options;
+    const restricted = (): boolean => isTrusted?.() === false;
+    return new ProjectFile({
+      path,
+      project,
       fs: this.fs,
       log: this.log,
-      rewriteMovedRoot: open && mode === 'project',
+      rewriteMovedRoot,
+      ...(readRetryDelaysMs ? { retryDelaysMs: readRetryDelaysMs } : {}),
+      writeBoundary: () => (mode === 'project' && restricted() ? project.root : undefined),
+      readRoots: () => (restricted() ? this.open.map((state) => state.root) : undefined),
     });
-    return new ProjectState(info, open, file);
   }
 
   /** Schedules the writes of the touched projects and fires one change for the bookmarks involved. */
@@ -301,13 +375,39 @@ export abstract class StoreCore {
         if (!existed && state.file.stamp !== undefined) {
           this.onFileCreated();
         }
+        state.blockedWarned = false;
+        settleMoves(this, state);
+        if (this.parked.includes(state) && !state.dirty) {
+          this.retire(state);
+        }
       } catch (error) {
         state.dirty = true;
         state.saveFailed = true;
         this.logError(`Could not write ${state.file.path}`, error);
-        this.options.ui.warn(`Could not save the bookmarks of ${state.info.name}. See the Bookmark Hub log.`);
+        this.warnSaveFailed(state, error);
       }
     });
+  }
+
+  /**
+   * Tells the user a save failed. A save the file refuses on purpose (no recovery copy, or a folder outside the project in Restricted Mode)
+   * says so once per project until a save works, because the same refusal comes back with every edit.
+   */
+  private warnSaveFailed(state: ProjectState, error: unknown): void {
+    const { ui } = this.options;
+    const name = state.info.name;
+    if (error instanceof BackupFailedError || error instanceof BoundaryError) {
+      if (!state.blockedWarned) {
+        state.blockedWarned = true;
+        ui.warn(
+          error instanceof BackupFailedError
+            ? `Could not save the bookmarks of ${name}: its file can't be read and no copy of it could be made, so it is left alone. The bookmarks stay in memory.`
+            : `Could not save the bookmarks of ${name}: its storage folder leads outside the project and the workspace is in Restricted Mode. Trust the workspace to let it save. The bookmarks stay in memory.`,
+        );
+      }
+      return;
+    }
+    ui.warn(`Could not save the bookmarks of ${name}. See the Bookmark Hub log.`);
   }
 
   /** Writes the project's pending changes and waits for everything queued before them. */
@@ -323,6 +423,17 @@ export abstract class StoreCore {
       }
     }
     this.log.warn(`Gave up writing ${state.file.path}: the bookmarks kept changing. They stay in memory.`);
+  }
+
+  /**
+   * Writes every project's pending changes. A project that a bookmark moved into goes first, so the file the bookmark came from still holds
+   * it until the new file has it; a window that closes in between then shows the bookmark twice, not never.
+   */
+  async flushEverything(): Promise<void> {
+    const targets = new Set(this.moves.map((move) => move.target));
+    const states = this.allStates();
+    await Promise.all(states.filter((state) => targets.has(state)).map((state) => this.flushState(state)));
+    await Promise.all(states.filter((state) => !targets.has(state)).map((state) => this.flushState(state)));
   }
 
   /** Reads the file after a watcher event, unless the event came from this window's own write. */
