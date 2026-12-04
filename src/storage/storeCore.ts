@@ -1,8 +1,8 @@
 // The part of the store the other storage modules share: the projects in memory, the per-project disk queue and the debounced saves.
-// Its members are public for `store.ts`, `renames.ts`, `otherProjects.ts`, `workspaceFolders.ts`, `locationSwitch.ts` and `relocate.ts`.
+// Its members are public for `store.ts`, `renames.ts`, `otherProjects.ts`, `folderChange.ts`, `reload.ts`, `locationSwitch.ts` and `relocate.ts`.
+// It imports nothing from `vscode`, so the unit tests load it in mocha.
 // Nothing outside `src/storage` sees this class: the rest of the extension gets a `BookmarkStore`.
 import { basename, join } from 'node:path';
-import { EventEmitter } from 'vscode';
 import { PROJECT_STORAGE_FILE, WRITE_DEBOUNCE_MS } from '../constants';
 import type { BookmarkStoreChange, Log } from '../contracts';
 import { isSameOrInside } from '../core/paths';
@@ -24,6 +24,13 @@ export interface StoreOptions {
   readonly defaultFolder: string;
   readonly home: string;
   readonly settings: () => Settings;
+  /** Whether the workspace is trusted now. Undefined counts as trusted. */
+  readonly isTrusted?: () => boolean;
+}
+
+/** Where the store announces its changes. `FileBookmarkStore` passes a `vscode.EventEmitter`; unit tests pass a recorder. */
+export interface ChangeEmitter {
+  fire(change: BookmarkStoreChange): void;
 }
 
 /** The storage file of a project root in a mode: `<root>/.vscode/bookmark-hub.json`, or `<folder>/<name>-<hash>.json`. */
@@ -40,7 +47,7 @@ export function noop(): void {
 export abstract class StoreCore {
   readonly fs: StorageFileSystem;
   readonly log: Log;
-  readonly emitter = new EventEmitter<BookmarkStoreChange>();
+  readonly emitter: ChangeEmitter;
   mode: StorageMode;
   /** The resolved storage folder of `folder` mode, kept also while in `project` mode. */
   folder: string;
@@ -63,7 +70,9 @@ export abstract class StoreCore {
   constructor(
     readonly options: StoreOptions,
     projects: readonly ProjectInfo[],
+    emitter: ChangeEmitter,
   ) {
+    this.emitter = emitter;
     this.fs = options.fs;
     this.log = options.log;
     const settings = options.settings();

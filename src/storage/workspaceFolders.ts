@@ -1,92 +1,9 @@
-// Workspace folders added or removed: read the new projects, drop the removed ones, or in `folder` mode keep them as other projects.
+// The workspace folders of this window as projects.
 import { workspace } from 'vscode';
-import { mergeById, sameBookmarkSets } from '../core/storage/merge';
 import { trimTrailingSeparator } from '../core/storage/naming';
 import type { ProjectInfo } from '../model';
-import { nextVersion, type ProjectState } from './projectState';
-import { noop, type StoreCore } from './storeCore';
 
 /** The folders of this window as projects. */
 export function workspaceProjects(): ProjectInfo[] {
   return (workspace.workspaceFolders ?? []).map((folder) => ({ name: folder.name, root: trimTrailingSeparator(folder.uri.fsPath) }));
-}
-
-/**
- * A project is never both open and other. If `state`'s root is still an other project, its memory (unsaved edits included) moves into
- * `state` and the other project is retired and dropped. The merge is three-way against what the other project last had in step with
- * the file, so its unsaved edits win. Returns whether it absorbed one: the other project may have saved or reloaded a newer file
- * after `state` read it, which this merge can't tell apart, so the caller re-reads the file against `state`'s own base.
- */
-function absorbOtherProject(core: StoreCore, state: ProjectState): boolean {
-  const other = core.others?.get(state.root);
-  if (!other || other === state) {
-    return false;
-  }
-  const carried = mergeById(other.file.synced, other.list(), state.list());
-  if (!sameBookmarkSets(carried, state.list())) {
-    state.replaceAll(carried);
-    core.markDirty(state);
-  }
-  core.retire(other);
-  core.others?.delete(state.root);
-  return true;
-}
-
-/**
- * Brings the open projects in line with the workspace folders: new ones are read, removed ones are dropped (or kept as other projects in
- * `folder` mode), the order follows the folders and a renamed folder gives its project the new name. Fires one change when anything differs.
- */
-export async function applyWorkspaceFolders(core: StoreCore): Promise<void> {
-  // A first load of the other projects that is still running must not also pick up a folder that is added now.
-  await core.othersLoading?.catch(noop);
-  const wanted = workspaceProjects();
-  const wantedRoots = new Set(wanted.map((project) => project.root));
-  const current = new Map(core.open.map((state) => [state.root, state]));
-  const removed = core.open.filter((state) => !wantedRoots.has(state.root));
-  const added = wanted.filter((project) => !current.has(project.root));
-  const reordered = wanted.length !== core.open.length || wanted.some((project, index) => core.open[index]?.root !== project.root);
-  const renamed = wanted.flatMap((project) => {
-    const state = current.get(project.root);
-    return state !== undefined && state.info.name !== project.name ? [{ state, name: project.name }] : [];
-  });
-  if (removed.length === 0 && added.length === 0 && !reordered && renamed.length === 0) {
-    return;
-  }
-  await Promise.all(removed.map((state) => core.flushState(state)));
-  const fresh = new Map<string, ProjectState>();
-  for (const project of added) {
-    const state = core.newState(project, true, core.mode, core.folder);
-    fresh.set(project.root, state);
-    await core.enqueue(state, () => core.readInto(state));
-  }
-  core.open = wanted.map((project) => current.get(project.root) ?? fresh.get(project.root)).filter((state): state is ProjectState => state !== undefined);
-  core.membership = nextVersion();
-  // Same tick as the line above: an edit lands either in the other project (and is carried here) or in the open one, never in between.
-  for (const state of core.open) {
-    if (absorbOtherProject(core, state)) {
-      // Picks up what the other project wrote or read after `state` read the file, like a watcher event would.
-      core.enqueue(state, () => core.reloadFromDisk(state)).catch((error: unknown) => core.logError(`Could not re-read ${state.file.path}`, error));
-    }
-  }
-  for (const { state, name } of renamed) {
-    state.rename(name);
-    // The name is written into the file with the next save. A project without bookmarks has no file to write it to.
-    if (state.size > 0) {
-      core.markDirty(state);
-    }
-  }
-  for (const state of removed) {
-    if (core.mode === 'folder' && core.others) {
-      state.open = false;
-      core.others.set(state.root, state);
-    } else {
-      core.retire(state);
-    }
-  }
-  if (core.mode === 'project') {
-    core.watch();
-  }
-  // A reorder or rename changes every list that shows the open projects, so it names all of them.
-  const touched = reordered || renamed.length > 0 ? [...removed, ...core.open] : [...removed, ...fresh.values()];
-  core.emitter.fire({ projectRoots: [...new Set(touched.map((state) => state.root))] });
 }

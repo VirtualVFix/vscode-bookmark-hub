@@ -11,6 +11,18 @@ export async function otherFileNames(core: StoreCore): Promise<string[]> {
   return (await core.fs.listFiles(core.folder)).filter((name) => name.endsWith('.json') && !own.has(name));
 }
 
+/** Starts reading the other projects. A failed read is forgotten, so the next call tries again. */
+export function startLoadingOthers(core: StoreCore, announce: boolean): Promise<void> {
+  const loading = readOthers(core, announce);
+  core.othersLoading = loading;
+  loading.catch(() => {
+    if (core.othersLoading === loading) {
+      core.othersLoading = undefined;
+    }
+  });
+  return loading;
+}
+
 /** Reads every other project's file of the storage folder into `core.others`. Unreadable files are skipped with a warning. */
 export async function readOthers(core: StoreCore, announce: boolean): Promise<void> {
   const generation = core.generation;

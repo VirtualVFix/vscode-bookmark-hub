@@ -24,6 +24,10 @@ export interface StorageFileSystem {
   createDirectory(path: string): Promise<void>;
   /** File names (not paths) directly in `path`. Empty when the folder doesn't exist. */
   listFiles(path: string): Promise<string[]>;
+  /** The path with every link resolved, as the disk spells it. Undefined when the path doesn't exist. */
+  realPath(path: string): Promise<string | undefined>;
+  /** Device and inode of the file or folder as one string, the same for two names of one file. Undefined when the path doesn't exist. */
+  fileId(path: string): Promise<string | undefined>;
 }
 
 /** Whether two stamps are both undefined or have the same mtime and size. */

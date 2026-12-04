@@ -1,5 +1,5 @@
 // `StorageFileSystem` over `workspace.fs`. The replacing rename goes through node's fs instead: see `rename`.
-import { rename as nodeRename } from 'node:fs/promises';
+import { realpath, rename as nodeRename, stat as nodeStat } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { TextDecoder, TextEncoder } from 'node:util';
 import { FileSystemError, FileType, Uri, workspace } from 'vscode';
@@ -26,7 +26,10 @@ function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** The file system port of storage, backed by `workspace.fs` and `Uri.file`. */
+/**
+ * The file system port of storage, backed by `workspace.fs` and `Uri.file`. `realPath` and `fileId` go through node's fs: `workspace.fs`
+ * has no link resolution, and storage paths are local (see `rename`).
+ */
 export function createVscodeFileSystem(): StorageFileSystem {
   const fs = workspace.fs;
   const decoder = new TextDecoder('utf-8');
@@ -102,6 +105,27 @@ export function createVscodeFileSystem(): StorageFileSystem {
       } catch (error) {
         if (isMissing(error)) {
           return [];
+        }
+        throw error;
+      }
+    },
+    async realPath(path) {
+      try {
+        return await realpath(path);
+      } catch (error) {
+        if (isMissing(error)) {
+          return undefined;
+        }
+        throw error;
+      }
+    },
+    async fileId(path) {
+      try {
+        const stat = await nodeStat(path);
+        return `${stat.dev}:${stat.ino}`;
+      } catch (error) {
+        if (isMissing(error)) {
+          return undefined;
         }
         throw error;
       }

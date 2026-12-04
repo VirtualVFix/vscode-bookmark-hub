@@ -1,7 +1,7 @@
 // Section A's entry point: the file system adapter, the store, and the two storage commands.
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { ExtensionMode } from 'vscode';
+import { ExtensionMode, workspace } from 'vscode';
 import type { ActivateStorage } from '../contracts';
 import { readSettings } from '../shared/settings';
 import { registerImportCommand } from './importCommand';
@@ -26,6 +26,7 @@ export const activateStorage: ActivateStorage = (context, outputLog) => {
     defaultFolder: join(context.globalStorageUri.fsPath, 'projects'),
     home: homedir(),
     settings: readSettings,
+    isTrusted: () => workspace.isTrusted,
   });
   context.subscriptions.push(
     store,

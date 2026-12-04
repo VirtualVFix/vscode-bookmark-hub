@@ -4,7 +4,7 @@ import type { Log } from '../../../src/contracts';
 import type { FileStamp, StorageFileSystem } from '../../../src/core/storage/fileSystem';
 
 /** The port's operations, as they appear in the call log. */
-export type FsOperation = 'stat' | 'readText' | 'writeText' | 'rename' | 'delete' | 'copy' | 'createDirectory' | 'listFiles';
+export type FsOperation = 'stat' | 'readText' | 'writeText' | 'rename' | 'delete' | 'copy' | 'createDirectory' | 'listFiles' | 'realPath' | 'fileId';
 
 /** One call to the fake, in order. `to` is set for `rename` and `copy`. */
 export interface FsCall {
@@ -186,6 +186,16 @@ export class FakeFileSystem implements StorageFileSystem {
       .filter((filePath) => path.posix.dirname(filePath) === folderPath)
       .map((filePath) => path.posix.basename(filePath))
       .sort();
+  }
+
+  async realPath(somePath: string): Promise<string | undefined> {
+    this.calls.push({ op: 'realPath', path: somePath });
+    return this.exists(somePath) || this.hasFolder(somePath) ? somePath : undefined;
+  }
+
+  async fileId(somePath: string): Promise<string | undefined> {
+    this.calls.push({ op: 'fileId', path: somePath });
+    return this.exists(somePath) || this.hasFolder(somePath) ? somePath : undefined;
   }
 
   /** What `readText` returns or throws, before any listener runs. */
