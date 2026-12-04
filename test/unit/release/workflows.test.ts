@@ -1,0 +1,1456 @@
+// Workflows can't run locally, so these tests read .github/workflows/ci.yml and release.yml as text and
+// check the properties the release depends on: what gets checked out, who may write, what gets pushed,
+// which tools touch the release artifact. A small indentation-based reader splits jobs and steps; it
+// covers the plain YAML these files use, no anchors or flow mappings.
+import * as assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import * as path from 'node:path';
+
+const ROOT = path.resolve(__dirname, '../../../..');
+const WORKFLOWS = path.join(ROOT, '.github', 'workflows');
+
+/** The reviewed action revisions. Every `uses:` outside this repo must be one of these, comment included. */
+const PINNED_ACTIONS = [
+  'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1',
+  'actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0',
+  'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2',
+  'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2',
+];
+
+/** The files the release commit holds, produced by the build job. */
+const RELEASE_COMMIT_FILES = ['CHANGELOG.md', 'package-lock.json', 'package.json'];
+
+/** A reference to the SHA the CI job tested, directly or through the default env var. */
+const TESTED_SHA = /github\.sha\b|\$\{?GITHUB_SHA\b/;
+
+/** A reference to the workflow token, in any of its usual spellings. */
+const TOKEN = /github\.token\b|secrets\.GITHUB_TOKEN\b|\bGH_TOKEN\b|\bGITHUB_TOKEN\b/;
+
+/** A shell command that runs a package manager. */
+const PACKAGE_MANAGER = /(^|[\s;&|(])(npm|npx|yarn|pnpm)\s/m;
+
+// ---------------------------------------------------------------------------------------------
+// A minimal YAML reader for the workflow files.
+
+/** A `key: value` entry of a mapping: the text after the colon and the more-indented lines below it. */
+interface Entry {
+  key: string;
+  inline: string;
+  body: string[];
+}
+
+/** One step of a job. */
+interface Step {
+  /** 0-based position in the job's `steps`. */
+  index: number;
+  /** The step's full text, including `with` and `env`. */
+  text: string;
+  fields: Map<string, Entry>;
+  /** The raw `uses:` value with any trailing comment, or undefined. */
+  uses?: string;
+  /** The `run:` script, or '' when the step has none. */
+  run: string;
+  with: Map<string, string>;
+  env: Map<string, string>;
+}
+
+/** One job of a workflow. */
+interface Job {
+  name: string;
+  text: string;
+  fields: Map<string, Entry>;
+  steps: Step[];
+  /** The job's `permissions`, or undefined when it sets none. */
+  permissions?: Map<string, string>;
+  env: Map<string, string>;
+  needs: string[];
+}
+
+/** A parsed workflow file. */
+interface Workflow {
+  file: string;
+  text: string;
+  fields: Map<string, Entry>;
+  jobs: Map<string, Job>;
+  permissions?: Map<string, string>;
+}
+
+function indentOf(line: string): number {
+  return line.length - line.trimStart().length;
+}
+
+/** Blank lines and comment lines never start or end an entry. */
+function isFiller(line: string): boolean {
+  const trimmed = line.trim();
+  return trimmed === '' || trimmed.startsWith('#');
+}
+
+function unquote(value: string): string {
+  const trimmed = value.trim();
+  if (trimmed.length >= 2 && (trimmed[0] === '"' || trimmed[0] === "'") && trimmed.endsWith(trimmed[0])) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
+
+const KEY_LINE = /^\s*([A-Za-z0-9_.-]+|"[^"]*"|'[^']*')\s*:(?:\s+(.*))?$/;
+
+/** The entries of the mapping whose keys sit at the indent of the first non-filler line. */
+function mappingEntries(lines: readonly string[]): Entry[] {
+  const first = lines.find((l) => !isFiller(l));
+  if (first === undefined) {
+    return [];
+  }
+  const indent = indentOf(first);
+  const entries: Entry[] = [];
+  let current: Entry | undefined;
+  for (const line of lines) {
+    if (!isFiller(line) && indentOf(line) === indent) {
+      const match = KEY_LINE.exec(line);
+      if (match) {
+        current = { key: unquote(match[1] ?? ''), inline: (match[2] ?? '').trim(), body: [] };
+        entries.push(current);
+        continue;
+      }
+    }
+    current?.body.push(line);
+  }
+  return entries;
+}
+
+function toMap(entries: readonly Entry[]): Map<string, Entry> {
+  return new Map(entries.map((e) => [e.key, e]));
+}
+
+/** The items of the sequence whose dashes sit at the indent of the first non-filler line, dash replaced by a space. */
+function sequenceItems(lines: readonly string[]): string[][] {
+  const first = lines.find((l) => !isFiller(l));
+  if (first === undefined || !first.trimStart().startsWith('-')) {
+    return [];
+  }
+  const indent = indentOf(first);
+  const items: string[][] = [];
+  let current: string[] | undefined;
+  for (const line of lines) {
+    if (!isFiller(line) && indentOf(line) === indent && line.trimStart().startsWith('-')) {
+      current = [`${line.slice(0, indent)} ${line.slice(indent + 1)}`];
+      items.push(current);
+      continue;
+    }
+    current?.push(line);
+  }
+  return items;
+}
+
+/** Drops a trailing ` # comment` from a plain value. */
+function stripComment(value: string): string {
+  return value.replace(/\s+#.*$/, '');
+}
+
+/** An entry's value: the inline text without quotes and comment, or a `|`/`>` block, dedented. */
+function scalar(entry: Entry | undefined): string {
+  if (entry === undefined) {
+    return '';
+  }
+  if (/^[|>][-+0-9]*$/.test(entry.inline)) {
+    const content = entry.body.filter((l) => l.trim() !== '');
+    const indent = Math.min(...content.map(indentOf));
+    return entry.body
+      .map((l) => (l.trim() === '' ? '' : l.slice(indent)))
+      .join('\n')
+      .trim();
+  }
+  return unquote(stripComment(entry.inline));
+}
+
+/** A `key: value` mapping of plain values, such as `with`, `env` or `permissions`. */
+function plainMap(entry: Entry | undefined): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const child of mappingEntries(entry?.body ?? [])) {
+    map.set(child.key, scalar(child));
+  }
+  return map;
+}
+
+/** A list given inline (`[a, b]` or `a`) or as a block sequence of plain values. */
+function plainList(entry: Entry | undefined): string[] {
+  if (entry === undefined) {
+    return [];
+  }
+  const inline = stripComment(entry.inline).trim();
+  if (inline !== '') {
+    const inner = inline.startsWith('[') && inline.endsWith(']') ? inline.slice(1, -1) : inline;
+    return inner
+      .split(',')
+      .map(unquote)
+      .filter((v) => v !== '');
+  }
+  return sequenceItems(entry.body).map((item) => unquote(stripComment(item.join('\n').trim())));
+}
+
+function permissionsOf(entry: Entry | undefined): Map<string, string> | undefined {
+  if (entry === undefined) {
+    return undefined;
+  }
+  if (entry.inline !== '') {
+    return new Map([['*', unquote(stripComment(entry.inline))]]);
+  }
+  return plainMap(entry);
+}
+
+function parseStep(lines: string[], index: number): Step {
+  const fields = toMap(mappingEntries(lines));
+  const usesEntry = fields.get('uses');
+  return {
+    index,
+    text: lines.join('\n'),
+    fields,
+    uses: usesEntry === undefined ? undefined : usesEntry.inline,
+    run: scalar(fields.get('run')),
+    with: plainMap(fields.get('with')),
+    env: plainMap(fields.get('env')),
+  };
+}
+
+function parseJob(name: string, entry: Entry): Job {
+  const fields = toMap(mappingEntries(entry.body));
+  const steps = sequenceItems(fields.get('steps')?.body ?? []).map(parseStep);
+  return {
+    name,
+    text: entry.body.join('\n'),
+    fields,
+    steps,
+    permissions: permissionsOf(fields.get('permissions')),
+    env: plainMap(fields.get('env')),
+    needs: plainList(fields.get('needs')),
+  };
+}
+
+/** Reads and splits `.github/workflows/<file>`. */
+function readWorkflow(file: string): Workflow {
+  const text = readFileSync(path.join(WORKFLOWS, file), 'utf8').replace(/\r\n/g, '\n');
+  const fields = toMap(mappingEntries(text.split('\n')));
+  const jobs = new Map<string, Job>();
+  for (const entry of mappingEntries(fields.get('jobs')?.body ?? [])) {
+    jobs.set(entry.key, parseJob(entry.key, entry));
+  }
+  return { file, text, fields, jobs, permissions: permissionsOf(fields.get('permissions')) };
+}
+
+function job(workflow: Workflow, name: string): Job {
+  const found = workflow.jobs.get(name);
+  assert.ok(found, `${workflow.file} has no \`${name}\` job; jobs: ${[...workflow.jobs.keys()].join(', ')}`);
+  return found;
+}
+
+function allSteps(workflow: Workflow): Array<{ job: Job; step: Step }> {
+  return [...workflow.jobs.values()].flatMap((j) => j.steps.map((step) => ({ job: j, step })));
+}
+
+function isCheckout(step: Step): boolean {
+  return step.uses?.trim().startsWith('actions/checkout@') ?? false;
+}
+
+function isUpload(step: Step): boolean {
+  return step.uses?.trim().startsWith('actions/upload-artifact@') ?? false;
+}
+
+function isDownload(step: Step): boolean {
+  return step.uses?.trim().startsWith('actions/download-artifact@') ?? false;
+}
+
+/** Shell lines of a script with `\` continuations joined. */
+function logicalLines(run: string): string[] {
+  return run.replace(/\\\n\s*/g, ' ').split('\n');
+}
+
+/** Words of a shell fragment, quotes removed. Good enough for command arguments, not for nested `$( )`. */
+function shellWords(fragment: string): string[] {
+  const words: string[] = [];
+  for (const match of fragment.matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)) {
+    words.push(match[1] ?? match[2] ?? match[3] ?? '');
+  }
+  return words;
+}
+
+/** The arguments after `push` of every `git ... push` command in the workflow, one list per command. */
+function gitPushes(workflow: Workflow): string[][] {
+  const pushes: string[][] = [];
+  for (const { step } of allSteps(workflow)) {
+    for (const line of logicalLines(step.run)) {
+      const match = /\bgit\b.*?\bpush\b(.*)$/.exec(line);
+      if (match && !line.trimStart().startsWith('#')) {
+        const args = (match[1] ?? '').split(/[;|&]/)[0] ?? '';
+        pushes.push(shellWords(args));
+      }
+    }
+  }
+  return pushes;
+}
+
+/** The first step index matching `test`, or -1. */
+function firstIndex(steps: readonly Step[], test: (step: Step) => boolean): number {
+  return steps.findIndex(test);
+}
+
+/** The step that fails the run when HEAD isn't the tested SHA. */
+function isHeadCheck(step: Step): boolean {
+  return /git rev-parse (--verify )?HEAD\b/.test(step.run) && TESTED_SHA.test(step.text);
+}
+
+/** Step indexes that must appear in the given order; equal indexes mean one step does both. */
+function assertOrder(job: Job, checks: ReadonlyArray<[string, (step: Step) => boolean]>): void {
+  let previous = -1;
+  let previousName = 'start';
+  for (const [name, test] of checks) {
+    const at = firstIndex(job.steps, test);
+    assert.ok(at >= 0, `the ${job.name} job has no step that does: ${name}`);
+    assert.ok(at >= previous, `in the ${job.name} job, "${name}" (step ${at}) runs before "${previousName}" (step ${previous})`);
+    previous = at;
+    previousName = name;
+  }
+}
+
+/** The `path` value of an artifact step, one path per line. */
+function artifactPaths(step: Step): string[] {
+  return (step.with.get('path') ?? '')
+    .split('\n')
+    .map((p) => unquote(p))
+    .filter((p) => p !== '');
+}
+
+/** A job `if:` that skips the job on a dry run. */
+function skipsOnDryRun(condition: string): boolean {
+  return /!\s*\(?\s*(github\.event\.)?inputs\.dry_run\b|inputs\.dry_run\s*(==\s*false|!=\s*true)/.test(condition);
+}
+
+/** True when a script reads a commit's parent: `rev-parse X^`, `X~1`, `X^{commit}^`, `%P` or `--parents`. */
+function readsParent(run: string): boolean {
+  return /rev-parse[^\n]*(\^\{commit\}\^|\^(?!\{)|~1\b)|%P\b|--parents\b/.test(run);
+}
+
+/** True when `git` runs here. The tests that need a real repo skip without it. */
+function gitAvailable(): boolean {
+  try {
+    execFileSync('git', ['--version'], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Runs the release job's shell steps on a throwaway repo, the way the runner would after the checkout of the tested
+// commit and the downloads. `gh` is a fake that logs its calls; the push step is skipped (there is no remote). A step
+// that runs a package manager is not run: it stops the simulation as a failure, so nothing is fetched from a registry.
+
+/** The version the fixture's build job bumped to. */
+const FIXTURE_VERSION = '0.4.0';
+const FIXTURE_NAME = 'vscode-bookmark-hub';
+
+/** The fields of the fixture package.json. */
+interface FixturePackage {
+  name: string;
+  displayName: string;
+  version: string;
+  engines: Record<string, string>;
+  scripts: Record<string, string>;
+  devDependencies: Record<string, string>;
+  [key: string]: unknown;
+}
+
+/** One entry of `packages` in the fixture lockfile. */
+interface FixtureLockPackage {
+  version?: string;
+  [key: string]: unknown;
+}
+
+/** The fields of the fixture package-lock.json. */
+interface FixtureLock {
+  name: string;
+  version: string;
+  lockfileVersion: number;
+  requires: boolean;
+  packages: Record<string, FixtureLockPackage>;
+}
+
+/** package.json and package-lock.json at a given version, as `npm version` leaves them. */
+function fixtureFiles(version: string): { pkg: FixturePackage; lock: FixtureLock } {
+  const devDependencies = { '@vscode/vsce': '^4.1.1', typescript: '~5.9.3' };
+  return {
+    pkg: {
+      name: FIXTURE_NAME,
+      displayName: 'Bookmark Hub',
+      version,
+      engines: { vscode: '^1.81.0' },
+      scripts: { package: 'vsce package', 'test:unit': 'mocha' },
+      devDependencies,
+    },
+    lock: {
+      name: FIXTURE_NAME,
+      version,
+      lockfileVersion: 3,
+      requires: true,
+      packages: {
+        '': { name: FIXTURE_NAME, version, devDependencies, engines: { vscode: '^1.81.0' } },
+        'node_modules/@vscode/vsce': { version: '4.1.1', dev: true, license: 'MIT' },
+        'node_modules/typescript': { version: '5.9.3', dev: true, license: 'Apache-2.0' },
+      },
+    },
+  };
+}
+
+/** A release run to simulate. Defaults: the build job changed only the version fields and CHANGELOG.md. */
+interface ReleaseScenario {
+  /** package.json as downloaded from the build job. */
+  pkg?: FixturePackage;
+  /** package-lock.json as downloaded from the build job. */
+  lock?: FixtureLock;
+  /** An earlier attempt already pushed the release commit and its tag. */
+  tagged?: boolean;
+  /** The GitHub Release of the tag already exists, published or as a draft whose publishing failed. */
+  releaseExists?: boolean | 'draft';
+}
+
+/** What a simulated release job did. */
+interface ReleaseRun {
+  /** The step that failed, or undefined when every step it ran passed. */
+  failedStep?: Step;
+  /** Output of the steps, the failing one's stderr included. */
+  output: string;
+  /** The arguments of every `gh` call, in order. */
+  ghCalls: string[];
+  /** Index of the first step that runs `git commit`. */
+  commitIndex: number;
+}
+
+/** Logs every call. `gh release view` succeeds only when the scenario says the release exists, and prints `isDraft`. */
+const FAKE_GH = `#!/bin/sh
+printf '%s\\n' "$*" >> "$GH_LOG"
+if [ "$1" = release ] && [ "$2" = view ]; then
+  if [ "$FAKE_RELEASE_EXISTS" = 1 ]; then
+    echo false
+    exit 0
+  fi
+  if [ "$FAKE_RELEASE_EXISTS" = draft ]; then
+    echo true
+    exit 0
+  fi
+  echo "release not found" >&2
+  exit 1
+fi
+exit 0
+`;
+
+/** What `${{ }}` expressions see in the simulation. */
+interface ExpressionContext {
+  sha: string;
+  /** Outputs of earlier steps, by step id. */
+  outputs: Map<string, Map<string, string>>;
+}
+
+/** The value of a `${{ }}` expression the release job uses. Unknown ones are empty, as unset values are. */
+function expressionValue(expression: string, context: ExpressionContext): string {
+  const output = /^steps\.([\w-]+)\.outputs\.([\w-]+)$/.exec(expression);
+  if (output) {
+    return context.outputs.get(output[1] ?? '')?.get(output[2] ?? '') ?? '';
+  }
+  const known: Record<string, string> = {
+    'github.sha': context.sha,
+    // A release runs from main, and this simulation is never a dry run.
+    'github.ref': 'refs/heads/main',
+    'inputs.dry_run': 'false',
+    'needs.build.outputs.version': FIXTURE_VERSION,
+    'github.token': 'fake-token',
+    'secrets.GITHUB_TOKEN': 'fake-token',
+    'github.repository_owner': 'owner',
+    'github.repository_owner_id': '1',
+    'github.repository': `owner/${FIXTURE_NAME}`,
+  };
+  return known[expression] ?? '';
+}
+
+/** Replaces every `${{ }}` in a text with its value. */
+function resolveExpressions(text: string, context: ExpressionContext): string {
+  return text.replace(/\$\{\{\s*(.*?)\s*\}\}/g, (_whole, expression: string) => expressionValue(expression, context));
+}
+
+/** A step `if:` with `==`/`!=` against a quoted value, `!`, `&&` and `||`. Status functions other than failure() hold. */
+function conditionHolds(condition: string, context: ExpressionContext): boolean {
+  const expression = condition.replace(/^\$\{\{\s*/, '').replace(/\s*\}\}$/, '').trim();
+  if (expression === '') {
+    return true;
+  }
+  const atomHolds = (atom: string): boolean => {
+    const compare = /^(.+?)\s*(==|!=)\s*'([^']*)'$/.exec(atom);
+    if (compare) {
+      const value = expressionValue((compare[1] ?? '').trim(), context);
+      return compare[2] === '==' ? value === compare[3] : value !== compare[3];
+    }
+    if (atom.startsWith('!')) {
+      return !atomHolds(atom.slice(1).trim());
+    }
+    if (/^[a-z]+\(\)$/.test(atom)) {
+      return atom !== 'failure()';
+    }
+    const value = expressionValue(atom, context);
+    return value !== '' && value !== 'false';
+  };
+  return expression.split('||').some((group) => group.split('&&').every((atom) => atomHolds(atom.trim())));
+}
+
+/** `name=value` lines of a `$GITHUB_OUTPUT` file. */
+function parseOutputs(text: string): Map<string, string> {
+  const outputs = new Map<string, string>();
+  for (const line of text.split('\n')) {
+    const at = line.indexOf('=');
+    if (at > 0) {
+      outputs.set(line.slice(0, at), line.slice(at + 1));
+    }
+  }
+  return outputs;
+}
+
+/** stdout and stderr of a failed command. */
+function failureText(error: unknown): string {
+  if (typeof error === 'object' && error !== null) {
+    const { stdout, stderr, message } = error as { stdout?: unknown; stderr?: unknown; message?: unknown };
+    return `${String(stdout ?? '')}${String(stderr ?? '')}${stderr === undefined ? String(message ?? '') : ''}`;
+  }
+  return String(error);
+}
+
+/** The caller's environment without anything git, the runner or gh would read from it. */
+function cleanEnvironment(): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value !== undefined && !/^(GIT|GITHUB|GH|RUNNER)_/.test(key)) {
+      env[key] = value;
+    }
+  }
+  return env;
+}
+
+function writeJson(file: string, value: unknown): void {
+  writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`);
+}
+
+/** Runs the release job's `run:` steps in order on a fixture repo, stopping at the first failure. */
+function simulateRelease(scenario: ReleaseScenario = {}): ReleaseRun {
+  const releaseJob = job(readWorkflow('release.yml'), 'release');
+  const commitIndex = firstIndex(releaseJob.steps, (s) => /\bgit commit\b/.test(s.run));
+  const root = mkdtempSync(path.join(tmpdir(), 'bookmark-hub-release-'));
+  try {
+    const repo = path.join(root, 'repo');
+    const bin = path.join(root, 'bin');
+    const stage = path.join(root, 'stage');
+    mkdirSync(repo);
+    mkdirSync(bin);
+    mkdirSync(path.join(stage, 'extension'), { recursive: true });
+    const ghLog = path.join(root, 'gh.log');
+    writeFileSync(ghLog, '');
+    writeFileSync(path.join(bin, 'gh'), FAKE_GH, { mode: 0o755 });
+    const baseEnv: Record<string, string> = {
+      ...cleanEnvironment(),
+      PATH: `${bin}${path.delimiter}${process.env.PATH ?? ''}`,
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_CONFIG_NOSYSTEM: '1',
+      GH_LOG: ghLog,
+      FAKE_RELEASE_EXISTS: scenario.releaseExists === 'draft' ? 'draft' : scenario.releaseExists ? '1' : '0',
+      // mktemp in the steps lands under root, so the finally below removes it too.
+      TMPDIR: path.join(root, 'tmp'),
+    };
+    mkdirSync(path.join(root, 'tmp'));
+    const git = (...args: string[]): string =>
+      execFileSync('git', args, {
+        cwd: repo,
+        encoding: 'utf8',
+        env: { ...baseEnv, GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: '', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: '' },
+      }).trim();
+
+    // The tested commit.
+    const tested = fixtureFiles('0.3.1');
+    git('init', '-q');
+    writeJson(path.join(repo, 'package.json'), tested.pkg);
+    writeJson(path.join(repo, 'package-lock.json'), tested.lock);
+    writeFileSync(path.join(repo, 'CHANGELOG.md'), '# Changelog\n\n## Unreleased\n\n- A fix.\n');
+    git('add', '.');
+    git('commit', '-q', '-m', 'Tested commit');
+    const sha = git('rev-parse', 'HEAD');
+
+    // What the build job uploaded.
+    const bumped = fixtureFiles(FIXTURE_VERSION);
+    const pkg = scenario.pkg ?? bumped.pkg;
+    const lock = scenario.lock ?? bumped.lock;
+    const writeArtifact = (): void => {
+      writeJson(path.join(repo, 'package.json'), pkg);
+      writeJson(path.join(repo, 'package-lock.json'), lock);
+      writeFileSync(path.join(repo, 'CHANGELOG.md'), `# Changelog\n\n## ${FIXTURE_VERSION}\n\n- A fix.\n`);
+    };
+    if (scenario.tagged) {
+      writeArtifact();
+      git('add', 'package.json', 'package-lock.json', 'CHANGELOG.md');
+      git('commit', '-q', '-m', `Release ${FIXTURE_VERSION}`);
+      git('tag', '-a', `v${FIXTURE_VERSION}`, '-m', `Release ${FIXTURE_VERSION}`);
+      git('checkout', '-q', sha);
+    }
+    writeArtifact();
+    writeFileSync(path.join(repo, 'release-notes.md'), '- A fix.\n');
+    writeJson(path.join(stage, 'extension', 'package.json'), pkg);
+    execFileSync('zip', ['-q', '-r', path.join(repo, `${FIXTURE_NAME}-${FIXTURE_VERSION}.vsix`), 'extension'], { cwd: stage });
+
+    const context: ExpressionContext = { sha, outputs: new Map() };
+    const resolveEnv = (env: Map<string, string>): Record<string, string> =>
+      Object.fromEntries([...env].map(([key, value]) => [key, resolveExpressions(value, context)]));
+    const readGhCalls = (): string[] => readFileSync(ghLog, 'utf8').split('\n').filter((line) => line !== '');
+    let output = '';
+    for (const step of releaseJob.steps) {
+      if (step.run === '' || /\bgit\b.*\bpush\b/.test(step.run)) {
+        continue;
+      }
+      if (!conditionHolds(scalar(step.fields.get('if')), context)) {
+        continue;
+      }
+      if (PACKAGE_MANAGER.test(step.run)) {
+        output += `step ${step.index} runs a package manager, which the release job must not do; not simulated:\n${step.run}\n`;
+        return { failedStep: step, output, ghCalls: readGhCalls(), commitIndex };
+      }
+      const outputFile = path.join(root, `output-${step.index}`);
+      const script = path.join(root, `step-${step.index}.sh`);
+      writeFileSync(outputFile, '');
+      writeFileSync(script, resolveExpressions(step.run, context));
+      const env = {
+        ...baseEnv,
+        ...resolveEnv(releaseJob.env),
+        ...resolveEnv(step.env),
+        GITHUB_SHA: sha,
+        GITHUB_REPOSITORY: `owner/${FIXTURE_NAME}`,
+        GITHUB_OUTPUT: outputFile,
+        GITHUB_ENV: path.join(root, 'github-env'),
+        GITHUB_STEP_SUMMARY: path.join(root, 'summary.md'),
+        RUNNER_TEMP: path.join(root, 'tmp'),
+      };
+      try {
+        output += execFileSync('bash', ['-e', script], { cwd: repo, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+      } catch (error) {
+        return { failedStep: step, output: output + failureText(error), ghCalls: readGhCalls(), commitIndex };
+      }
+      const id = scalar(step.fields.get('id'));
+      if (id !== '') {
+        context.outputs.set(id, parseOutputs(readFileSync(outputFile, 'utf8')));
+      }
+    }
+    return { output, ghCalls: readGhCalls(), commitIndex };
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+/** The `gh release create` calls of a run. */
+function releaseCreates(run: ReleaseRun): string[] {
+  return run.ghCalls.filter((call) => /^release create\b/.test(call));
+}
+
+// ---------------------------------------------------------------------------------------------
+
+describe('release.yml', () => {
+  const release = (): Workflow => readWorkflow('release.yml');
+
+  describe('BH-23: job layout', () => {
+    it('BH-23: has the jobs ci, build, release and publish', () => {
+      assert.deepEqual([...release().jobs.keys()].sort(), ['build', 'ci', 'publish', 'release']);
+    });
+
+    it('BH-23: the ci job calls the reusable ci.yml', () => {
+      assert.equal(scalar(job(release(), 'ci').fields.get('uses')), './.github/workflows/ci.yml');
+    });
+
+    it('BH-23: build needs ci, release needs build, publish needs release', () => {
+      const workflow = release();
+      assert.ok(job(workflow, 'build').needs.includes('ci'), 'build must need ci');
+      assert.ok(job(workflow, 'release').needs.includes('build'), 'release must need build');
+      assert.ok(job(workflow, 'publish').needs.includes('release'), 'publish must need release');
+    });
+
+    it('BH-23: the release job is skipped on a dry run', () => {
+      const condition = scalar(job(release(), 'release').fields.get('if'));
+      assert.ok(skipsOnDryRun(condition), `release job if: ${JSON.stringify(condition)}`);
+    });
+  });
+
+  describe('BH-23: build from the tested SHA', () => {
+    it('BH-23: every checkout checks out ${{ github.sha }}', () => {
+      const checkouts = allSteps(release()).filter(({ step }) => isCheckout(step));
+      assert.ok(checkouts.length > 0, 'release.yml has no checkout');
+      for (const { job: j, step } of checkouts) {
+        assert.equal(step.with.get('ref'), '${{ github.sha }}', `checkout in ${j.name} (step ${step.index})`);
+      }
+    });
+
+    it('BH-23: no checkout uses ref: main', () => {
+      for (const { job: j, step } of allSteps(release()).filter(({ step }) => isCheckout(step))) {
+        const ref = step.with.get('ref') ?? '';
+        assert.ok(!/^(refs\/heads\/)?main$/.test(ref), `checkout in ${j.name} uses ref ${ref}`);
+      }
+    });
+
+    it('BH-23: build, release and publish each check out the tested SHA', () => {
+      const workflow = release();
+      for (const name of ['build', 'release', 'publish']) {
+        const checkout = job(workflow, name).steps.find(isCheckout);
+        assert.ok(checkout, `the ${name} job has no checkout`);
+        assert.equal(checkout.with.get('ref'), '${{ github.sha }}', `${name} checkout ref`);
+      }
+    });
+
+    it('BH-23: the build job fails when HEAD differs from the tested SHA, before npm ci', () => {
+      assertOrder(job(release(), 'build'), [
+        ['checkout', isCheckout],
+        ['compare git rev-parse HEAD with the tested SHA', isHeadCheck],
+        ['npm ci', (s) => /\bnpm ci\b/.test(s.run)],
+      ]);
+    });
+
+    it('BH-23: build runs npm ci, bumps, moves the changelog, packages and uploads release-vsix in that order', () => {
+      assertOrder(job(release(), 'build'), [
+        ['npm ci', (s) => /\bnpm ci\b/.test(s.run)],
+        ['npm version', (s) => /\bnpm version\b/.test(s.run)],
+        ['move Unreleased in CHANGELOG.md', (s) => /release-changelog/.test(s.run)],
+        ['package the .vsix', (s) => /npm run package\b|vsce package\b/.test(s.run)],
+        ['upload release-vsix', (s) => isUpload(s) && s.with.get('name') === 'release-vsix'],
+      ]);
+    });
+
+    it('BH-23: build uploads release-vsix with the .vsix', () => {
+      const upload = job(release(), 'build').steps.find((s) => isUpload(s) && s.with.get('name') === 'release-vsix');
+      assert.ok(upload, 'build uploads no release-vsix artifact');
+      assert.ok(
+        artifactPaths(upload).some((p) => p.endsWith('.vsix')),
+        `release-vsix paths: ${artifactPaths(upload).join(', ')}`,
+      );
+    });
+
+    it('BH-23: build uploads the bumped package.json, package-lock.json and CHANGELOG.md as an artifact', () => {
+      const uploads = job(release(), 'build').steps.filter(isUpload);
+      const withFiles = uploads.find((s) => RELEASE_COMMIT_FILES.every((f) => artifactPaths(s).includes(f)));
+      assert.ok(
+        withFiles,
+        `no build upload holds ${RELEASE_COMMIT_FILES.join(', ')}; uploads: ${uploads.map((s) => `${s.with.get('name')}: ${artifactPaths(s).join(' ')}`).join('; ')}`,
+      );
+    });
+
+    it('BH-23: on a dry run, build writes the tested SHA and the bump parent to the job summary', () => {
+      const build = job(release(), 'build');
+      const summary = build.steps.find((s) => /GITHUB_STEP_SUMMARY/.test(s.run));
+      assert.ok(summary, 'build writes no job summary');
+      const condition = scalar(summary.fields.get('if'));
+      assert.ok(!skipsOnDryRun(condition), `the summary is skipped on a dry run: if: ${condition}`);
+      assert.ok(TESTED_SHA.test(summary.text), 'the summary does not write the tested SHA');
+      // The bump's parent is HEAD at bump time: read here, or taken from an earlier step's output.
+      const readsHeadHere = /git rev-parse (--verify )?HEAD\b/.test(summary.run);
+      const fromOutput = [...summary.text.matchAll(/steps\.([\w-]+)\.outputs\.([\w-]+)/g)].some(([, id, output]) => {
+        const producer = build.steps.find((s) => scalar(s.fields.get('id')) === id);
+        return (
+          producer !== undefined &&
+          /git rev-parse (--verify )?HEAD\b/.test(producer.run) &&
+          new RegExp(`\\b${output ?? ''}=`).test(producer.run)
+        );
+      });
+      assert.ok(readsHeadHere || fromOutput, 'the summary does not write the bump parent (git rev-parse HEAD)');
+    });
+
+    it('BH-23: the release job fails when HEAD differs from the tested SHA, before it commits', () => {
+      assertOrder(job(release(), 'release'), [
+        ['checkout', isCheckout],
+        ['compare git rev-parse HEAD with the tested SHA', isHeadCheck],
+        ['git commit', (s) => /\bgit commit\b/.test(s.run)],
+      ]);
+    });
+  });
+
+  describe('BH-23: the release job commits what build produced', () => {
+    it('BH-23: release checks out, downloads, commits, tags, pushes and creates the GitHub Release in that order', () => {
+      assertOrder(job(release(), 'release'), [
+        ['checkout', isCheckout],
+        ['download an artifact', isDownload],
+        ['git commit', (s) => /\bgit commit\b/.test(s.run)],
+        ['git tag', (s) => /\bgit tag\b/.test(s.run)],
+        ['git push', (s) => /\bgit\b.*\bpush\b/.test(s.run)],
+        ['gh release create', (s) => /\bgh release create\b/.test(s.run)],
+      ]);
+    });
+
+    it('BH-23: release runs no npm command', () => {
+      for (const step of job(release(), 'release').steps) {
+        assert.ok(!PACKAGE_MANAGER.test(step.run), `release step ${step.index} runs npm:\n${step.run}`);
+      }
+    });
+
+    it('BH-23: release builds no .vsix of its own', () => {
+      for (const step of job(release(), 'release').steps) {
+        assert.ok(!/npm run package\b|vsce package\b/.test(step.run), `release step ${step.index} packages:\n${step.run}`);
+      }
+    });
+
+    it('BH-23: release downloads the release-vsix artifact', () => {
+      const download = job(release(), 'release').steps.find((s) => isDownload(s) && s.with.get('name') === 'release-vsix');
+      assert.ok(download, 'release does not download release-vsix');
+    });
+
+    it('BH-23: release downloads the artifact that holds the bumped files', () => {
+      const workflow = release();
+      const filesArtifact = job(workflow, 'build')
+        .steps.filter(isUpload)
+        .find((s) => RELEASE_COMMIT_FILES.every((f) => artifactPaths(s).includes(f)));
+      assert.ok(filesArtifact, 'build uploads no artifact with the bumped files');
+      const name = filesArtifact.with.get('name');
+      assert.ok(name, 'the bumped-files artifact has no name');
+      const download = job(workflow, 'release').steps.find((s) => isDownload(s) && s.with.get('name') === name);
+      assert.ok(download, `release does not download the ${name} artifact`);
+    });
+
+    it('BH-23: release commits exactly package.json, package-lock.json and CHANGELOG.md', () => {
+      const adds: string[][] = [];
+      for (const step of job(release(), 'release').steps) {
+        for (const line of logicalLines(step.run)) {
+          const match = /\bgit add\b(.*)$/.exec(line);
+          if (match) {
+            adds.push(shellWords(match[1] ?? '').filter((w) => w !== '--'));
+          }
+        }
+      }
+      assert.equal(adds.length, 1, `expected one git add, found ${adds.length}`);
+      assert.deepEqual([...(adds[0] ?? [])].sort(), RELEASE_COMMIT_FILES);
+    });
+
+    it('BH-23: release never commits with -a or --all', () => {
+      for (const step of job(release(), 'release').steps) {
+        for (const line of logicalLines(step.run)) {
+          const match = /\bgit commit\b(.*)$/.exec(line);
+          if (match) {
+            const words = shellWords(match[1] ?? '');
+            assert.ok(
+              !words.some((w) => w === '--all' || /^-[a-zA-Z]*a[a-zA-Z]*$/.test(w)),
+              `git commit with -a: ${line.trim()}`,
+            );
+          }
+        }
+      }
+    });
+
+    it('BH-23: the GitHub Release attaches a .vsix from the downloaded release-vsix', () => {
+      const releaseJob = job(release(), 'release');
+      const create = releaseJob.steps.find((s) => /\bgh release create\b/.test(s.run));
+      assert.ok(create, 'release has no gh release create step');
+      assert.match(create.run, /\.vsix\b/, 'gh release create attaches no .vsix');
+      const download = firstIndex(releaseJob.steps, (s) => isDownload(s) && s.with.get('name') === 'release-vsix');
+      assert.ok(download >= 0 && download < create.index, 'release-vsix is not downloaded before the GitHub Release');
+    });
+  });
+
+  describe('BH-26: atomic push and retry', () => {
+    it('BH-26: release.yml pushes once', () => {
+      assert.equal(gitPushes(release()).length, 1, `pushes: ${JSON.stringify(gitPushes(release()))}`);
+    });
+
+    it('BH-26: the push updates main and the tag atomically', () => {
+      const [push] = gitPushes(release());
+      assert.ok(push, 'release.yml has no git push');
+      assert.ok(push.includes('--atomic'), `push args: ${push.join(' ')}`);
+      assert.ok(push.includes('origin'), `push args: ${push.join(' ')}`);
+      assert.ok(push.includes('HEAD:refs/heads/main'), `push args: ${push.join(' ')}`);
+      assert.ok(
+        push.some((w) => /^refs\/tags\/v\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$/.test(w)),
+        `push args name no refs/tags/v$VERSION: ${push.join(' ')}`,
+      );
+    });
+
+    it('BH-26: no push in either workflow forces (--force, -f or a + refspec)', () => {
+      for (const file of ['ci.yml', 'release.yml']) {
+        for (const push of gitPushes(readWorkflow(file))) {
+          for (const word of push) {
+            assert.ok(
+              !/^--force(-with-lease|-if-includes)?(=.*)?$/.test(word) && !/^-[a-zA-Z]*f[a-zA-Z]*$/.test(word) && !word.startsWith('+'),
+              `${file}: forced push: ${push.join(' ')}`,
+            );
+          }
+        }
+      }
+    });
+
+    it('BH-26: before the push, release checks the .vsix version, the package.json version and the tag agree', () => {
+      const releaseJob = job(release(), 'release');
+      const push = firstIndex(releaseJob.steps, (s) => /\bgit\b.*\bpush\b/.test(s.run));
+      assert.ok(push >= 0, 'release has no push step');
+      const check = releaseJob.steps.find(
+        (s) =>
+          s.index <= push &&
+          /extension\/package\.json/.test(s.run) &&
+          /(^|[^/])package\.json/m.test(s.run.replace(/extension\/package\.json/g, '')) &&
+          /\bv\$\{?[A-Za-z_]+\}?|refs\/tags\//.test(s.run),
+      );
+      assert.ok(check, 'no step before the push compares extension/package.json in the .vsix, package.json and the tag');
+    });
+
+    it('BH-26: a re-run that finds the tag checks that its parent is the tested SHA', () => {
+      const releaseJob = job(release(), 'release');
+      const check = releaseJob.steps.find((s) => readsParent(s.run) && TESTED_SHA.test(s.text));
+      assert.ok(check, "no release step compares the tag commit's parent with the tested SHA");
+    });
+
+    it('BH-26: a re-run that finds the tag checks package.json at the tag and the .vsix version', () => {
+      const releaseJob = job(release(), 'release');
+      assert.ok(
+        releaseJob.steps.some((s) => /git (show|cat-file -p)[^\n]*:package\.json/.test(s.run)),
+        'no release step reads package.json at the tag (git show <tag>:package.json)',
+      );
+      assert.ok(
+        releaseJob.steps.some((s) => /extension\/package\.json/.test(s.run)),
+        'no release step reads extension/package.json from the .vsix',
+      );
+    });
+
+    it('BH-26: an existing-tag guard that fails the run also checks the tag against the tested SHA', () => {
+      for (const { job: j, step } of allSteps(release())) {
+        const findsTag = /refs\/tags\//.test(step.run) && /rev-parse[^\n]*--verify|ls-remote/.test(step.run);
+        if (findsTag && /exit\s+[1-9]/.test(step.run)) {
+          assert.ok(
+            readsParent(step.run) && TESTED_SHA.test(step.text),
+            `${j.name} step ${step.index} stops on an existing tag without checking it: \n${step.run}`,
+          );
+        }
+      }
+    });
+
+    // A re-run of the same workflow run ("Re-run failed jobs" or "Re-run all jobs") must finish the version that run
+    // bumped to, not allocate another one. The bump reads package.json of the tested commit, which a re-run checks out
+    // again, so it computes the same version as long as nothing moves HEAD before `npm version`.
+    describe('BH-26: a re-run of the same run finishes the same version', () => {
+      it('BH-26: the build job bumps from the package.json of the tested SHA (its checkout is ${{ github.sha }})', () => {
+        const build = job(release(), 'build');
+        const checkout = build.steps.find(isCheckout);
+        assert.ok(checkout, 'the build job has no checkout');
+        assert.equal(checkout.with.get('ref'), '${{ github.sha }}', 'build checkout ref');
+        const bump = firstIndex(build.steps, (s) => /\bnpm version\b/.test(s.run));
+        assert.ok(bump > checkout.index, 'the build job does not run npm version after its checkout');
+      });
+
+      it('BH-26: no build step before npm version fetches main or moves HEAD off the tested SHA', () => {
+        const build = job(release(), 'build');
+        const bump = firstIndex(build.steps, (s) => /\bnpm version\b/.test(s.run));
+        assert.ok(bump >= 0, 'the build job runs no npm version');
+        for (const step of build.steps.slice(0, bump + 1)) {
+          for (const line of logicalLines(step.run)) {
+            assert.ok(
+              !/\bgit\b[^\n]*\b(fetch|pull|checkout|switch|reset|merge|rebase)\b/.test(line),
+              `build step ${step.index} moves away from the tested commit before the bump: ${line.trim()}`,
+            );
+          }
+        }
+      });
+
+      it('BH-26: the build job never stops on an existing tag, so a re-run of all jobs reaches the release job', () => {
+        for (const step of job(release(), 'build').steps) {
+          const looksUpTag = /refs\/tags\/|\bgit tag (-l|--list)\b|\bls-remote\b|\bgit rev-parse[^\n]*\bv\$/.test(step.run);
+          assert.ok(!(looksUpTag && /exit\s+[1-9]/.test(step.run)), `build step ${step.index} fails when the tag exists:\n${step.run}`);
+        }
+      });
+
+      it('BH-26: the GitHub Release notes come from an artifact the build job uploaded', () => {
+        const workflow = release();
+        const releaseJob = job(workflow, 'release');
+        const create = releaseJob.steps.find((s) => /\bgh release create\b/.test(s.run));
+        assert.ok(create, 'release has no gh release create step');
+        const line = logicalLines(create.run).find((l) => /\bgh release create\b/.test(l)) ?? '';
+        const words = shellWords(line);
+        const notesAt = words.findIndex((w) => w === '--notes-file' || w === '-F');
+        const notes = notesAt >= 0 ? words[notesAt + 1] : words.find((w) => w.startsWith('--notes-file='))?.slice('--notes-file='.length);
+        assert.ok(notes, `gh release create passes no --notes-file: ${line.trim()}`);
+        assert.ok(!/RUNNER_TEMP/.test(notes), `the notes file is in this job's temp dir, which a re-run or another job lacks: ${notes}`);
+        const downloaded = new Set(releaseJob.steps.filter(isDownload).map((s) => s.with.get('name')));
+        const carrier = job(workflow, 'build')
+          .steps.filter(isUpload)
+          .find((s) => downloaded.has(s.with.get('name')) && artifactPaths(s).includes(notes));
+        assert.ok(carrier, `no artifact that build uploads and release downloads holds ${notes}`);
+      });
+    });
+
+    // An earlier attempt created the GitHub Release, then publish failed and the whole run was re-run.
+    describe('BH-26: a re-run finds the GitHub Release already made', function () {
+      // Each simulated run makes a git repo and a .vsix and runs several bash steps.
+      this.timeout(20_000);
+
+      /** The tag argument of the first `gh release <command>` in a step, quotes removed. */
+      function releaseTag(step: Step, command: string): string | undefined {
+        for (const line of logicalLines(step.run)) {
+          const match = new RegExp(`\\bgh release ${command}\\b(.*)$`).exec(line);
+          if (match) {
+            return shellWords(match[1] ?? '').find((word) => !word.startsWith('-'));
+          }
+        }
+        return undefined;
+      }
+
+      it('BH-26: a step at or before gh release create runs gh release view on the same tag', () => {
+        const steps = job(release(), 'release').steps;
+        const create = steps.find((s) => /\bgh release create\b/.test(s.run));
+        assert.ok(create, 'release has no gh release create step');
+        const tag = releaseTag(create, 'create');
+        assert.ok(tag, `gh release create names no tag:\n${create.run}`);
+        const view = steps.find((s) => s.index <= create.index && releaseTag(s, 'view') === tag);
+        assert.ok(view, `no release step runs gh release view ${tag} before creating the release`);
+      });
+
+      it('BH-26: the step that runs gh release view gets the token', () => {
+        const view = job(release(), 'release').steps.find((s) => /\bgh release view\b/.test(s.run));
+        assert.ok(view, 'release has no gh release view step');
+        assert.ok(TOKEN.test(view.text), `gh release view runs without the token:\n${view.text}`);
+      });
+
+      it('BH-26: a re-run skips gh release create when the GitHub Release of the tag exists', () => {
+        const run = simulateRelease({ tagged: true, releaseExists: true });
+        assert.equal(run.failedStep?.index, undefined, `step ${run.failedStep?.index} failed:\n${run.output}`);
+        assert.deepEqual(releaseCreates(run), [], `gh calls: ${run.ghCalls.join(' | ')}`);
+      });
+
+      it('BH-26: a re-run publishes a draft GitHub Release left by a failed earlier attempt instead of skipping it', () => {
+        const run = simulateRelease({ tagged: true, releaseExists: 'draft' });
+        assert.equal(run.failedStep?.index, undefined, `step ${run.failedStep?.index} failed:\n${run.output}`);
+        assert.deepEqual(releaseCreates(run), [], `gh calls: ${run.ghCalls.join(' | ')}`);
+        assert.ok(
+          run.ghCalls.some((call) => /^release edit v\S+ .*--draft=false/.test(call)),
+          `the draft should be published: ${run.ghCalls.join(' | ')}`,
+        );
+      });
+
+      it('BH-26: a re-run creates the GitHub Release when the tag exists but the release does not, instead of failing', () => {
+        const run = simulateRelease({ tagged: true, releaseExists: false });
+        assert.equal(run.failedStep?.index, undefined, `step ${run.failedStep?.index} failed:\n${run.output}`);
+        assert.equal(releaseCreates(run).length, 1, `gh calls: ${run.ghCalls.join(' | ')}`);
+      });
+
+      it('BH-26: a first run creates the GitHub Release once', () => {
+        const run = simulateRelease();
+        assert.equal(run.failedStep?.index, undefined, `step ${run.failedStep?.index} failed:\n${run.output}`);
+        assert.equal(releaseCreates(run).length, 1, `gh calls: ${run.ghCalls.join(' | ')}`);
+      });
+    });
+  });
+
+  // The release job holds the write token and commits the build job's package.json and package-lock.json as they
+  // came. Only the version bump may differ from the tested commit, or a build-job step could slip in a script or a
+  // dependency that nobody tested.
+  describe('BH-24: the release commit changes only the version fields', function () {
+    // Each simulated run makes a git repo and a .vsix and runs several bash steps.
+    this.timeout(20_000);
+
+    /**
+     * Fails unless the run stopped at a check before the commit step. The same job must pass on an artifact that
+     * changes only the version, or a stop here would prove nothing.
+     */
+    function assertStoppedBeforeCommit(run: ReleaseRun): void {
+      assert.ok(run.commitIndex >= 0, 'release has no git commit step');
+      const control = simulateRelease();
+      assert.equal(
+        control.failedStep?.index,
+        undefined,
+        `the release job fails even on an artifact that changes only the version, at step ${control.failedStep?.index}:\n${control.output}`,
+      );
+      assert.ok(run.failedStep, `the release job went on to commit and release:\n${run.output}`);
+      assert.ok(
+        run.failedStep.index < run.commitIndex,
+        `the release job failed at step ${run.failedStep.index}, not before the commit (step ${run.commitIndex}):\n${run.output}`,
+      );
+    }
+
+    it('BH-24: a step before the commit reads files of the tested commit with git', () => {
+      const steps = job(release(), 'release').steps;
+      const commit = firstIndex(steps, (s) => /\bgit commit\b/.test(s.run));
+      assert.ok(commit >= 0, 'release has no git commit step');
+      const reads = steps.some(
+        (s) =>
+          s.index < commit &&
+          /\bgit (show|cat-file -p)\s+["']?(HEAD|\$\{?GITHUB_SHA\}?|\$\{\{\s*github\.sha\s*\}\})["']?:/.test(s.run),
+      );
+      assert.ok(reads, 'no step before the commit reads package.json or package-lock.json at HEAD or the tested SHA');
+    });
+
+    it('BH-24: the release checks pass when the artifact changes only the version fields and CHANGELOG.md', () => {
+      const run = simulateRelease();
+      assert.equal(run.failedStep?.index, undefined, `step ${run.failedStep?.index} failed:\n${run.output}`);
+    });
+
+    it('BH-24: the release job stops before the commit when package.json changes a script', () => {
+      const { pkg } = fixtureFiles(FIXTURE_VERSION);
+      pkg.scripts = { ...pkg.scripts, package: 'vsce package && node steal.js' };
+      assertStoppedBeforeCommit(simulateRelease({ pkg }));
+    });
+
+    it('BH-24: the release job stops before the commit when package.json changes a dependency range', () => {
+      const { pkg } = fixtureFiles(FIXTURE_VERSION);
+      pkg.devDependencies = { ...pkg.devDependencies, typescript: '~5.10.0' };
+      assertStoppedBeforeCommit(simulateRelease({ pkg }));
+    });
+
+    it('BH-24: the release job stops before the commit when package.json gains a field', () => {
+      const { pkg } = fixtureFiles(FIXTURE_VERSION);
+      pkg.main = './out/other.js';
+      assertStoppedBeforeCommit(simulateRelease({ pkg }));
+    });
+
+    it('BH-24: the release job stops before the commit when package.json changes a unicode display name', () => {
+      const { pkg } = fixtureFiles(FIXTURE_VERSION);
+      pkg.displayName = 'Bookmark Hub ✓ 书签';
+      assertStoppedBeforeCommit(simulateRelease({ pkg }));
+    });
+
+    it("BH-24: the release job stops before the commit when package-lock.json changes a dependency's version", () => {
+      const { lock } = fixtureFiles(FIXTURE_VERSION);
+      lock.packages['node_modules/typescript'] = { version: '5.9.4', dev: true, license: 'Apache-2.0' };
+      assertStoppedBeforeCommit(simulateRelease({ lock }));
+    });
+
+    it('BH-24: the release job stops before the commit when package-lock.json changes the root package beyond its version', () => {
+      const { lock } = fixtureFiles(FIXTURE_VERSION);
+      lock.packages[''] = {
+        name: FIXTURE_NAME,
+        version: FIXTURE_VERSION,
+        devDependencies: { '@vscode/vsce': '^4.1.1', typescript: '~5.9.3', other: '^1.0.0' },
+        engines: { vscode: '^1.81.0' },
+      };
+      assertStoppedBeforeCommit(simulateRelease({ lock }));
+    });
+
+    it('BH-24: the release job stops before the commit when package-lock.json gains a package', () => {
+      const { lock } = fixtureFiles(FIXTURE_VERSION);
+      lock.packages['node_modules/other'] = { version: '1.0.0', dev: true, license: 'MIT' };
+      assertStoppedBeforeCommit(simulateRelease({ lock }));
+    });
+  });
+
+  describe('BH-25: publish with the locked toolchain', () => {
+    it('BH-25: publish runs npm ci --ignore-scripts on the tested SHA before publishing', () => {
+      assertOrder(job(release(), 'publish'), [
+        ['checkout', (s) => isCheckout(s) && s.with.get('ref') === '${{ github.sha }}'],
+        ['npm ci --ignore-scripts', (s) => /\bnpm ci\b[^\n]*--ignore-scripts\b/.test(s.run)],
+        ['vsce publish', (s) => /\bvsce\b[^\n]*\bpublish\b/.test(s.run)],
+      ]);
+    });
+
+    // A bare `npx vsce` installs vsce from the registry when node_modules lacks it, so the lockfile pin would not hold.
+    it("BH-25: publish runs the lockfile's vsce through npm exec --no or node_modules/.bin, never a bare npx", () => {
+      const publish = job(release(), 'publish').steps.find((s) => /\bvsce\b[^\n]*\bpublish\b/.test(s.run));
+      assert.ok(publish, 'publish has no vsce publish step');
+      assert.match(
+        publish.run,
+        /(^|[\s;&|])(npm exec (--no|--no-yes|--yes=false) -- vsce|(\.\/)?node_modules\/\.bin\/vsce) publish\b/m,
+        `vsce publish may fall back to the registry:\n${publish.run}`,
+      );
+    });
+
+    it('BH-25: no publish step runs npx', () => {
+      for (const step of job(release(), 'publish').steps) {
+        assert.ok(!/(^|[\s;&|(])npx\s/m.test(step.run), `publish step ${step.index} runs npx:\n${step.run}`);
+      }
+    });
+
+    it('BH-25: publish fetches no tool from the registry (no --yes, -y or @vscode/vsce@)', () => {
+      for (const step of job(release(), 'publish').steps) {
+        assert.ok(!/@vscode\/vsce@/.test(step.run), `step ${step.index}: ${step.run}`);
+        assert.ok(!/\bnpx\b[^\n]*(\s--yes\b|\s-y\b|\s--package\b|\s-p\s)/.test(step.run), `step ${step.index}: ${step.run}`);
+        assert.ok(!/\bnpm (install|i|add)\b/.test(step.run), `step ${step.index}: ${step.run}`);
+        // npm exec is fine only when it may not install: `--no` (or its long forms) before the `--`.
+        for (const line of logicalLines(step.run)) {
+          const exec = /\bnpm (exec|x)\b(.*)$/.exec(line);
+          if (exec) {
+            const options = (exec[2] ?? '').split(/\s--(\s|$)/)[0] ?? '';
+            assert.ok(/(^|\s)(--no|--no-yes|--yes=false)(\s|$)/.test(options), `step ${step.index} may install: ${line.trim()}`);
+            assert.ok(!/(^|\s)(--yes(=true)?|-y|--package(=\S*)?|-p)(\s|$)/.test(options), `step ${step.index} may install: ${line.trim()}`);
+          }
+        }
+      }
+    });
+
+    it('BH-25: publish downloads the release-vsix artifact of this run and publishes that file', () => {
+      const steps = job(release(), 'publish').steps;
+      const download = steps.find((s) => isDownload(s) && s.with.get('name') === 'release-vsix');
+      assert.ok(download, 'publish does not download release-vsix');
+      const publish = steps.find((s) => /\bvsce\b[^\n]*\bpublish\b/.test(s.run));
+      assert.ok(publish, 'publish has no vsce publish step');
+      assert.ok(download.index < publish.index, 'release-vsix is downloaded after the publish step');
+      assert.match(publish.run, /--packagePath\s+["']?vscode-bookmark-hub-\$\{?VERSION\}?\.vsix\b/, `publish names no downloaded .vsix:\n${publish.run}`);
+    });
+
+    for (const file of ['ci.yml', 'release.yml']) {
+      it(`BH-25: every action in ${file} is pinned to a reviewed commit SHA with its tag`, () => {
+        const text = readWorkflow(file).text;
+        const uses = [...text.matchAll(/^\s*(?:-\s+)?uses:\s*(.+?)\s*$/gm)].map((m) => m[1] ?? '');
+        assert.ok(uses.length > 0, `${file} uses no actions`);
+        for (const value of uses) {
+          if (value.startsWith('./')) {
+            continue;
+          }
+          assert.ok(PINNED_ACTIONS.includes(value), `${file}: unreviewed action reference: ${value}`);
+        }
+      });
+    }
+  });
+
+  describe('BH-24: least privilege', () => {
+    it('BH-24: ci.yml and release.yml set top-level permissions to contents: read only', () => {
+      for (const file of ['ci.yml', 'release.yml']) {
+        const permissions = readWorkflow(file).permissions;
+        assert.deepEqual(permissions ? Object.fromEntries(permissions) : undefined, { contents: 'read' }, file);
+      }
+    });
+
+    it('BH-24: the build job, which runs the dry run, has contents: read only', () => {
+      const permissions = job(release(), 'build').permissions;
+      assert.deepEqual(permissions ? Object.fromEntries(permissions) : undefined, { contents: 'read' });
+    });
+
+    it('BH-24: the job that packages the .vsix has no write access', () => {
+      for (const j of release().jobs.values()) {
+        if (j.steps.some((s) => /npm run package\b|vsce package\b|\bnpm version\b/.test(s.run))) {
+          const values = [...(j.permissions?.values() ?? [])];
+          assert.ok(
+            j.permissions !== undefined && !values.some((v) => /write/.test(v)),
+            `${j.name} packages with ${JSON.stringify(Object.fromEntries(j.permissions ?? []))}`,
+          );
+        }
+      }
+    });
+
+    it('BH-24: only the release job has contents: write', () => {
+      for (const j of release().jobs.values()) {
+        const contents = j.permissions?.get('contents') ?? j.permissions?.get('*');
+        if (j.name === 'release') {
+          assert.equal(contents, 'write');
+        } else {
+          assert.ok(contents !== 'write' && contents !== 'write-all', `${j.name} has contents: ${contents}`);
+        }
+      }
+    });
+
+    it('BH-24: publish has contents: read and id-token: write only', () => {
+      const permissions = job(release(), 'publish').permissions;
+      assert.deepEqual(permissions ? Object.fromEntries(permissions) : undefined, { contents: 'read', 'id-token': 'write' });
+    });
+
+    for (const file of ['ci.yml', 'release.yml']) {
+      it(`BH-24: every checkout in ${file} sets persist-credentials: false`, () => {
+        const checkouts = allSteps(readWorkflow(file)).filter(({ step }) => isCheckout(step));
+        assert.ok(checkouts.length > 0, `${file} has no checkout`);
+        for (const { job: j, step } of checkouts) {
+          assert.equal(step.with.get('persist-credentials'), 'false', `${file}: checkout in ${j.name} (step ${step.index})`);
+        }
+      });
+    }
+
+    it('BH-24: the token appears only in the push step and the GitHub Release step', () => {
+      for (const file of ['ci.yml', 'release.yml']) {
+        const workflow = readWorkflow(file);
+        const topEnv = workflow.fields.get('env');
+        assert.ok(!TOKEN.test(topEnv?.body.join('\n') ?? '') && !TOKEN.test(topEnv?.inline ?? ''), `${file}: token in the workflow env`);
+        for (const j of workflow.jobs.values()) {
+          const jobEnv = j.fields.get('env');
+          assert.ok(!TOKEN.test(jobEnv?.body.join('\n') ?? ''), `${file}: token in the ${j.name} job env`);
+        }
+        for (const { job: j, step } of allSteps(workflow)) {
+          if (TOKEN.test(step.text)) {
+            assert.ok(
+              /\bgit\b.*\bpush\b/.test(step.run) || /\bgh release\b/.test(step.run),
+              `${file}: ${j.name} step ${step.index} holds the token but neither pushes nor creates the release:\n${step.text}`,
+            );
+          }
+        }
+      }
+    });
+
+    it('BH-24: the push step and the GitHub Release step get the token they need', () => {
+      const steps = job(release(), 'release').steps;
+      const push = steps.find((s) => /\bgit\b.*\bpush\b/.test(s.run));
+      const create = steps.find((s) => /\bgh release create\b/.test(s.run));
+      assert.ok(push && TOKEN.test(push.text), 'the push step has no token (checkouts keep no credentials)');
+      assert.ok(create && TOKEN.test(create.text), 'the GitHub Release step has no token');
+    });
+  });
+});
+
+describe('ci.yml', () => {
+  const ci = (): Workflow => readWorkflow('ci.yml');
+
+  describe('BH-29: identity check output', () => {
+    /** The command that lists email addresses in tracked files, as the identity check runs it. */
+    function emailScanCommand(): string {
+      for (const { step } of allSteps(ci())) {
+        for (const line of logicalLines(step.run)) {
+          if (/\bgit grep\b/.test(line)) {
+            const assigned = /^\s*[A-Za-z_][A-Za-z0-9_]*=\$\((.*)\)\s*$/.exec(line);
+            return (assigned?.[1] ?? line).trim();
+          }
+        }
+      }
+      assert.fail('ci.yml has no git grep email scan');
+    }
+
+    /** Runs the scan in a throwaway git repo holding `files`, returns its output. */
+    function runScan(files: Record<string, string>): string {
+      const repo = mkdtempSync(path.join(tmpdir(), 'bookmark-hub-identity-'));
+      try {
+        execFileSync('git', ['init', '-q'], { cwd: repo, env: cleanEnvironment() });
+        for (const [name, content] of Object.entries(files)) {
+          writeFileSync(path.join(repo, name), content);
+        }
+        execFileSync('git', ['add', '.'], { cwd: repo, env: cleanEnvironment() });
+        return execFileSync('bash', ['-c', emailScanCommand()], { cwd: repo, encoding: 'utf8', env: cleanEnvironment() });
+      } finally {
+        rmSync(repo, { recursive: true, force: true });
+      }
+    }
+
+    // Joined at run time: written out whole, an address would make the scan flag this file.
+    const SAMPLE_ADDRESS = ['someone', 'example.org'].join('@');
+
+    beforeEach(function () {
+      if (!gitAvailable()) {
+        this.skip();
+      }
+    });
+
+    it('BH-29: the email scan prints file and line of a match', () => {
+      const output = runScan({ 'notes.txt': `first line\ncontact: ${SAMPLE_ADDRESS}\n` });
+      assert.match(output, /^notes\.txt:2\s*$/m);
+    });
+
+    it('BH-29: the email scan never prints the matched address', () => {
+      const output = runScan({ 'notes.txt': `first line\ncontact: ${SAMPLE_ADDRESS}\n` });
+      assert.ok(!output.includes('example.org'), `scan output leaks the address: ${JSON.stringify(output)}`);
+      assert.ok(!output.includes('someone'), `scan output leaks the address: ${JSON.stringify(output)}`);
+    });
+
+    it('BH-29: the CI email scan finds nothing in the tracked files', () => {
+      const output = execFileSync('bash', ['-c', emailScanCommand()], { cwd: ROOT, encoding: 'utf8' });
+      assert.equal(output.trim(), '', `tracked files hold an address at: ${output}`);
+    });
+
+    it('BH-29: the email scan still skips package-lock.json', () => {
+      const output = runScan({
+        'package-lock.json': `{ "maintainer": "${['registry', 'example.net'].join('@')}" }\n`,
+        'ok.txt': 'nothing here\n',
+      });
+      assert.ok(!output.includes('package-lock.json'), `scan flags the lockfile: ${JSON.stringify(output)}`);
+    });
+  });
+
+  describe('BH-27: integration tests on stable and 1.81.0', () => {
+    /** The `strategy` mapping of a job. */
+    function strategyOf(j: Job): Map<string, Entry> {
+      return toMap(mappingEntries(j.fields.get('strategy')?.body ?? []));
+    }
+
+    /** Values of `strategy.matrix.<key>` in a job, from a plain list or `include` entries. */
+    function matrixValues(j: Job, key: string): string[] {
+      const matrix = toMap(mappingEntries(strategyOf(j).get('matrix')?.body ?? []));
+      const values = plainList(matrix.get(key));
+      for (const item of sequenceItems(matrix.get('include')?.body ?? [])) {
+        const value = toMap(mappingEntries(item)).get(key);
+        if (value) {
+          values.push(scalar(value));
+        }
+      }
+      return values;
+    }
+
+    /** One integration run: the VS Code version it targets, its command line and where it is. */
+    interface IntegrationRun {
+      version: string;
+      /** The command line with env vars and the matrix value filled in. */
+      line: string;
+      /** True when the run comes from a matrix entry. */
+      fromMatrix: boolean;
+      job: Job;
+      step: Step;
+    }
+
+    /** Every `npm run test:integration` in ci.yml, expanded over env vars and the job matrix. */
+    function integrationRuns(): IntegrationRun[] {
+      const runs: IntegrationRun[] = [];
+      for (const { job: j, step } of allSteps(ci())) {
+        const env = new Map([...j.env, ...step.env]);
+        for (const raw of logicalLines(step.run)) {
+          if (!/npm run test:integration\b/.test(raw)) {
+            continue;
+          }
+          const line = raw.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g, (whole, a?: string, b?: string) => {
+            return env.get(a ?? b ?? '') ?? whole;
+          });
+          const matrixRef = /\$\{\{\s*matrix\.([\w-]+)\s*\}\}/.exec(line);
+          const lines = matrixRef ? matrixValues(j, matrixRef[1] ?? '').map((v) => line.replace(matrixRef[0], v)) : [line];
+          for (const concrete of lines) {
+            const version = /--code-version[= ]["']?([^\s"']+)/.exec(concrete)?.[1] ?? 'stable';
+            runs.push({ version, line: concrete, fromMatrix: matrixRef !== null, job: j, step });
+          }
+        }
+      }
+      return runs;
+    }
+
+    /** The runs on stable and on 1.81.0, or a failed assertion when one is missing. */
+    function requiredRuns(): IntegrationRun[] {
+      const runs = integrationRuns();
+      return ['stable', '1.81.0'].map((version) => {
+        const run = runs.find((r) => r.version === version);
+        assert.ok(run, `no integration run on ${version}; runs: ${runs.map((r) => r.version).join(', ')}`);
+        return run;
+      });
+    }
+
+    it('BH-27: ci.yml runs the integration tests on stable and on 1.81.0', () => {
+      const versions = new Set(integrationRuns().map((r) => r.version));
+      assert.ok(versions.has('stable'), `versions: ${[...versions].join(', ')}`);
+      assert.ok(versions.has('1.81.0'), `versions: ${[...versions].join(', ')}`);
+    });
+
+    it('BH-27: neither integration run may continue on error', () => {
+      for (const run of requiredRuns()) {
+        for (const [where, entry] of [
+          ['job', run.job.fields.get('continue-on-error')],
+          ['step', run.step.fields.get('continue-on-error')],
+        ] as const) {
+          const value = scalar(entry);
+          assert.ok(value === '' || value === 'false', `${run.version} run: ${where} continue-on-error: ${value}`);
+        }
+      }
+    });
+
+    it('BH-27: a matrix that runs the integration tests sets fail-fast: false, so one version failing shows the other', () => {
+      for (const run of requiredRuns().filter((r) => r.fromMatrix)) {
+        assert.equal(scalar(strategyOf(run.job).get('fail-fast')), 'false', `${run.job.name}: strategy.fail-fast`);
+      }
+    });
+
+    it('BH-27: neither integration run is skipped by a step or job if:', () => {
+      for (const run of requiredRuns()) {
+        for (const [where, entry] of [
+          ['job', run.job.fields.get('if')],
+          ['step', run.step.fields.get('if')],
+        ] as const) {
+          assert.equal(scalar(entry), '', `${run.version} run: ${where} if: ${scalar(entry)}`);
+        }
+      }
+    });
+
+    // vscode-test runs every config of .vscode-test.mjs (multi, single, empty) unless an option narrows it.
+    it('BH-27: every integration run runs every test config: no --label, --config or test filter', () => {
+      const narrowing = /^(--label|-l|--config|--grep|-g|--fgrep|-f|--invert|-i|--dry-run|--list-configuration)(=.*)?$/;
+      for (const run of requiredRuns()) {
+        const args = shellWords(run.line.replace(/^.*?npm run test:integration\b/, ''));
+        const found = args.filter((a) => narrowing.test(a));
+        assert.deepEqual(found, [], `${run.version} run narrows the configs: ${run.line.trim()}`);
+      }
+    });
+  });
+});
