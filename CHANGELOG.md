@@ -10,6 +10,9 @@ All notable changes to Bookmark Hub are listed here, newest first.
 - [Bookmark Hub repository](https://github.com/VirtualVFix/vscode-bookmark-hub)
 - [Bookmarks, the extension Bookmark Hub replaces](https://github.com/alefragnani/vscode-bookmarks)
 
+## Unreleased
+- README: a table of contents.
+
 ## 0.1.0
 - First release. Replaces the Bookmarks extension (`alefragnani.bookmarks`).
 - Added two storage modes, set with `bookmarkHub.storage.mode`. `project` (default) writes `.vscode/bookmark-hub.json` in each project. `folder` writes one `<name>-<hash>.json` file per project into the folder from `bookmarkHub.storage.folder`. An empty folder setting uses the `projects` folder in the extension's global storage, and `~` expands to the home folder.
