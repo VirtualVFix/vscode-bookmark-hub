@@ -5,6 +5,7 @@ import type { Log } from '../../contracts';
 import type { Bookmark, ProjectInfo } from '../../model';
 import { sameStamp, type FileStamp, type StorageFileSystem } from './fileSystem';
 import { parseStorageFile, serializeStorageFile, type ParseResult } from './format';
+import { fillLineTexts } from './lineTexts';
 import { mergeById, sameBookmarkSets } from './merge';
 import { errorMessage } from './messages';
 import { rebaseBookmarks } from './rewrite';
@@ -19,8 +20,8 @@ export interface ProjectFileOptions {
   readonly log: Log;
   /** In `project` mode: rewrite paths under a different stored `project.root` to `project.root` on load. */
   readonly rewriteMovedRoot: boolean;
-  /** Wait before the one retry of an unreadable file. Default 150 ms; tests pass 0. */
-  readonly retryDelayMs?: number;
+  /** Waits before each retry of an unreadable file, so a file another program is still writing gets time to finish. Default `READ_RETRY_DELAYS_MS`; tests pass zeros. */
+  readonly retryDelaysMs?: readonly number[];
   /** Temp file suffix generator, for tests. Default random hex. */
   readonly tempSuffix?: () => string;
 }
@@ -28,7 +29,7 @@ export interface ProjectFileOptions {
 /** What `ProjectFile.load` returns. */
 export interface LoadResult {
   readonly bookmarks: readonly Bookmark[];
-  /** True when load changed what's on disk in memory (moved-root rewrite): the caller should schedule a save. */
+  /** True when load changed what's on disk in memory (moved-root rewrite, short entries completed): the caller should schedule a save. */
   readonly needsSave: boolean;
 }
 
@@ -46,10 +47,15 @@ interface Interpreted {
   readonly bookmarks: readonly Bookmark[];
   /** Whether `bookmarks` differ from the file's content. */
   readonly rewritten: boolean;
+  /** How many short entries were completed. */
+  readonly completed: number;
 }
 
-const DEFAULT_RETRY_DELAY_MS = 150;
+/** Waits before the retries of an unreadable file: 4 tries within 850 ms. A write by another program is usually done sooner. */
+export const READ_RETRY_DELAYS_MS: readonly number[] = [100, 250, 500];
 const NEWEST_VERSION = 1;
+/** How many times a save merges again after another program wrote the file under it. */
+const MAX_SAVE_ROUNDS = 3;
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -90,7 +96,7 @@ export class ProjectFile {
     return this.isWritable;
   }
 
-  /** Reads the file. Missing: empty. Unreadable: one retry after `retryDelayMs`, then copy to `<path>.bak`, warn naming both, start empty. Newer version: read, not writable, warn once. Skipped entries: one warning. */
+  /** Reads the file. Missing: empty. Unreadable: retries after each of `retryDelaysMs`, then copy to `<path>.bak`, warn naming both, start empty. Newer version: read, not writable, warn once. Skipped entries: one warning. */
   async load(): Promise<LoadResult> {
     const outcome = await this.read();
     if (outcome.kind === 'missing') {
@@ -105,16 +111,18 @@ export class ProjectFile {
       this.lastStamp = outcome.stamp;
       return { bookmarks: [], needsSave: false };
     }
-    const { bookmarks, rewritten } = this.interpret(outcome.parsed);
+    const { bookmarks, rewritten, completed } = await this.interpret(outcome.parsed);
     this.base = bookmarks;
     this.lastStamp = outcome.stamp;
-    return { bookmarks, needsSave: rewritten };
+    return { bookmarks, needsSave: rewritten || completed > 0 };
   }
 
   /**
    * Writes `ours`. If the file's stamp differs from `stamp`, reads it and merges by id against the base first.
    * Empty result: deletes the file (no file is created for an empty project). Else writes `<path>.<suffix>.tmp` then renames over `path`
    * (creating the parent folder first). Returns the bookmarks now on disk, which the caller puts in memory if they differ from `ours`.
+   * Right before the delete or the rename it stats again: if another program wrote in between, it merges again instead (up to
+   * `MAX_SAVE_ROUNDS` rounds, then it goes ahead with the last merge).
    * Not writable: returns `ours` unchanged and writes nothing.
    */
   async save(ours: readonly Bookmark[]): Promise<readonly Bookmark[]> {
@@ -122,30 +130,40 @@ export class ProjectFile {
       return ours;
     }
     const { fs } = this.options;
-    const current = await fs.stat(this.path);
-    let merged: readonly Bookmark[] = ours;
-    if (!sameStamp(current, this.lastStamp)) {
-      const theirs = await this.readForMerge();
-      if (!this.isWritable) {
-        return ours;
+    for (let round = 1; ; round++) {
+      const current = await fs.stat(this.path);
+      let merged: readonly Bookmark[] = ours;
+      if (!sameStamp(current, this.lastStamp)) {
+        const theirs = await this.readForMerge();
+        if (!this.isWritable) {
+          return ours;
+        }
+        merged = mergeById(this.base, ours, theirs);
       }
-      merged = mergeById(this.base, ours, theirs);
-    }
-    if (merged.length === 0) {
-      if (current !== undefined) {
-        await fs.delete(this.path);
+      // The last round skips the check: the merge is right for everything seen, and a save that never ends helps nobody.
+      const isStale = round < MAX_SAVE_ROUNDS ? async () => !sameStamp(await fs.stat(this.path), current) : undefined;
+      if (merged.length === 0) {
+        if (current !== undefined) {
+          if (await isStale?.()) {
+            continue;
+          }
+          await fs.delete(this.path);
+        }
+        this.base = [];
+        this.lastStamp = undefined;
+        return [];
       }
-      this.base = [];
-      this.lastStamp = undefined;
-      return [];
+      if (current === undefined) {
+        await fs.createDirectory(nodePath.dirname(this.path));
+      }
+      const written = await this.writeAtomically(serializeStorageFile(this.project, merged), isStale);
+      if (written === undefined) {
+        continue;
+      }
+      this.base = merged;
+      this.lastStamp = written.stamp;
+      return merged;
     }
-    if (current === undefined) {
-      await fs.createDirectory(nodePath.dirname(this.path));
-    }
-    await this.writeAtomically(serializeStorageFile(this.project, merged));
-    this.base = merged;
-    this.lastStamp = await fs.stat(this.path);
-    return merged;
   }
 
   /** Whether the file on disk differs from this window's last read or write (by stamp). */
@@ -162,11 +180,13 @@ export class ProjectFile {
       return { bookmarks: ours, needsSave: false };
     }
     const onDisk = outcome.kind === 'ok' ? outcome.parsed.bookmarks : [];
-    const theirs = outcome.kind === 'ok' ? this.interpret(outcome.parsed).bookmarks : [];
+    const interpreted = outcome.kind === 'ok' ? await this.interpret(outcome.parsed) : undefined;
+    const theirs = interpreted?.bookmarks ?? [];
     const merged = mergeById(this.base, ours, theirs);
     this.base = theirs;
     this.lastStamp = outcome.kind === 'ok' ? outcome.stamp : undefined;
-    return { bookmarks: merged, needsSave: this.isWritable && !sameBookmarkSets(merged, onDisk) };
+    const completed = (interpreted?.completed ?? 0) > 0;
+    return { bookmarks: merged, needsSave: this.isWritable && (completed || !sameBookmarkSets(merged, onDisk)) };
   }
 
   /** Uses `name` as the project name in the next write. */
@@ -181,12 +201,12 @@ export class ProjectFile {
     this.lastStamp = undefined;
   }
 
-  /** Stats and reads the file, with one retry after a short wait when a read or parse fails. */
+  /** Stats and reads the file, with a retry after each of the retry delays when a read or parse fails. */
   private async read(): Promise<ReadOutcome> {
     const { fs } = this.options;
-    const attempts = 2;
+    const delays = this.options.retryDelaysMs ?? READ_RETRY_DELAYS_MS;
     let stamp: FileStamp | undefined;
-    for (let attempt = 1; attempt <= attempts; attempt++) {
+    for (let attempt = 0; attempt <= delays.length; attempt++) {
       stamp = await fs.stat(this.path);
       if (stamp === undefined) {
         // A newer-version file that is gone no longer blocks writing: the next save starts a file of our own.
@@ -201,8 +221,9 @@ export class ProjectFile {
       } catch {
         // Fall through to the retry: the file may be in the middle of a write by another program.
       }
-      if (attempt < attempts) {
-        await delay(this.options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS);
+      const wait = delays[attempt];
+      if (wait !== undefined) {
+        await delay(wait);
       }
     }
     return stamp === undefined ? { kind: 'missing' } : { kind: 'unreadable', stamp };
@@ -219,11 +240,11 @@ export class ProjectFile {
       await this.backUp('Writing the bookmarks in memory over it.');
       return this.base;
     }
-    return this.interpret(outcome.parsed).bookmarks;
+    return (await this.interpret(outcome.parsed)).bookmarks;
   }
 
-  /** Applies the rules for a good read: version check, skipped entries, moved root. */
-  private interpret(parsed: ParsedFile): Interpreted {
+  /** Applies the rules for a good read: version check, skipped entries, moved root, then completes short entries. */
+  private async interpret(parsed: ParsedFile): Promise<Interpreted> {
     const { log, rewriteMovedRoot } = this.options;
     const { project } = this;
     this.isWritable = parsed.version <= NEWEST_VERSION;
@@ -234,11 +255,21 @@ export class ProjectFile {
     if (parsed.skipped > 0) {
       log.warn(`Skipped ${parsed.skipped} unusable ${parsed.skipped === 1 ? 'entry' : 'entries'} in ${this.path}.`);
     }
+    let bookmarks = parsed.bookmarks;
+    let rewritten = false;
     if (this.isWritable && rewriteMovedRoot && parsed.project.root !== project.root) {
       log.info(`The project moved from ${parsed.project.root} to ${project.root}. Updating the paths in ${this.path}.`);
-      return { bookmarks: rebaseBookmarks(parsed.bookmarks, parsed.project.root, project.root, project.root), rewritten: true };
+      bookmarks = rebaseBookmarks(bookmarks, parsed.project.root, project.root, project.root);
+      rewritten = true;
     }
-    return { bookmarks: parsed.bookmarks, rewritten: false };
+    // After the rebase, so the line text comes from the file where it is now.
+    bookmarks = await fillLineTexts(bookmarks, parsed.needLineText, (path) => this.options.fs.readText(path));
+    // A file of a newer version is never written, so completing its entries would be a log line about a save that doesn't come.
+    const completed = this.isWritable ? parsed.completed : 0;
+    if (completed > 0) {
+      log.info(`Completed ${completed} short ${completed === 1 ? 'entry' : 'entries'} in ${this.path}.`);
+    }
+    return { bookmarks, rewritten, completed };
   }
 
   /** Copies the unreadable file to `<path>.bak` and says so in the log, ending with `outcome` (what happens to the bookmarks next). */
@@ -254,14 +285,25 @@ export class ProjectFile {
     }
   }
 
-  /** Writes a temp file next to the target and renames it over the target, so readers never see half a file. */
-  private async writeAtomically(text: string): Promise<void> {
+  /**
+   * Writes a temp file next to the target and renames it over the target, so readers never see half a file.
+   * When `isStale` says the target changed since the caller looked, the temp file is dropped and this returns undefined.
+   * Else returns the stamp the target has from now on. It is taken from the temp file before the rename, because a rename in the
+   * same folder keeps the stamp: a stat of the target afterwards could count another program's write as ours.
+   */
+  private async writeAtomically(text: string, isStale: (() => Promise<boolean>) | undefined): Promise<{ stamp: FileStamp | undefined } | undefined> {
     const { fs } = this.options;
     const suffix = this.options.tempSuffix?.() ?? randomBytes(4).toString('hex');
     const temp = `${this.path}.${suffix}.tmp`;
     try {
       await fs.writeText(temp, text);
+      if (await isStale?.()) {
+        await fs.delete(temp);
+        return undefined;
+      }
+      const stamp = await fs.stat(temp);
       await fs.rename(temp, this.path);
+      return { stamp };
     } catch (error) {
       await fs.delete(temp).catch(() => undefined);
       throw error;

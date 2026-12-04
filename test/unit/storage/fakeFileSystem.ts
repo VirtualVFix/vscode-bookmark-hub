@@ -22,9 +22,10 @@ interface FakeFile {
 }
 
 /**
- * In-memory files and folders. Every write, rename or copy gives the file a new mtime from a counter, so a change is always
- * visible in the stamp. Writes into a missing folder fail, as they would on disk. `...Outside` methods change files the way
- * another window or git would: they aren't logged and create missing folders.
+ * In-memory files and folders. Every write or copy gives the file a new mtime from a counter, so a change is always
+ * visible in the stamp. A rename keeps the file's mtime, as it does on a real disk. Writes into a missing folder fail, as they
+ * would on disk. `...Outside` methods change files the way another window or git would: they aren't logged and create missing
+ * folders.
  */
 export class FakeFileSystem implements StorageFileSystem {
   /** Every call through the port, in order. */
@@ -32,6 +33,10 @@ export class FakeFileSystem implements StorageFileSystem {
   private readonly files = new Map<string, FakeFile>();
   private readonly folders = new Set<string>(['/']);
   private readonly readFailures = new Map<string, number>();
+  private readonly readListeners = new Map<string, (readCount: number) => void>();
+  private readonly readCounts = new Map<string, number>();
+  private readonly renameListeners = new Map<string, () => void>();
+  private readonly statListeners = new Map<string, { readonly listener: (statCount: number) => void; count: number }>();
   private clock = 1000;
 
   /** Starts with these folders (and their parents). */
@@ -55,6 +60,32 @@ export class FakeFileSystem implements StorageFileSystem {
   /** Makes the next `count` reads of `filePath` reject. */
   failNextReads(filePath: string, count = 1): void {
     this.readFailures.set(filePath, count);
+  }
+
+  /**
+   * Calls `listener` right after each `readText` of `filePath` has taken its result, with how many times the file was read so far
+   * (1 for the first read). A test changes the file there with `writeOutside`, the way a writer finishing its write between two tries would.
+   * One listener per path; a new one replaces the old.
+   */
+  afterRead(filePath: string, listener: (readCount: number) => void): void {
+    this.readListeners.set(filePath, listener);
+  }
+
+  /**
+   * Calls `listener` right after each `stat` of `filePath` has taken its result, with how many times the file was stat'ed since this call
+   * (1 for the first stat). A test changes the file there with `writeOutside`, the way another window would between a save's stat and its
+   * delete or rename. One listener per path; a new one replaces the old and restarts the count.
+   */
+  afterStat(filePath: string, listener: (statCount: number) => void): void {
+    this.statListeners.set(filePath, { listener, count: 0 });
+  }
+
+  /**
+   * Calls `listener` right after each `rename` onto `filePath` has finished. A test changes the file there with `writeOutside`, the way
+   * another program would in the moment after a save's rename. One listener per path; a new one replaces the old.
+   */
+  afterRename(filePath: string, listener: () => void): void {
+    this.renameListeners.set(filePath, listener);
   }
 
   /** The file's text, or undefined when it doesn't exist. Not logged. */
@@ -90,21 +121,24 @@ export class FakeFileSystem implements StorageFileSystem {
   async stat(filePath: string): Promise<FileStamp | undefined> {
     this.calls.push({ op: 'stat', path: filePath });
     const file = this.files.get(filePath);
-    return file === undefined ? undefined : { mtime: file.mtime, size: Buffer.byteLength(file.text, 'utf8') };
+    const stamp = file === undefined ? undefined : { mtime: file.mtime, size: Buffer.byteLength(file.text, 'utf8') };
+    const hook = this.statListeners.get(filePath);
+    if (hook !== undefined) {
+      hook.count += 1;
+      hook.listener(hook.count);
+    }
+    return stamp;
   }
 
   async readText(filePath: string): Promise<string> {
     this.calls.push({ op: 'readText', path: filePath });
-    const failures = this.readFailures.get(filePath) ?? 0;
-    if (failures > 0) {
-      this.readFailures.set(filePath, failures - 1);
-      throw new Error(`EIO: injected read failure: ${filePath}`);
+    const readCount = (this.readCounts.get(filePath) ?? 0) + 1;
+    this.readCounts.set(filePath, readCount);
+    try {
+      return this.readNow(filePath);
+    } finally {
+      this.readListeners.get(filePath)?.(readCount);
     }
-    const file = this.files.get(filePath);
-    if (file === undefined) {
-      throw new Error(`ENOENT: no such file: ${filePath}`);
-    }
-    return file.text;
   }
 
   async writeText(filePath: string, text: string): Promise<void> {
@@ -121,7 +155,9 @@ export class FakeFileSystem implements StorageFileSystem {
     }
     this.requireFolder(path.posix.dirname(to));
     this.files.delete(from);
-    this.files.set(to, { text: file.text, mtime: this.tick() });
+    // Like a rename on one disk, the file keeps its mtime.
+    this.files.set(to, file);
+    this.renameListeners.get(to)?.();
   }
 
   async delete(filePath: string): Promise<void> {
@@ -150,6 +186,20 @@ export class FakeFileSystem implements StorageFileSystem {
       .filter((filePath) => path.posix.dirname(filePath) === folderPath)
       .map((filePath) => path.posix.basename(filePath))
       .sort();
+  }
+
+  /** What `readText` returns or throws, before any listener runs. */
+  private readNow(filePath: string): string {
+    const failures = this.readFailures.get(filePath) ?? 0;
+    if (failures > 0) {
+      this.readFailures.set(filePath, failures - 1);
+      throw new Error(`EIO: injected read failure: ${filePath}`);
+    }
+    const file = this.files.get(filePath);
+    if (file === undefined) {
+      throw new Error(`ENOENT: no such file: ${filePath}`);
+    }
+    return file.text;
   }
 
   private tick(): number {

@@ -2,6 +2,8 @@
 import * as os from 'node:os';
 import { ThemeColor, ThemeIcon, TreeItem, TreeItemCollapsibleState, Uri } from 'vscode';
 import { COMMANDS, TREE_ITEM_CONTEXT } from '../constants';
+import { isAgentBookmark } from '../model';
+import { agentThemeIcon } from '../shared/agentIcon';
 import { bookmarkAriaLabel, bookmarkDescription, bookmarkRowLabel, bookmarkTooltip, fileAriaLabel, fileRowText, groupRowText, tildify } from '../core/sideBar/rows';
 import type { BookmarkNode, FileNode, GroupNode, ProjectNode, SideBarNode } from '../core/sideBar/nodes';
 import { missingResourceUri } from './missing';
@@ -81,15 +83,16 @@ function bookmarkItem(node: BookmarkNode, env: ItemEnv): TreeItem {
   }
   item.tooltip = bookmarkTooltip(bookmark);
   const missing = env.isMissing(bookmark.path);
+  const agent = isAgentBookmark(bookmark);
   item.accessibilityInformation = { label: bookmarkAriaLabel(bookmark, missing) };
   if (missing) {
-    item.contextValue = TREE_ITEM_CONTEXT.missingBookmark;
+    item.contextValue = agent ? TREE_ITEM_CONTEXT.missingAgentBookmark : TREE_ITEM_CONTEXT.missingBookmark;
     item.iconPath = warningIcon();
     item.resourceUri = missingResourceUri(bookmark.path);
     return item;
   }
-  item.contextValue = TREE_ITEM_CONTEXT.bookmark;
-  item.iconPath = env.icons.forColor(bookmark.color);
+  item.contextValue = agent ? TREE_ITEM_CONTEXT.agentBookmark : TREE_ITEM_CONTEXT.bookmark;
+  item.iconPath = agent ? agentThemeIcon(bookmark.color) : env.icons.forColor(bookmark.color);
   item.command = { command: COMMANDS.openBookmark, title: 'Open Bookmark', arguments: [{ kind: 'bookmark', bookmark }] };
   return item;
 }

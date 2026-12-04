@@ -1,7 +1,7 @@
 // Three-way merge of bookmark lists by id.
 import type { Bookmark } from '../../model';
 
-/** Whether two bookmarks are equal in every stored field (id, path, line, column, label, color, lineText, created). `projectRoot` is ignored. */
+/** Whether two bookmarks are equal in every stored field (id, path, line, column, label, color, lineText, created, source). `projectRoot` is ignored. */
 export function sameBookmark(a: Bookmark, b: Bookmark): boolean {
   return (
     a.id === b.id &&
@@ -11,7 +11,8 @@ export function sameBookmark(a: Bookmark, b: Bookmark): boolean {
     a.label === b.label &&
     a.color === b.color &&
     a.lineText === b.lineText &&
-    a.created === b.created
+    a.created === b.created &&
+    a.source === b.source
   );
 }
 

@@ -14,7 +14,8 @@ import {
 import { COMMANDS } from '../constants';
 import { bookmarkItemText, listGroups, type ListGroup } from '../core/editor/listItems';
 import type { Log } from '../contracts';
-import type { Bookmark, ProjectBookmarks } from '../model';
+import { isAgentBookmark, type Bookmark, type ProjectBookmarks } from '../model';
+import { agentThemeIcon } from '../shared/agentIcon';
 import { readSettings } from '../shared/settings';
 import { existingPaths, pathOf, textTabs, type TextTab } from './documents';
 import { bookmarkIconPath } from './icons';
@@ -50,7 +51,7 @@ function listItems(groups: readonly ListGroup[], scope: Scope): ListItem[] {
         label: plainLabel(text.label),
         description: text.description,
         ...(scope === 'file' ? {} : { detail: text.detail }),
-        iconPath: bookmarkIconPath(bookmark.color, settings),
+        iconPath: isAgentBookmark(bookmark) ? agentThemeIcon(bookmark.color) : bookmarkIconPath(bookmark.color, settings),
         bookmark,
       });
     }

@@ -36,6 +36,7 @@ export const activateEditor: ActivateEditor = (context, store, log) => {
   const testHooks: EditorTestHooks = {
     ui,
     decorations: () => decorations.snapshotsOfVisibleEditors(),
+    decorationTypeOptions: () => decorations.typeOptions(),
     lastQuickPick: () => recorder?.lastQuickPick,
     messages: recorder?.messages ?? [],
     linesWithBookmarks: () => lines.current(),

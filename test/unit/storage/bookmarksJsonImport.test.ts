@@ -1,18 +1,18 @@
-// Reading the reference extension's `.vscode/bookmarks.json` in its three shapes, and planning which bookmarks to import.
+// Reading the `.vscode/bookmarks.json` format in its three shapes, and planning which bookmarks to import.
 import * as assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import * as path from 'node:path';
-import { parseReferenceFile, planImport, type ReferenceBookmark, type ReferenceParse } from '../../../src/core/storage/referenceImport';
+import { parseBookmarksJson, planImport, type JsonBookmark, type JsonParse } from '../../../src/core/storage/bookmarksJsonImport';
 
 const ROOT = '/w/alpha';
 
-/** A reference bookmark as a plain object with every key present, so an absent and an undefined label compare equal. */
-function plainRef(b: ReferenceBookmark): { path: string; line: number; column: number; label: string | undefined } {
+/** An imported bookmark as a plain object with every key present, so an absent and an undefined label compare equal. */
+function plainRef(b: JsonBookmark): { path: string; line: number; column: number; label: string | undefined } {
   return { path: b.path, line: b.line, column: b.column, label: b.label };
 }
 
 /** The parsed bookmarks as plain objects, or a failed assertion. */
-function refs(result: ReferenceParse): ReturnType<typeof plainRef>[] {
+function refs(result: JsonParse): ReturnType<typeof plainRef>[] {
   assert.ok(result.ok, `expected ok, got ${result.ok ? '' : result.error}`);
   return result.bookmarks.map(plainRef);
 }
@@ -24,10 +24,10 @@ function filesShape(filePath: unknown, bookmarks: readonly unknown[]): string {
 
 /** The parsed paths of a file with one bookmark on `filePath`. */
 function pathOf(filePath: string, root = ROOT, sep = '/'): string | undefined {
-  return refs(parseReferenceFile(filesShape(filePath, [{ line: 0, column: 0 }]), root, sep))[0]?.path;
+  return refs(parseBookmarksJson(filesShape(filePath, [{ line: 0, column: 0 }]), root, sep))[0]?.path;
 }
 
-describe('storage referenceImport: shapes', () => {
+describe('storage bookmarksJsonImport: shapes', () => {
   const expected = [
     { path: '/w/alpha/src/main.ts', line: 8, column: 2, label: 'start' },
     { path: '/w/alpha/src/util.ts', line: 1, column: 0, label: undefined },
@@ -38,33 +38,33 @@ describe('storage referenceImport: shapes', () => {
   ];
 
   it('reads { files: [...] }', () => {
-    assert.deepEqual(refs(parseReferenceFile(JSON.stringify({ files }), ROOT, '/')), expected);
+    assert.deepEqual(refs(parseBookmarksJson(JSON.stringify({ files }), ROOT, '/')), expected);
   });
 
   it('reads a top-level array of { path, bookmarks }', () => {
-    assert.deepEqual(refs(parseReferenceFile(JSON.stringify(files), ROOT, '/')), expected);
+    assert.deepEqual(refs(parseBookmarksJson(JSON.stringify(files), ROOT, '/')), expected);
   });
 
   it('reads { bookmarks: [...] } of { path, bookmarks }', () => {
-    assert.deepEqual(refs(parseReferenceFile(JSON.stringify({ bookmarks: files }), ROOT, '/')), expected);
+    assert.deepEqual(refs(parseBookmarksJson(JSON.stringify({ bookmarks: files }), ROOT, '/')), expected);
   });
 
   it('reads a file with no entries as no bookmarks', () => {
-    assert.deepEqual(refs(parseReferenceFile(JSON.stringify({ files: [] }), ROOT, '/')), []);
+    assert.deepEqual(refs(parseBookmarksJson(JSON.stringify({ files: [] }), ROOT, '/')), []);
   });
 
   it('fails on text that is not JSON', () => {
-    const result = parseReferenceFile('{ "files": [', ROOT, '/');
+    const result = parseBookmarksJson('{ "files": [', ROOT, '/');
     assert.equal(result.ok, false);
     assert.ok(!result.ok && result.error.length > 0);
   });
 
   it('fails on empty text', () => {
-    assert.equal(parseReferenceFile('', ROOT, '/').ok, false);
+    assert.equal(parseBookmarksJson('', ROOT, '/').ok, false);
   });
 });
 
-describe('storage referenceImport: posix paths', () => {
+describe('storage bookmarksJsonImport: posix paths', () => {
   it('resolves a relative path against the folder', () => {
     assert.equal(pathOf('src/main.ts'), '/w/alpha/src/main.ts');
   });
@@ -102,7 +102,7 @@ describe('storage referenceImport: posix paths', () => {
   });
 });
 
-describe('storage referenceImport: Windows paths', () => {
+describe('storage bookmarksJsonImport: Windows paths', () => {
   const WIN_ROOT = 'C:\\work\\alpha';
 
   it('resolves a relative path with slashes against the folder', () => {
@@ -126,10 +126,10 @@ describe('storage referenceImport: Windows paths', () => {
   });
 });
 
-describe('storage referenceImport: bookmark fields', () => {
+describe('storage bookmarksJsonImport: bookmark fields', () => {
   /** The bookmarks of one file entry `src/a.ts` holding `bookmarks`. */
   function parseOne(bookmarks: readonly unknown[]): ReturnType<typeof plainRef>[] {
-    return refs(parseReferenceFile(filesShape('src/a.ts', bookmarks), ROOT, '/'));
+    return refs(parseBookmarksJson(filesShape('src/a.ts', bookmarks), ROOT, '/'));
   }
 
   it('reads an empty label as unlabeled', () => {
@@ -175,10 +175,10 @@ describe('storage referenceImport: bookmark fields', () => {
   });
 });
 
-describe('storage referenceImport: skipped file entries', () => {
+describe('storage bookmarksJsonImport: skipped file entries', () => {
   /** The paths read from a `{ files }` text with these entries. */
   function pathsOf(entries: readonly unknown[]): string[] {
-    return refs(parseReferenceFile(JSON.stringify({ files: entries }), ROOT, '/')).map((b) => b.path);
+    return refs(parseBookmarksJson(JSON.stringify({ files: entries }), ROOT, '/')).map((b) => b.path);
   }
   const good = { path: 'src/main.ts', bookmarks: [{ line: 1, column: 0 }] };
 
@@ -207,12 +207,12 @@ describe('storage referenceImport: skipped file entries', () => {
   });
 });
 
-describe('storage referenceImport: the fixture file', () => {
+describe('storage bookmarksJsonImport: the fixture file', () => {
   it('reads alpha/.vscode/bookmarks.json with paths into beta and outside', () => {
     // Compiled to out/test/unit/storage, so the repo root is four levels up. Fixtures aren't compiled.
     const fixture = path.resolve(__dirname, '../../../../test/fixtures/workspace/alpha/.vscode/bookmarks.json');
     const text = readFileSync(fixture, 'utf8');
-    assert.deepEqual(refs(parseReferenceFile(text, '/w/alpha', '/')), [
+    assert.deepEqual(refs(parseBookmarksJson(text, '/w/alpha', '/')), [
       { path: '/w/alpha/src/main.ts', line: 8, column: 0, label: undefined },
       { path: '/w/alpha/src/main.ts', line: 12, column: 16, label: 'sum' },
       { path: '/w/beta/lib/helpers.ts', line: 5, column: 0, label: 'second' },
@@ -221,9 +221,9 @@ describe('storage referenceImport: the fixture file', () => {
   });
 });
 
-describe('storage referenceImport: planImport', () => {
-  const a: ReferenceBookmark = { path: '/w/alpha/a.ts', line: 1, column: 0 };
-  const b: ReferenceBookmark = { path: '/w/alpha/b.ts', line: 2, column: 0, label: 'b' };
+describe('storage bookmarksJsonImport: planImport', () => {
+  const a: JsonBookmark = { path: '/w/alpha/a.ts', line: 1, column: 0 };
+  const b: JsonBookmark = { path: '/w/alpha/b.ts', line: 2, column: 0, label: 'b' };
 
   it('adds everything when nothing exists', () => {
     const plan = planImport([a, b], () => false);
@@ -250,14 +250,14 @@ describe('storage referenceImport: planImport', () => {
   });
 
   it('skips a later bookmark of the batch on the same path and line, even in another column', () => {
-    const again: ReferenceBookmark = { path: '/w/alpha/a.ts', line: 1, column: 9, label: 'dup' };
+    const again: JsonBookmark = { path: '/w/alpha/a.ts', line: 1, column: 9, label: 'dup' };
     const plan = planImport([a, again, b], () => false);
     assert.deepEqual(plan.toAdd.map(plainRef), [a, b].map(plainRef));
     assert.equal(plan.skipped, 1);
   });
 
   it('keeps bookmarks on the same line of different files', () => {
-    const other: ReferenceBookmark = { path: '/w/alpha/c.ts', line: 1, column: 0 };
+    const other: JsonBookmark = { path: '/w/alpha/c.ts', line: 1, column: 0 };
     const plan = planImport([a, other], () => false);
     assert.equal(plan.toAdd.length, 2);
   });

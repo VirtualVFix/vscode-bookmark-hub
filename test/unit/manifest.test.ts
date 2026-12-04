@@ -9,12 +9,13 @@ import { DEFAULT_SETTINGS, type Settings } from '../../src/model';
 interface MenuItem {
   command?: string;
   submenu?: string;
+  group?: string;
   when?: string;
 }
 
 interface Manifest {
   contributes: {
-    commands: { command: string }[];
+    commands: { command: string; title: string; category?: string }[];
     menus: Record<string, MenuItem[]>;
     submenus: { id: string }[];
     viewsContainers: { activitybar: { id: string }[] };
@@ -51,7 +52,37 @@ const PUBLIC_COMMANDS: readonly string[] = [
   COMMANDS.relocateProject,
   COMMANDS.refresh,
   COMMANDS.openSettings,
+  COMMANDS.clearAgentBookmarks,
+  COMMANDS.keepAgentBookmark,
 ];
+
+/**
+ * The row contextValues a `view/item/context` entry shows on, from its `viewItem == x` or `viewItem =~ /re/` clause.
+ * A regex clause gives the known contextValues it matches; an entry without either clause gives none.
+ */
+function rowContexts(when: string | undefined): string[] {
+  const text = when ?? '';
+  const equal = /viewItem == ([\w.]+)/.exec(text);
+  if (equal?.[1] !== undefined) {
+    return [equal[1]];
+  }
+  const regex = /viewItem =~ \/(.+?)\/([a-z]*)(?:\s|$)/.exec(text);
+  if (regex?.[1] !== undefined) {
+    const pattern = new RegExp(regex[1], regex[2]);
+    return Object.values(TREE_ITEM_CONTEXT).filter((context) => pattern.test(context));
+  }
+  return [];
+}
+
+/** The `view/item/context` entries that show on rows with `context`. */
+function rowMenuEntries(context: string): MenuItem[] {
+  return (contributes.menus['view/item/context'] ?? []).filter((item) => rowContexts(item.when).includes(context));
+}
+
+/** An entry as `command group`, to compare the menus of two kinds of rows. */
+function entryName(item: MenuItem): string {
+  return `${item.command ?? item.submenu ?? '?'} ${item.group ?? ''}`;
+}
 
 describe('package.json', () => {
   it('contributes exactly the commands in COMMANDS', () => {
@@ -80,8 +111,13 @@ describe('package.json', () => {
   it('matches row menus on the contextValue constants only', () => {
     const contexts: string[] = Object.values(TREE_ITEM_CONTEXT);
     for (const item of contributes.menus['view/item/context'] ?? []) {
-      const match = /viewItem == ([\w.]+)/.exec(item.when ?? '');
-      assert.ok(match?.[1] && contexts.includes(match[1]), `unknown viewItem in "${item.when}"`);
+      // `rowContexts` reads one clause; an `||` would make the agent menu checks below miss rows.
+      assert.ok(!(item.when ?? '').includes('||'), `"||" in a row menu: "${item.when}"`);
+      const matched = rowContexts(item.when);
+      assert.ok(matched.length > 0, `no known viewItem in "${item.when}"`);
+      for (const context of matched) {
+        assert.ok(contexts.includes(context), `unknown viewItem ${context} in "${item.when}"`);
+      }
     }
   });
 
@@ -118,5 +154,80 @@ describe('package.json', () => {
         assert.equal(settings[field], value, `${key}: ${String(value)}`);
       }
     }
+  });
+});
+
+describe('package.json: agent bookmarks', () => {
+  function command(id: string): { command: string; title: string; category?: string } | undefined {
+    return contributes.commands.find((entry) => entry.command === id);
+  }
+
+  it('contributes Clear Agent Bookmarks in the Bookmarks category', () => {
+    assert.deepEqual(command(COMMANDS.clearAgentBookmarks), { command: COMMANDS.clearAgentBookmarks, title: 'Clear Agent Bookmarks', category: 'Bookmarks' });
+  });
+
+  it('contributes Keep as My Bookmark in the Bookmarks category', () => {
+    assert.deepEqual(command(COMMANDS.keepAgentBookmark), { command: COMMANDS.keepAgentBookmark, title: 'Keep as My Bookmark', category: 'Bookmarks' });
+  });
+
+  it('shows Keep as My Bookmark on agent bookmark rows', () => {
+    assert.ok(rowMenuEntries(TREE_ITEM_CONTEXT.agentBookmark).some((item) => item.command === COMMANDS.keepAgentBookmark));
+  });
+
+  it('shows Keep as My Bookmark on agent bookmark rows in a missing file', () => {
+    assert.ok(rowMenuEntries(TREE_ITEM_CONTEXT.missingAgentBookmark).some((item) => item.command === COMMANDS.keepAgentBookmark));
+  });
+
+  it('puts Keep as My Bookmark in the edit group on agent bookmark rows', () => {
+    const keep = rowMenuEntries(TREE_ITEM_CONTEXT.agentBookmark).filter((item) => item.command === COMMANDS.keepAgentBookmark);
+    assert.deepEqual(keep.map((item) => item.group), ['1_edit@3']);
+  });
+
+  it('puts Keep as My Bookmark after Relocate and Remove on missing agent bookmark rows', () => {
+    const entries = rowMenuEntries(TREE_ITEM_CONTEXT.missingAgentBookmark);
+    const keep = entries.filter((item) => item.command === COMMANDS.keepAgentBookmark);
+    assert.deepEqual(keep.map((item) => item.group), ['2_agent@1']);
+    const groups = entries.filter((item) => item.group?.startsWith('1_fix')).map((item) => item.group);
+    assert.deepEqual(groups.sort(), ['1_fix@1', '1_fix@2']);
+  });
+
+  it("doesn't show Keep as My Bookmark on the user's bookmark rows", () => {
+    for (const context of [TREE_ITEM_CONTEXT.bookmark, TREE_ITEM_CONTEXT.missingBookmark]) {
+      assert.ok(!rowMenuEntries(context).some((item) => item.command === COMMANDS.keepAgentBookmark), context);
+    }
+  });
+
+  it('shows Clear Agent Bookmarks on open project rows', () => {
+    assert.ok(rowMenuEntries(TREE_ITEM_CONTEXT.project).some((item) => item.command === COMMANDS.clearAgentBookmarks));
+  });
+
+  it('shows Clear Agent Bookmarks on other project rows', () => {
+    assert.ok(rowMenuEntries(TREE_ITEM_CONTEXT.otherProject).some((item) => item.command === COMMANDS.clearAgentBookmarks));
+  });
+
+  it("doesn't show Clear Agent Bookmarks on file or bookmark rows", () => {
+    const rows = [TREE_ITEM_CONTEXT.file, TREE_ITEM_CONTEXT.missingFile, TREE_ITEM_CONTEXT.bookmark, TREE_ITEM_CONTEXT.agentBookmark];
+    for (const context of rows) {
+      assert.ok(!rowMenuEntries(context).some((item) => item.command === COMMANDS.clearAgentBookmarks), context);
+    }
+  });
+
+  it('shows every bookmark row entry on agent bookmark rows too', () => {
+    const onAgentRows = rowMenuEntries(TREE_ITEM_CONTEXT.agentBookmark).map(entryName);
+    for (const name of rowMenuEntries(TREE_ITEM_CONTEXT.bookmark).map(entryName)) {
+      assert.ok(onAgentRows.includes(name), `missing on agent rows: ${name}`);
+    }
+  });
+
+  it('shows every missing bookmark row entry on missing agent bookmark rows too', () => {
+    const onAgentRows = rowMenuEntries(TREE_ITEM_CONTEXT.missingAgentBookmark).map(entryName);
+    for (const name of rowMenuEntries(TREE_ITEM_CONTEXT.missingBookmark).map(entryName)) {
+      assert.ok(onAgentRows.includes(name), `missing on missing agent rows: ${name}`);
+    }
+  });
+
+  it('shows Keep as My Bookmark in the Command Palette only when an editor is open', () => {
+    const entries = (contributes.menus['commandPalette'] ?? []).filter((item) => item.command === COMMANDS.keepAgentBookmark);
+    assert.deepEqual(entries.map((item) => item.when), ['editorIsOpen']);
   });
 });

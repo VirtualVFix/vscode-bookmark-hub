@@ -8,20 +8,28 @@ All notable changes to Bookmark Hub are listed here, newest first.
 
 ## Links
 - [Bookmark Hub repository](https://github.com/VirtualVFix/vscode-bookmark-hub)
-- [Bookmarks, the extension Bookmark Hub replaces](https://github.com/alefragnani/vscode-bookmarks)
 
 ## Unreleased
-- README: a table of contents.
-- README: why `Cmd+Alt+K` (`Ctrl+Alt+K`) can insert a Claude Code mention instead of toggling a bookmark, and the `keybindings.json` line that takes the key back.
+- Added short entries in the storage file. An agent can append `{ "path": "src/main.ts", "line": 41, "label": "Retry here", "source": "agent" }`. When the file loads, Bookmark Hub resolves a relative path against `project.root`, makes a deterministic id, reads the line text from the file, sets the column to 0 and the creation time to the load time, then writes the file back once in full form. The Output channel logs `Completed <n> short entries in <file>.`
+- Changed how an unreadable storage file is handled. A file that fails to read or parse is read again after 100, 250 and 500 ms before it is copied to `<file>.bak`, so a file that another program is still writing is not taken for a broken one.
+- Added the optional `source` field. `"agent"` marks a bookmark an agent made. It is kept through edits, merges, file renames, Relocate Project and storage mode switches.
+- Added agent bookmarks in the editor and the side bar. The gutter icon is the ribbon with a sparkle cut into its corner. Side bar rows and List quick picks show the `sparkle` icon, tinted for a named color. A row's tooltip says "Added by an agent", and the side bar search finds agent bookmarks by `agent`.
+- Added Clear Agent Bookmarks. From the palette it removes the agent bookmarks of the open projects, from a project row those of that project. It asks first according to `bookmarkHub.confirmClear`, and your own bookmarks stay.
+- Added Keep as My Bookmark. From a side bar row, or from the palette for the cursor lines, it takes the agent mark off a bookmark and keeps its label, color and line.
+- Rewrote `docs/agents-bookmark-hub.md` with four scenarios first (bookmarks first, a working list, a review hand-over, other projects), then the rules with the short form and `source`, the settings, an example and a checklist.
+- Changed Import to describe the file it reads. The command is now "Import from .vscode/bookmarks.json", the welcome text reads "This folder has bookmarks in .vscode/bookmarks.json.", and the README has one Import section in place of the migration guide.
+- README: a Contents list, a section on agent bookmarks, a For AI agents section with the four scenarios, and a More extensions table.
+- README: why `Cmd+Alt+K` (`Ctrl+Alt+K`) can run another extension's command instead of toggling a bookmark, and the `keybindings.json` line that takes the key back.
+- README: an "AI agents: supported" badge that links to the agents guide. The Project files list under the badges is gone, since the badges link to the changelog, the license and the guide.
 
 ## 0.1.0
-- First release. Replaces the Bookmarks extension (`alefragnani.bookmarks`).
+- First release.
 - Added two storage modes, set with `bookmarkHub.storage.mode`. `project` (default) writes `.vscode/bookmark-hub.json` in each project. `folder` writes one `<name>-<hash>.json` file per project into the folder from `bookmarkHub.storage.folder`. An empty folder setting uses the `projects` folder in the extension's global storage, and `~` expands to the home folder.
 - Added one file format for both modes: `version`, `project` and `bookmarks`, 2-space JSON, bookmarks sorted by path, line and column. Paths are absolute, so a window can open a bookmark of any project. `label` and `color` are left out when unset.
 - Added safe writes. A file is written to a temp file and renamed over the target. Writes wait 500 ms after the last change. When the file changed on disk, it is read again and merged by bookmark id first, so two windows don't overwrite each other's edits.
 - Added watching of the storage files. A change from another window, a `git pull` or an agent is loaded without a reload.
 - Added the question "Move bookmarks to the new location?" with Move and Keep Both when `storage.mode` or `storage.folder` changes.
-- Added Import from Bookmarks Extension. It reads `.vscode/bookmarks.json` of each open folder, in all three formats the Bookmarks extension wrote, with `$ROOTPATH$`, `../` and absolute paths. A welcome view offers it when the file exists.
+- Added Import from `.vscode/bookmarks.json`. It reads the `.vscode/bookmarks.json` file of each open folder, in its three shapes, with `$ROOTPATH$`, `../` and absolute paths. A welcome view offers it when the file exists.
 - Added Relocate Project, from the palette and from a project row in the side bar, for a project folder that moved or was renamed.
 - Added rename handling. A file or folder renamed or moved in VS Code takes its bookmarks along, also into another open project. A project folder that moved in `project` mode gets its paths rewritten when it loads.
 - Added a safety net for storage files. A file that can't be read is copied to `<file>.bak` and the project starts empty. A file with a newer `version` is read but never written. Both are logged.

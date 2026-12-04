@@ -16,8 +16,8 @@ export const VIEW_ID = 'bookmarkHub.bookmarks';
 /** File name of a project's storage file in `project` mode, inside `<project>/.vscode/`. */
 export const PROJECT_STORAGE_FILE = 'bookmark-hub.json';
 
-/** File name of the reference extension's storage file, inside `<project>/.vscode/`. Import reads it. */
-export const REFERENCE_STORAGE_FILE = 'bookmarks.json';
+/** File name of the file import reads, inside `<project>/.vscode/`. */
+export const BOOKMARKS_JSON_FILE = 'bookmarks.json';
 
 /** Storage writes wait this long after the last change, since typing keeps moving bookmarks. */
 export const WRITE_DEBOUNCE_MS = 500;
@@ -65,14 +65,17 @@ export const COMMANDS = {
   sideBarOpenInNewWindow: 'bookmarkHub.sideBar.openInNewWindow',
   sideBarRelocateFile: 'bookmarkHub.sideBar.relocateFile',
   sideBarRemoveMissing: 'bookmarkHub.sideBar.removeMissing',
+  // Agent support (section E)
+  clearAgentBookmarks: 'bookmarkHub.clearAgentBookmarks',
+  keepAgentBookmark: 'bookmarkHub.keepAgentBookmark',
 } as const;
 
 /** Context keys set with `setContext`, used by `when` clauses in `package.json`. */
 export const CONTEXT_KEYS = {
   /** Editor (B): 1-based line numbers of the active editor's bookmarks, for `editorLineNumber in ...`. */
   linesWithBookmarks: 'bookmarkHub.linesWithBookmarks',
-  /** Storage (A): true when an open folder has the reference's `.vscode/bookmarks.json`. */
-  referenceFileFound: 'bookmarkHub.referenceFileFound',
+  /** Storage (A): true when an open folder has a `.vscode/bookmarks.json` file. */
+  bookmarksJsonFound: 'bookmarkHub.bookmarksJsonFound',
   /** Side bar (C): the tree has a search filter. */
   sideBarFiltered: 'bookmarkHub.sideBar.filtered',
   /** Side bar (C): the tree shows bookmarks without the file level. */
@@ -91,6 +94,9 @@ export const TREE_ITEM_CONTEXT = {
   missingFile: 'bookmarkHub.missingFile',
   bookmark: 'bookmarkHub.bookmark',
   missingBookmark: 'bookmarkHub.missingBookmark',
+  /** A bookmark with `source: "agent"`, in a file that exists and in a missing one. */
+  agentBookmark: 'bookmarkHub.agentBookmark',
+  missingAgentBookmark: 'bookmarkHub.missingAgentBookmark',
 } as const;
 
 /** Theme colors contributed in `package.json`. */
@@ -101,7 +107,7 @@ export const THEME_COLORS = {
   labelForeground: 'bookmarkHub.labelForeground',
 } as const;
 
-/** `globalState` keys. Side bar view choices apply to every window, like the reference's. */
+/** `globalState` keys. Side bar view choices apply to every window. */
 export const STATE_KEYS = {
   viewAsList: 'bookmarkHub.sideBar.viewAsList',
   hidePosition: 'bookmarkHub.sideBar.hidePosition',

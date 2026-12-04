@@ -1,17 +1,17 @@
-// Reads the reference extension's `.vscode/bookmarks.json` and plans an import.
+// Reads the `.vscode/bookmarks.json` file format and plans an import.
 import * as nodePath from 'node:path';
 import { errorMessage } from './messages';
 
-/** A bookmark read from the reference's file, with an absolute path. */
-export interface ReferenceBookmark {
+/** A bookmark read from a `bookmarks.json` file, with an absolute path. */
+export interface JsonBookmark {
   readonly path: string;
   readonly line: number;
   readonly column: number;
   readonly label?: string;
 }
 
-/** What `parseReferenceFile` returns: the bookmarks, or why the file can't be read. */
-export type ReferenceParse = { readonly ok: true; readonly bookmarks: readonly ReferenceBookmark[] } | { readonly ok: false; readonly error: string };
+/** What `parseBookmarksJson` returns: the bookmarks, or why the file can't be read. */
+export type JsonParse = { readonly ok: true; readonly bookmarks: readonly JsonBookmark[] } | { readonly ok: false; readonly error: string };
 
 const ROOT_PATH_TOKEN = '$ROOTPATH$';
 const UNTITLED = /^Untitled-\d+$/;
@@ -39,18 +39,18 @@ function resolveEntryPath(raw: string, folderRoot: string, sep: string): string 
   if (raw.startsWith(ROOT_PATH_TOKEN)) {
     relative = raw.slice(ROOT_PATH_TOKEN.length).replace(/^[\\/]/, '');
   }
-  // On posix a backslash is a file name character, but the reference writes them on Windows, so they are separators here too.
+  // On posix a backslash is a file name character, but files written on Windows have them, so they are separators here too.
   const converted = sep === '\\' ? relative : relative.replace(/\\/g, '/');
   return pathModule.resolve(folderRoot, converted);
 }
 
 /**
- * Reads the reference's file of the folder `folderRoot`. Shapes: `{ files: [{ path, bookmarks }] }`, a top-level array of `{ path, bookmarks }`,
+ * Reads the `bookmarks.json` file of the folder `folderRoot`. Shapes: `{ files: [{ path, bookmarks }] }`, a top-level array of `{ path, bookmarks }`,
  * and `{ bookmarks: [{ path, bookmarks }] }`. Paths: relative to the folder (with `../`), with a `$ROOTPATH$` prefix (plus an optional
  * `/` or `\`), or absolute. Backslashes become `sep`. Results are absolute and normalized. Empty labels become undefined.
  * Entries with a non-string path, `Untitled-N` paths, or bookmarks without a non-negative integer line are skipped. A missing column is 0.
  */
-export function parseReferenceFile(text: string, folderRoot: string, sep: string = nodePath.sep): ReferenceParse {
+export function parseBookmarksJson(text: string, folderRoot: string, sep: string = nodePath.sep): JsonParse {
   let data: unknown;
   try {
     data = JSON.parse(text);
@@ -61,7 +61,7 @@ export function parseReferenceFile(text: string, folderRoot: string, sep: string
   if (entries === undefined) {
     return { ok: false, error: 'No list of files found.' };
   }
-  const bookmarks: ReferenceBookmark[] = [];
+  const bookmarks: JsonBookmark[] = [];
   for (const entry of entries) {
     if (!isRecord(entry) || typeof entry['path'] !== 'string' || UNTITLED.test(entry['path']) || !Array.isArray(entry['bookmarks'])) {
       continue;
@@ -88,11 +88,11 @@ export function parseReferenceFile(text: string, folderRoot: string, sep: string
 
 /** Splits bookmarks into new ones and skipped ones: skipped when `exists(path, line)` or an earlier entry of the same batch has the same path and line. */
 export function planImport(
-  bookmarks: readonly ReferenceBookmark[],
+  bookmarks: readonly JsonBookmark[],
   exists: (path: string, line: number) => boolean,
-): { toAdd: ReferenceBookmark[]; skipped: number } {
+): { toAdd: JsonBookmark[]; skipped: number } {
   const seen = new Set<string>();
-  const toAdd: ReferenceBookmark[] = [];
+  const toAdd: JsonBookmark[] = [];
   let skipped = 0;
   for (const bookmark of bookmarks) {
     const key = `${bookmark.line}:${bookmark.path}`;

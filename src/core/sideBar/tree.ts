@@ -240,7 +240,8 @@ function sameBookmark(a: Bookmark, b: Bookmark): boolean {
     a.label === b.label &&
     a.color === b.color &&
     a.lineText === b.lineText &&
-    a.created === b.created
+    a.created === b.created &&
+    a.source === b.source
   );
 }
 

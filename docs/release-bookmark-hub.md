@@ -32,7 +32,7 @@ Every change that users notice gets a line under `## Unreleased` in `CHANGELOG.m
 - It renames the heading to `## <version>` and writes the notes to the file you name.
 - It stops with an error when there is no Unreleased heading, when the section is empty, or when a `## <version>` heading exists already.
 
-The first release has all of its lines under `## Unreleased` already. Keep the line "First release. Replaces the Bookmarks extension (`alefragnani.bookmarks`)." in it.
+The first release has all of its lines under `## Unreleased` already. Keep the line "First release." in it.
 
 ## Cutting a release
 1. Check that CI is green on `main` and that `## Unreleased` lists everything in the release.

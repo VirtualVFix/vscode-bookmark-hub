@@ -1,6 +1,7 @@
 // Texts of side bar rows, the view message and the Clear question. No `vscode`, so they are unit-tested.
 import * as nodePath from 'node:path';
-import type { Bookmark } from '../../model';
+import { isAgentBookmark, type Bookmark } from '../../model';
+import { AGENT_ARIA_PART, AGENT_TOOLTIP_LINE } from '../agent/text';
 import { isSameOrInside } from '../paths';
 import type { GroupKind } from './nodes';
 
@@ -51,11 +52,17 @@ export function bookmarkDescription(bookmark: Bookmark, options: { readonly view
   return position === '' ? name : `${name} ${position}`;
 }
 
-/** Tooltip of a bookmark row: the label when there is one, then `path:line:column`, then the line text when it isn't empty. One per line. */
+/**
+ * Tooltip of a bookmark row: the label when there is one, the agent line for an agent bookmark, then `path:line:column`,
+ * then the line text when it isn't empty. One per line.
+ */
 export function bookmarkTooltip(bookmark: Bookmark): string {
   const lines: string[] = [];
   if (bookmark.label !== undefined && bookmark.label !== '') {
     lines.push(bookmark.label);
+  }
+  if (isAgentBookmark(bookmark)) {
+    lines.push(AGENT_TOOLTIP_LINE);
   }
   lines.push(`${bookmark.path}:${positionText(bookmark)}`);
   if (bookmark.lineText !== '') {
@@ -66,10 +73,14 @@ export function bookmarkTooltip(bookmark: Bookmark): string {
 
 /**
  * What a screen reader says for a bookmark row, like `Parse config, line 12, column 5, main.ts`. Without it VS Code
- * reads the tooltip, full path and all. `missing` adds that the file is not found, which the row shows only by color.
+ * reads the tooltip, full path and all. An agent bookmark says so after the file name. `missing` adds that the file
+ * is not found, which the row shows only by color.
  */
 export function bookmarkAriaLabel(bookmark: Bookmark, missing: boolean): string {
   const parts = [bookmarkRowLabel(bookmark), `line ${bookmark.line + 1}`, `column ${bookmark.column + 1}`, nodePath.basename(bookmark.path)];
+  if (isAgentBookmark(bookmark)) {
+    parts.push(AGENT_ARIA_PART);
+  }
   if (missing) {
     parts.push('file not found');
   }

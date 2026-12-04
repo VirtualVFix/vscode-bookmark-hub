@@ -1,4 +1,4 @@
-// Import from Bookmarks Extension end to end: alpha's reference `.vscode/bookmarks.json`, with `../beta` and
+// Import from .vscode/bookmarks.json end to end: alpha's `.vscode/bookmarks.json`, with `../beta` and
 // `../outside` paths, lands in the storage files with absolute paths and shows in the side bar.
 import * as assert from 'node:assert/strict';
 import { isAbsolute, join } from 'node:path';
@@ -8,7 +8,7 @@ import { captureInfo, projectStorageFile, readStorageFile } from '../storage/hel
 import { labelText } from '../sideBar/helpers';
 import { bookmarkRows, rowsWhen, useE2eEnv } from './helpers';
 
-describe('e2e: import from the Bookmarks extension', () => {
+describe('e2e: import from .vscode/bookmarks.json', () => {
   const env = useE2eEnv();
 
   /** Runs the import with its message captured. */

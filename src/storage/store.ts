@@ -22,11 +22,17 @@ import { applyWorkspaceFolders, workspaceProjects } from './workspaceFolders';
  */
 const WATCHER_RECHECK_DELAY_MS = 1000;
 
-/** The patch applied to a bookmark. A key set to `undefined` counts as omitted: it must not blank the field. */
+/** The patch applied to a bookmark. A key set to `undefined` counts as omitted: it must not blank the field. `source: 'user'` removes the agent mark. */
 function applyPatch(bookmark: Bookmark, patch: BookmarkPatch): Bookmark {
-  const { label, ...rest } = patch;
+  const { label, source, ...rest } = patch;
   const defined = Object.fromEntries(Object.entries(rest).filter(([, value]) => value !== undefined));
-  const next: Bookmark = { ...bookmark, ...defined };
+  let next: Bookmark = { ...bookmark, ...defined };
+  if (source === 'agent') {
+    next = { ...next, source };
+  } else if (source === 'user') {
+    const { source: _mark, ...own } = next;
+    next = own;
+  }
   if (label === undefined) {
     return next;
   }

@@ -110,8 +110,14 @@ export class FakeBookmarkStore implements BookmarkStore {
       if (!old) {
         continue;
       }
-      const { label, ...rest } = patch;
+      const { label, source, ...rest } = patch;
       let next: Bookmark = { ...old, ...rest };
+      if (source === 'agent') {
+        next = { ...next, source };
+      } else if (source === 'user') {
+        const { source: _mark, ...own } = next;
+        next = own;
+      }
       if (label !== undefined) {
         const { label: _old, ...unlabeled } = next;
         next = label ? { ...unlabeled, label } : unlabeled;

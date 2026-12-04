@@ -20,6 +20,9 @@ export interface ProjectInfo {
   readonly root: string;
 }
 
+/** Who made a bookmark, when it wasn't the user in VS Code. `agent`: a coding agent wrote it into the storage file. */
+export type BookmarkSource = 'agent';
+
 /** A bookmark in memory. */
 export interface Bookmark {
   /** 8 lowercase hex characters, unique within its project's storage file. Not unique across projects. */
@@ -39,6 +42,8 @@ export interface Bookmark {
   readonly lineText: string;
   /** When the bookmark was created: ISO 8601 in UTC, like `2026-11-29T12:00:00Z`. */
   readonly created: string;
+  /** `agent` for a bookmark a coding agent wrote into the storage file. Undefined for the user's own, which every bookmark set in VS Code is. */
+  readonly source?: BookmarkSource;
 }
 
 /** Identifies one bookmark. Ids are unique only within a project, so the project root is part of the key. */
@@ -70,6 +75,8 @@ export interface BookmarkPatch {
   readonly label?: string;
   readonly color?: BookmarkColor;
   readonly lineText?: string;
+  /** `user` removes the mark, so an agent bookmark becomes the user's own (Keep as My Bookmark). */
+  readonly source?: BookmarkSource | 'user';
 }
 
 /** One project's bookmarks. */
@@ -99,12 +106,14 @@ export interface StoredBookmark {
   readonly color?: BookmarkColor;
   readonly lineText: string;
   readonly created: string;
+  /** Omitted for the user's own bookmarks. */
+  readonly source?: BookmarkSource;
 }
 
 /** The current storage file format version. */
 export const STORAGE_FILE_VERSION = 1;
 
-/** Values of `bookmarkHub.label.suggestion`, same as the reference's. */
+/** Values of `bookmarkHub.label.suggestion`. */
 export type LabelSuggestion = 'dontUse' | 'useWhenSelected' | 'suggestWhenSelected' | 'suggestWhenSelectedOrLineWhenNoSelected';
 /** Values of `bookmarkHub.multicursor.toggleMode`. */
 export type MulticursorToggleMode = 'allLinesAtOnce' | 'eachLineIndependently';
@@ -177,6 +186,11 @@ export const DEFAULT_SETTINGS: Settings = {
 /** Whether `value` is one of `BOOKMARK_COLORS`. */
 export function isBookmarkColor(value: unknown): value is BookmarkColor {
   return typeof value === 'string' && (BOOKMARK_COLORS as readonly string[]).includes(value);
+}
+
+/** Whether a coding agent made the bookmark (`source: "agent"`). */
+export function isAgentBookmark(bookmark: Pick<Bookmark, 'source'>): boolean {
+  return bookmark.source === 'agent';
 }
 
 /** The key of a bookmark. */
