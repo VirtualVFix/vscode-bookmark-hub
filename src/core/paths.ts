@@ -15,5 +15,11 @@ export function rebase(path: string, oldRoot: string, newRoot: string, separator
   if (!isSameOrInside(path, oldRoot, separator)) {
     return undefined;
   }
-  return newRoot + path.slice(oldRoot.length);
+  const prefix = oldRoot.endsWith(separator) ? oldRoot : oldRoot + separator;
+  // The root itself has no rest. Else the rest has no leading separator, so exactly one goes between the roots, also for `/` and `C:\`.
+  const rest = path === oldRoot ? '' : path.slice(prefix.length);
+  if (rest === '') {
+    return newRoot;
+  }
+  return (newRoot.endsWith(separator) ? newRoot : newRoot + separator) + rest;
 }

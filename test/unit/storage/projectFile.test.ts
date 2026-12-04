@@ -454,7 +454,7 @@ describe('storage ProjectFile: save', () => {
     const { fs, file } = setup();
     await file.load();
     await file.save([A]);
-    assert.deepEqual(fs.callsOf('writeText', 'rename'), [
+    assert.deepEqual(fs.callsOf('writeText', 'rename').map(({ op, path, to }) => (to === undefined ? { op, path } : { op, path, to })), [
       { op: 'writeText', path: TEMP },
       { op: 'rename', path: TEMP, to: FILE },
     ]);

@@ -2,7 +2,7 @@
 import { mergeById, sameBookmarkSets } from '../core/storage/merge';
 import type { ProjectInfo } from '../model';
 import { nextVersion, type ProjectState } from './projectState';
-import { noop, type StoreCore } from './storeCore';
+import { noop, storageFilePath, type StoreCore } from './storeCore';
 
 /**
  * A project is never both open and other. If `state`'s root is still an other project, its memory (unsaved edits included) moves into
@@ -15,7 +15,8 @@ function absorbOtherProject(core: StoreCore, state: ProjectState): boolean {
   if (!other || other === state) {
     return false;
   }
-  const carried = mergeById(other.file.synced, other.list(), state.list());
+  // Without the entries its file holds for bookmarks that moved away: its memory lacks them, so they would count as removed.
+  const carried = mergeById(other.syncedBookmarks(), other.list(), state.list());
   if (!sameBookmarkSets(carried, state.list())) {
     state.replaceAll(carried);
     core.markDirty(state);
@@ -28,6 +29,8 @@ function absorbOtherProject(core: StoreCore, state: ProjectState): boolean {
 /**
  * Brings the open projects in line with `wanted`, the workspace folders as projects: new ones are read, removed ones are dropped (or kept as other projects in
  * `folder` mode), the order follows the folders and a renamed folder gives its project the new name. Fires one change when anything differs.
+ * A removed project with edits its file doesn't have yet is never dropped: in `folder` mode it is an other project, else it is parked
+ * (kept, out of sight) until a save works. A folder added again takes its parked project back, edits included.
  */
 export async function applyWorkspaceFolders(core: StoreCore, wanted: readonly ProjectInfo[]): Promise<void> {
   // A first load of the other projects that is still running must not also pick up a folder that is added now.
@@ -47,9 +50,17 @@ export async function applyWorkspaceFolders(core: StoreCore, wanted: readonly Pr
   await Promise.all(removed.map((state) => core.flushState(state)));
   const fresh = new Map<string, ProjectState>();
   for (const project of added) {
-    const state = core.newState(project, true, core.mode, core.folder);
+    const parked = core.takeParked(project.root, storageFilePath(core.mode, core.folder, project.root));
+    const state = parked ?? core.newState(project, true, core.mode, core.folder);
     fresh.set(project.root, state);
-    await core.enqueue(state, () => core.readInto(state));
+    if (parked) {
+      // Its memory has edits the file doesn't, so the file is merged into it (and read again), not read over it.
+      parked.open = true;
+      await core.enqueue(parked, () => core.reloadInto(parked));
+      core.markDirty(parked);
+    } else {
+      await core.enqueue(state, () => core.readInto(state));
+    }
   }
   core.open = wanted.map((project) => current.get(project.root) ?? fresh.get(project.root)).filter((state): state is ProjectState => state !== undefined);
   core.membership = nextVersion();
@@ -71,6 +82,8 @@ export async function applyWorkspaceFolders(core: StoreCore, wanted: readonly Pr
     if (core.mode === 'folder' && core.others) {
       state.open = false;
       core.others.set(state.root, state);
+    } else if (state.dirty) {
+      core.park(state);
     } else {
       core.retire(state);
     }

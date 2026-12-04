@@ -8,7 +8,7 @@ import type { Bookmark, BookmarkKey, BookmarkPatch, NewBookmark, ProjectBookmark
 import { affectsSettings } from '../shared/settings';
 import { applySettings } from './locationSwitch';
 import { applyWorkspaceFolders } from './folderChange';
-import { handleOtherFileEvent, otherFileNames, startLoadingOthers } from './otherProjects';
+import { announceForeignFiles, handleOtherFileEvent, otherFileNames, startLoadingOthers } from './otherProjects';
 import { byPosition, type ProjectState } from './projectState';
 import { relocateBookmarks, type RelocateOutcome } from './relocate';
 import { reloadAll } from './reload';
@@ -127,7 +127,12 @@ export class FileBookmarkStore extends StoreCore implements BookmarkStore {
     if (this.mode !== 'folder') {
       return false;
     }
-    return (await otherFileNames(this)).length > 0;
+    const names = await otherFileNames(this);
+    if (!this.others) {
+      // What the side bar is told now: a later watcher event fires a change only when this set differs.
+      this.foreignNames = new Set(names);
+    }
+    return names.length > 0;
   }
 
   async loadOtherProjects(): Promise<readonly ProjectBookmarks[]> {
@@ -149,7 +154,7 @@ export class FileBookmarkStore extends StoreCore implements BookmarkStore {
         continue;
       }
       const bookmark: Bookmark = {
-        id: newBookmarkId((id) => state.has(id)),
+        id: newBookmarkId((id) => state.idTaken(id)),
         projectRoot: state.root,
         path: input.path,
         line: input.line,
@@ -219,8 +224,8 @@ export class FileBookmarkStore extends StoreCore implements BookmarkStore {
     return reloadAll(this);
   }
 
-  async flush(): Promise<void> {
-    await Promise.all(this.allStates().map((state) => this.flushState(state)));
+  flush(): Promise<void> {
+    return this.flushEverything();
   }
 
   /** The projects Relocate Project can move: open projects with a file, and in `folder` mode every other project of the folder. */
@@ -380,9 +385,14 @@ export class FileBookmarkStore extends StoreCore implements BookmarkStore {
   /** Reloads the loaded other projects (a gone file empties its project), then reads the files of the folder that aren't loaded yet. */
   private async recheckOthers(): Promise<void> {
     await this.othersLoading?.catch(noop);
-    // Looked at now, not when the watchers were made: nothing to check when other projects were never loaded.
+    // Looked at now, not when the watchers were made.
     const others = this.others;
-    if (this.disposed || !others || this.mode !== 'folder') {
+    if (this.disposed || this.mode !== 'folder') {
+      return;
+    }
+    if (!others) {
+      // Never loaded: only the names of the files are looked at.
+      await announceForeignFiles(this);
       return;
     }
     const loaded = [...others.values()];

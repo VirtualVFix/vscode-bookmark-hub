@@ -8,7 +8,7 @@ import type { ProjectInfo } from '../model';
 import type { FileBookmarkStore } from './store';
 import type { StorageUi } from './ui';
 
-/** What the relocate command returns when it moved something. */
+/** What the relocate command returns when it moved something and finished. */
 export interface RelocateResult {
   readonly moved: number;
 }
@@ -20,7 +20,10 @@ export interface RelocateDeps {
   readonly log: Log;
 }
 
-/** Picks the project (unless `arg` is a project row) and its new root, then moves the bookmarks. Undefined when nothing moved. */
+/**
+ * Picks the project (unless `arg` is a project row) and its new root, then moves the bookmarks. Undefined when nothing moved or the move
+ * isn't finished.
+ */
 export async function relocateProject(deps: RelocateDeps, arg?: unknown): Promise<RelocateResult | undefined> {
   const { store, ui, log } = deps;
   await store.ready;
@@ -58,6 +61,17 @@ export async function relocateProject(deps: RelocateDeps, arg?: unknown): Promis
       return undefined;
     }
     const { moved, targetName } = outcome;
+    if (outcome.incomplete) {
+      ui.warn(
+        `The move of ${project.name} is not finished: the latest edits could not be written to ${targetName}. The bookmarks are still in ${project.name}. Run Relocate Project again.`,
+      );
+      return undefined;
+    }
+    if (moved === 0) {
+      // The store found both folders to be the same storage file under two names.
+      ui.info(`${project.name} is already at that folder. Nothing moved.`);
+      return undefined;
+    }
     ui.info(`Moved ${plural(moved, 'bookmark')} to ${targetName}.`);
     return { moved };
   } catch (error) {

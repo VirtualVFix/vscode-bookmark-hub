@@ -30,8 +30,12 @@ export const activateStorage: ActivateStorage = (context, outputLog) => {
   });
   context.subscriptions.push(
     store,
-    registerImportCommand({ store, fs, ui, log }),
+    registerImportCommand({ store, fs, ui, log, isTrusted: () => workspace.isTrusted }),
     registerRelocateCommand({ store, ui, log }),
+    // Saves refused in Restricted Mode (a storage folder outside the project) go through now.
+    workspace.onDidGrantWorkspaceTrust(() => {
+      store.flush().catch((error: unknown) => store.logError('Could not save after the workspace was trusted', error));
+    }),
   );
   const testHooks: StorageTestHooks = {
     ui,

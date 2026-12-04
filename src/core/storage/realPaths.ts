@@ -1,6 +1,7 @@
 // Paths compared by what is on disk, not by spelling: a link, a case-only difference or a trailing detail can give one file two names.
 import * as nodePath from 'node:path';
 import { isSameOrInside } from '../paths';
+import { BoundaryError } from './errors';
 import type { StorageFileSystem } from './fileSystem';
 
 /** The path module that matches a separator, so Windows paths work in tests on any platform. */
@@ -47,4 +48,55 @@ export async function sameStorageFile(fs: StorageFileSystem, a: string, b: strin
 export async function isInsideReal(fs: StorageFileSystem, path: string, root: string, sep: string = nodePath.sep): Promise<boolean> {
   const [realPath, realRoot] = await Promise.all([resolveReal(fs, path, sep), resolveReal(fs, root, sep)]);
   return isSameOrInside(realPath, realRoot, sep);
+}
+
+/** Whether `path` is inside one of `roots` once links are resolved on both. */
+export async function isInsideAnyReal(fs: StorageFileSystem, path: string, roots: readonly string[], sep: string = nodePath.sep): Promise<boolean> {
+  for (const root of roots) {
+    if (await isInsideReal(fs, path, root, sep)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * `fs` with a check in front of every change: while `boundary()` returns a folder, a write, rename, delete, copy or folder creation
+ * whose target (the destination, for a rename or a copy) resolves outside it throws `BoundaryError` before anything is touched.
+ * Reads pass through. One place for the rule, so no call site can forget it.
+ */
+export function guardWrites(fs: StorageFileSystem, boundary: () => string | undefined, sep: string = nodePath.sep): StorageFileSystem {
+  const allow = async (target: string): Promise<void> => {
+    const root = boundary();
+    if (root !== undefined && !(await isInsideReal(fs, target, root, sep))) {
+      throw new BoundaryError(`${target} is outside ${root} once links are resolved, so it is not written.`);
+    }
+  };
+  return {
+    stat: (path) => fs.stat(path),
+    readText: (path) => fs.readText(path),
+    listFiles: (path) => fs.listFiles(path),
+    realPath: (path) => fs.realPath(path),
+    fileId: (path) => fs.fileId(path),
+    async writeText(path, text) {
+      await allow(path);
+      return fs.writeText(path, text);
+    },
+    async rename(from, to) {
+      await allow(to);
+      return fs.rename(from, to);
+    },
+    async delete(path) {
+      await allow(path);
+      return fs.delete(path);
+    },
+    async copy(from, to) {
+      await allow(to);
+      return fs.copy(from, to);
+    },
+    async createDirectory(path) {
+      await allow(path);
+      return fs.createDirectory(path);
+    },
+  };
 }
