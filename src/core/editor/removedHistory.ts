@@ -39,12 +39,14 @@ export class RemovedHistory<T extends { id: string; line: number; lineText: stri
    * Adds removed bookmarks, with `line` as it was before the edit. `spans` are the edit's changes: each entry's line is
    * carried through them, so it lands on the place the edit removed it from.
    */
-  record(items: readonly T[], spans: readonly Span[] = []): void {
+  // TODO(bh-aed): stub, `_stateBefore` is the `textStateOf` the document had before the removing event.
+  record(items: readonly T[], spans: readonly Span[] = [], _stateBefore?: string): void {
     this.add(items.map((item) => carried(item, spans)));
   }
 
   /** Adds bookmarks a rewrite of the text removed, at the line they had in the old text. Later edits don't move them. */
-  recordLoose(items: readonly T[]): void {
+  // TODO(bh-aed): stub, `_stateBefore` as in `record`.
+  recordLoose(items: readonly T[], _stateBefore?: string): void {
     this.add(items.map((item) => ({ item, offset: 0, loose: true })));
   }
 

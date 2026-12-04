@@ -123,6 +123,22 @@ export function isBookmarkTarget(arg: unknown): arg is BookmarkTarget {
   return isRecord(bookmark) && typeof bookmark['id'] === 'string' && typeof bookmark['projectRoot'] === 'string';
 }
 
+/** A command argument that names a bookmark by its key only, like a row that may be a moment old. */
+export interface BookmarkKeyTarget {
+  readonly kind: 'bookmark';
+  readonly bookmark: BookmarkKey;
+}
+
+/** Whether a command argument names a bookmark by its key. A full bookmark row passes too. */
+// TODO(bh-aed): stub. Checks what `isBookmarkTarget` checked before.
+export function isBookmarkKeyTarget(arg: unknown): arg is BookmarkKeyTarget {
+  if (!isRecord(arg) || arg['kind'] !== 'bookmark') {
+    return false;
+  }
+  const bookmark = arg['bookmark'];
+  return isRecord(bookmark) && typeof bookmark['id'] === 'string' && typeof bookmark['projectRoot'] === 'string';
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }

@@ -31,6 +31,16 @@ export interface ReorderInput {
   readonly writesText: boolean;
 }
 
+/**
+ * Counters a test can pass to `followReorderedText` to see how much work one event took.
+ * `visits`: texts taken from a walk's queue in the text graph. `retained`: entries held in caches for the event.
+ */
+// TODO(bh-aed): stub. Counts what today's code does; the fix keeps both counts linear in the changed lines.
+export interface ReorderStats {
+  visits: number;
+  retained: number;
+}
+
 /** A bookmark that stayed on its line while the line took new text. */
 interface Candidate {
   readonly bookmark: TrackedBookmark;
@@ -158,6 +168,7 @@ class TextChains {
   constructor(
     index: ReadonlyMap<string, readonly number[]>,
     readonly preEventText: (line: number) => string | undefined,
+    private readonly stats?: ReorderStats,
   ) {
     const unknown: string[] = [];
     for (const [text, lines] of index) {
@@ -176,6 +187,9 @@ class TextChains {
       }
     }
     this.reachesUnknown = this.reachBackFrom(unknown);
+    if (this.stats) {
+      this.stats.retained += this.reachesUnknown.size;
+    }
   }
 
   /** Every text that leads to one of `targets` through the chain, those included. */
@@ -183,6 +197,9 @@ class TextChains {
     const reached = new Set(targets);
     const pending = [...reached];
     for (let text = pending.pop(); text !== undefined; text = pending.pop()) {
+      if (this.stats) {
+        this.stats.visits += 1;
+      }
       for (const source of this.sources.get(text) ?? []) {
         if (!reached.has(source)) {
           reached.add(source);
@@ -202,6 +219,9 @@ class TextChains {
     if (reached === undefined) {
       reached = this.reachBackFrom([landing]);
       this.closing.set(landing, reached);
+      if (this.stats) {
+        this.stats.retained += reached.size;
+      }
     }
     return reached.has(text);
   }
@@ -308,15 +328,16 @@ function placeCandidates(
 
 /**
  * Moves bookmarks that typing left on a line to the line their old text went to, for an event that reordered lines. A
- * bookmark keeps its place when no free changed line has its old text. Returns `after` when nothing moves.
+ * bookmark keeps its place when no free changed line has its old text. Returns `after` when nothing moves. `stats`, when
+ * given, adds this event's work to its counters.
  */
-export function followReorderedText(input: ReorderInput): TrackedBookmark[] {
+export function followReorderedText(input: ReorderInput, stats?: ReorderStats): TrackedBookmark[] {
   const { candidates, fixedLines } = findCandidates(input);
   if (candidates.length === 0) {
     return [...input.after];
   }
   const index = indexLines(input.newLines, input.ranges);
-  const chains = new TextChains(index, preEventTextOf(input));
+  const chains = new TextChains(index, preEventTextOf(input), stats);
   const placed = placeCandidates(candidates, fixedLines, index, (candidate, line) => closesChain(chains, candidate, line));
   const oldTexts = new Map(candidates.map((c) => [c.bookmark.id, c.oldText]));
   return input.after.map((bookmark) => {

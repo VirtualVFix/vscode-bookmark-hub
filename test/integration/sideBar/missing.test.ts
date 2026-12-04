@@ -1,6 +1,6 @@
 // Bookmarks on files that don't exist: dimmed rows with their own context values, Relocate and Remove.
 import * as assert from 'node:assert/strict';
-import { mkdir, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, rm, unlink, writeFile } from 'node:fs/promises';
 import * as nodePath from 'node:path';
 import { commands, ThemeIcon, Uri, workspace, WorkspaceEdit } from 'vscode';
 import { COMMANDS, TREE_ITEM_CONTEXT } from '../../../src/constants';
@@ -11,6 +11,7 @@ import {
   bookmarkRow,
   Cleanup,
   fileRow,
+  fixturePath,
   fixtures,
   folderRoot,
   recorder,
@@ -363,5 +364,87 @@ describe('side bar Relocate onto lines that already have a bookmark', () => {
     assert.equal(store.get(keyOf(blocked))?.path, oldPath);
     assert.equal(store.get(keyOf(taken))?.path, fixtures.relocated());
     assert.deepEqual(info.calls, [['1 bookmark was not moved: its line in the new file already has a bookmark.']]);
+  });
+});
+
+describe('side bar: a directory where a bookmarked file was (BH-12)', () => {
+  const cleanup = new Cleanup();
+  let made = 0;
+
+  afterEach(() => cleanup.run());
+
+  /** A new path in alpha's side bar folder, removed after the test with whatever is there. */
+  function scratchPath(stem: string): string {
+    made += 1;
+    const path = fixturePath('alpha', 'sideBar', `${stem}-${Date.now()}-${made}.ts`);
+    cleanup.defer(() => rm(path, { recursive: true, force: true }));
+    return path;
+  }
+
+  /** A directory at a new path, with a bookmark on that path in the store. */
+  async function bookmarkedDirectory(store: Parameters<typeof addBookmark>[0], stem: string): Promise<{ path: string; bookmark: Bookmark }> {
+    const path = scratchPath(stem);
+    await mkdir(path);
+    const bookmark = addBookmark(store, cleanup, { path, line: 1, column: 0, lineText: 'was a file' });
+    return { path, bookmark };
+  }
+
+  it('BH-12: shows the file and bookmark rows of a directory as missing, and storage keeps the bookmark', async () => {
+    const { store, hooks } = await sideBarFixture();
+    const { path, bookmark } = await bookmarkedDirectory(store, 'is-a-directory');
+    await hooks.settled();
+
+    const rows = await hooks.rows();
+    assert.equal(requireFileRow(rows, folderRoot('alpha'), path).item.contextValue, TREE_ITEM_CONTEXT.missingFile);
+    const row = requireBookmarkRow(rows, keyOf(bookmark));
+    assert.equal(row.item.contextValue, TREE_ITEM_CONTEXT.missingBookmark);
+    assert.equal(row.item.command, undefined, 'a missing bookmark row opens nothing on a click');
+    assert.deepEqual(store.get(keyOf(bookmark)), bookmark);
+  });
+
+  it('BH-12: a file replaced by a directory outside VS Code shows as missing after Refresh', async () => {
+    const { store, hooks } = await sideBarFixture();
+    const path = scratchPath('replaced');
+    await writeFile(path, 'line 0\nwas a file\n');
+    const bookmark = addBookmark(store, cleanup, { path, line: 1, column: 0, lineText: 'was a file' });
+    await hooks.settled();
+    assert.equal(requireBookmarkRow(await hooks.rows(), keyOf(bookmark)).item.contextValue, TREE_ITEM_CONTEXT.bookmark, 'precondition: the file row is normal');
+
+    await unlink(path);
+    await mkdir(path);
+    await commands.executeCommand(COMMANDS.refresh);
+    await hooks.settled();
+
+    const rows = await hooks.rows();
+    assert.equal(requireFileRow(rows, folderRoot('alpha'), path).item.contextValue, TREE_ITEM_CONTEXT.missingFile);
+    assert.equal(requireBookmarkRow(rows, keyOf(bookmark)).item.contextValue, TREE_ITEM_CONTEXT.missingBookmark);
+    assert.deepEqual(store.get(keyOf(bookmark)), bookmark);
+  });
+
+  it('BH-12: Relocate on the row of a directory moves its bookmark to the picked file', async () => {
+    const { store, hooks } = await sideBarFixture();
+    const { path, bookmark } = await bookmarkedDirectory(store, 'relocate-directory');
+    await hooks.settled();
+    stubUi(cleanup, hooks.ui, { pickFile: async () => Uri.file(fixtures.relocated()) });
+
+    const row = requireFileRow(await hooks.rows(), folderRoot('alpha'), path);
+    assert.equal(row.item.contextValue, TREE_ITEM_CONTEXT.missingFile, 'the row offers Relocate');
+    await commands.executeCommand(COMMANDS.sideBarRelocateFile, row.node);
+    await hooks.settled();
+
+    assert.equal(store.get(keyOf(bookmark))?.path, fixtures.relocated());
+  });
+
+  it('BH-12: Remove on the row of a directory removes its bookmark', async () => {
+    const { store, hooks } = await sideBarFixture();
+    const { bookmark } = await bookmarkedDirectory(store, 'remove-directory');
+    await hooks.settled();
+
+    const row = requireBookmarkRow(await hooks.rows(), keyOf(bookmark));
+    assert.equal(row.item.contextValue, TREE_ITEM_CONTEXT.missingBookmark, 'the row offers Remove');
+    await commands.executeCommand(COMMANDS.sideBarRemoveMissing, row.node);
+    await hooks.settled();
+
+    assert.equal(store.get(keyOf(bookmark)), undefined);
   });
 });

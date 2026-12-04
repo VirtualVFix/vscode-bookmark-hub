@@ -5,6 +5,7 @@ import { COMMANDS } from '../../../src/constants';
 import { fileNotFound } from '../../../src/editor/messages';
 import type { Bookmark } from '../../../src/model';
 import { addBookmarks, at, cursorOf, eventually, FILES, fixturePath, messageMark, missingPath, openFixture, projectRoot, sleep, targetOf, useEditorEnv } from './helpers';
+import { closedFileWithBookmark, NEEDLE, NEEDLE_LINE_AFTER, prependOnDisk, useScratchFiles } from './scratchFiles';
 
 describe('editor: open bookmark', () => {
   const env = useEditorEnv();
@@ -72,5 +73,33 @@ describe('editor: open bookmark', () => {
     const stale: Bookmark = { ...stored, line: 1, column: 0 };
     await commands.executeCommand(COMMANDS.openBookmark, targetOf(stale));
     await eventually(() => assert.equal(cursorOf(window.activeTextEditor), at(fixturePath(FILES.second), 4, 1)));
+  });
+});
+
+describe('editor: open bookmark of a file changed on disk', () => {
+  const env = useEditorEnv();
+  const scratch = useScratchFiles();
+
+  it('BH-09: the first open from a row after lines were prepended to the closed file lands on the moved text, column kept', async () => {
+    const bookmark = await closedFileWithBookmark(scratch, env.store, 'row-moved', 5);
+    await prependOnDisk(scratch, bookmark.path);
+    await commands.executeCommand(COMMANDS.openBookmark, targetOf(bookmark));
+    await eventually(() => assert.equal(cursorOf(window.activeTextEditor), at(bookmark.path, NEEDLE_LINE_AFTER, 5)));
+    assert.equal(window.activeTextEditor?.document.lineAt(NEEDLE_LINE_AFTER).text, NEEDLE);
+  });
+
+  it('BH-09: the first open from a row after lines were prepended clamps a column past the end of the moved line', async () => {
+    const bookmark = await closedFileWithBookmark(scratch, env.store, 'row-moved', 60);
+    await prependOnDisk(scratch, bookmark.path);
+    await commands.executeCommand(COMMANDS.openBookmark, targetOf(bookmark));
+    await eventually(() => assert.equal(cursorOf(window.activeTextEditor), at(bookmark.path, NEEDLE_LINE_AFTER, NEEDLE.length)));
+  });
+
+  it('BH-09: the first open from a row with another file active lands on the moved text', async () => {
+    const bookmark = await closedFileWithBookmark(scratch, env.store, 'row-moved', 2);
+    await prependOnDisk(scratch, bookmark.path);
+    await openFixture(FILES.lines);
+    await commands.executeCommand(COMMANDS.openBookmark, targetOf(bookmark));
+    await eventually(() => assert.equal(cursorOf(window.activeTextEditor), at(bookmark.path, NEEDLE_LINE_AFTER, 2)));
   });
 });

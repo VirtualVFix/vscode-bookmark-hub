@@ -78,3 +78,29 @@ export function pickTarget<B extends { path: string; line: number; projectRoot: 
   const further = forward ? ordered.find(isFurther) : ordered.filter(isFurther).pop();
   return result(further ?? (options.wrap ? edge(ordered) : undefined), { kind: 'noMore' });
 }
+
+/** What a jump needs to find its target: where the cursor is, the settings, and ways to read bookmarks and files. */
+export interface JumpInput<B> {
+  readonly direction: 'next' | 'previous';
+  readonly current: NavPosition | undefined;
+  readonly roots: readonly string[];
+  readonly options: { acrossFiles: boolean; wrap: boolean };
+  /** The bookmarks of one file. */
+  readonly fileBookmarks: (path: string) => readonly B[];
+  /** Every bookmark of the open projects. */
+  readonly allBookmarks: () => readonly B[];
+  /** The paths among `paths` whose files exist. */
+  readonly existing: (paths: readonly string[]) => Promise<ReadonlySet<string>>;
+}
+
+/** The bookmark Jump to Next or Previous goes to, reading only the bookmarks and files the jump needs. */
+export async function planJump<B extends { path: string; line: number; column: number; projectRoot: string }>(input: JumpInput<B>): Promise<NavResult<B>> {
+  // TODO(bh-aed): stub, today's behavior: every bookmark is read and every file probed, whatever the scope.
+  const all = input.allBookmarks();
+  const existing = await input.existing(all.map((bookmark) => bookmark.path));
+  const ordered = navigationList(
+    all.filter((bookmark) => existing.has(bookmark.path)),
+    input.roots,
+  );
+  return pickTarget(ordered, input.roots, input.current, input.direction, input.options);
+}
