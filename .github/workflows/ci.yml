@@ -39,7 +39,7 @@ jobs:
           EXPECTED: "Mr.ToxFox <${{ github.repository_owner_id }}+${{ github.repository_owner }}@users.noreply.github.com>"
         run: |
           bad_identity=$(git log --format='%an <%ae>%n%cn <%ce>' | sort -u | grep -vxF "$EXPECTED" || true)
-          attribution=$(git log --format=%B | grep -iE '^co-authored-by:|anthropic\.com|claude\.com|generated with' || true)
+          attribution=$(git log --format=%B | grep -iE '^co-authored-by:|anthropic\.com|claude\.(com|ai)|^claude-session:|generated with' || true)
           emails=$(git grep -nIE '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' -- ':!package-lock.json' || true)
           if [ -n "$bad_identity$attribution$emails" ]; then
             printf 'Unexpected identities:\n%s\nAttribution lines:\n%s\nEmail addresses:\n%s\n' "$bad_identity" "$attribution" "$emails"
