@@ -61,16 +61,37 @@ export async function isInsideAnyReal(fs: StorageFileSystem, path: string, roots
 }
 
 /**
+ * Throws `BoundaryError` when `path`, or a folder above it that doesn't exist yet, is a link whose target is missing. Such a link has no
+ * real path, so `resolveReal` skips it and calls the path inside the project, while a write through it creates the target outside.
+ */
+async function refuseDanglingLink(fs: StorageFileSystem, path: string, sep: string): Promise<void> {
+  const module = pathModule(sep);
+  for (let current = path; (await fs.realPath(current)) === undefined; current = module.dirname(current)) {
+    if (await fs.isLink(current)) {
+      throw new BoundaryError(`${current} is a link to a place that doesn't exist, so ${path} is not written.`);
+    }
+    if (module.dirname(current) === current) {
+      return;
+    }
+  }
+}
+
+/**
  * `fs` with a check in front of every change: while `boundary()` returns a folder, a write, rename, delete, copy or folder creation
  * whose target (the destination, for a rename or a copy) resolves outside it throws `BoundaryError` before anything is touched.
+ * The source of a rename or a copy is checked too, so a file linked from outside is never copied into the project.
  * Reads pass through. One place for the rule, so no call site can forget it.
  */
 export function guardWrites(fs: StorageFileSystem, boundary: () => string | undefined, sep: string = nodePath.sep): StorageFileSystem {
   const allow = async (target: string): Promise<void> => {
     const root = boundary();
-    if (root !== undefined && !(await isInsideReal(fs, target, root, sep))) {
+    if (root === undefined) {
+      return;
+    }
+    if (!(await isInsideReal(fs, target, root, sep))) {
       throw new BoundaryError(`${target} is outside ${root} once links are resolved, so it is not written.`);
     }
+    await refuseDanglingLink(fs, target, sep);
   };
   return {
     stat: (path) => fs.stat(path),
@@ -78,11 +99,13 @@ export function guardWrites(fs: StorageFileSystem, boundary: () => string | unde
     listFiles: (path) => fs.listFiles(path),
     realPath: (path) => fs.realPath(path),
     fileId: (path) => fs.fileId(path),
+    isLink: (path) => fs.isLink(path),
     async writeText(path, text) {
       await allow(path);
       return fs.writeText(path, text);
     },
     async rename(from, to) {
+      await allow(from);
       await allow(to);
       return fs.rename(from, to);
     },
@@ -91,6 +114,7 @@ export function guardWrites(fs: StorageFileSystem, boundary: () => string | unde
       return fs.delete(path);
     },
     async copy(from, to) {
+      await allow(from);
       await allow(to);
       return fs.copy(from, to);
     },

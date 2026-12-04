@@ -5,7 +5,18 @@ import type { FileStamp, StorageFileSystem } from '../../../src/core/storage/fil
 import { isSameOrInside } from '../../../src/core/paths';
 
 /** The port's operations, as they appear in the call log. */
-export type FsOperation = 'stat' | 'readText' | 'writeText' | 'rename' | 'delete' | 'copy' | 'createDirectory' | 'listFiles' | 'realPath' | 'fileId';
+export type FsOperation =
+  | 'stat'
+  | 'readText'
+  | 'writeText'
+  | 'rename'
+  | 'delete'
+  | 'copy'
+  | 'createDirectory'
+  | 'listFiles'
+  | 'realPath'
+  | 'fileId'
+  | 'isLink';
 
 /**
  * One call to the fake, in order. `to` is set for `rename` and `copy`. `real` is the path the call acted on once every link is
@@ -100,9 +111,8 @@ export class FakeFileSystem implements StorageFileSystem {
    * need not exist. Throws when a file, folder or link is already at `linkPath`.
    */
   link(linkPath: string, targetPath: string): void {
-    const parent = this.resolve(path.posix.dirname(linkPath));
-    this.addFolder(parent);
-    const at = this.spell(path.posix.join(parent, path.posix.basename(linkPath)));
+    this.addFolder(this.resolve(path.posix.dirname(linkPath)));
+    const at = this.linkLocation(linkPath);
     const key = this.key(at);
     if (this.files.has(key) || this.folders.has(key) || this.links.has(key)) {
       throw new Error(`EEXIST: something is already at ${linkPath}`);
@@ -331,6 +341,21 @@ export class FakeFileSystem implements StorageFileSystem {
   async fileId(somePath: string): Promise<string | undefined> {
     const real = this.record('fileId', somePath);
     return this.existsResolved(real) ? this.key(real) : undefined;
+  }
+
+  /**
+   * Whether `somePath` itself is a link, like `lstat`: true also when what it stands for is missing (a dangling link). Its parent
+   * folders are resolved, its last segment isn't. Logged as `isLink`, with `real` the place of the link itself. Not a change of the disk.
+   */
+  async isLink(somePath: string): Promise<boolean> {
+    const at = this.linkLocation(somePath);
+    this.calls.push({ op: 'isLink', path: somePath, real: at });
+    return this.links.has(this.key(at));
+  }
+
+  /** Where a link at `somePath` would be: its parent folders resolved, the last segment as given (in the disk's spelling). */
+  private linkLocation(somePath: string): string {
+    return this.spell(path.posix.join(this.resolve(path.posix.dirname(somePath)), path.posix.basename(somePath)));
   }
 
   /** Logs a call on one path and returns the resolved path. */

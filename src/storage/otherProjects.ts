@@ -28,7 +28,7 @@ export function startLoadingOthers(core: StoreCore, announce: boolean, unsaved: 
 /**
  * Reads every other project's file of the storage folder into `core.others`. Unreadable files are skipped with a warning.
  * A project in `unsaved` keeps its state instead of a fresh one: its file is merged into its memory, and it stays dirty. If a folder was
- * added to the window for its root meanwhile, or the location changed, it is parked instead.
+ * added to the window for its root meanwhile, or the location changed, it is parked instead. It stays parked until it is in `core.others`.
  */
 export async function readOthers(core: StoreCore, announce: boolean, unsaved: readonly ProjectState[] = []): Promise<void> {
   const generation = core.generation;
@@ -37,7 +37,7 @@ export async function readOthers(core: StoreCore, announce: boolean, unsaved: re
   const names = (await otherFileNames(core)).filter((name) => !kept.has(name));
   const states = await Promise.all(names.map((name) => readOtherFile(core, join(core.folder, name))));
   if (generation !== core.generation) {
-    unsaved.forEach((state) => core.park(state));
+    bailOut(core, states, unsaved);
     return;
   }
   const others = new Map<string, ProjectState>();
@@ -47,6 +47,7 @@ export async function readOthers(core: StoreCore, announce: boolean, unsaved: re
       continue;
     }
     others.set(state.root, state);
+    // Still parked, so a flush during the merge reaches it: `core.others` isn't set yet and `allStates` doesn't list it.
     await core.enqueue(state, () => core.reloadInto(state));
     core.markDirty(state);
   }
@@ -63,13 +64,32 @@ export async function readOthers(core: StoreCore, announce: boolean, unsaved: re
   }
   if (generation !== core.generation) {
     // Another switch of location ran while the kept projects were merged.
-    unsaved.forEach((state) => core.park(state));
+    bailOut(core, [...states, ...others.values()], unsaved);
     return;
   }
   core.others = others;
+  // Now `allStates` lists the unsaved ones through `others`, so they can leave the parked list.
+  for (const state of unsaved) {
+    if (others.get(state.root) === state) {
+      core.unpark(state);
+    }
+  }
   if (announce && others.size > 0) {
     core.emitter.fire({ projectRoots: [...others.keys()] });
   }
+}
+
+/**
+ * The location changed while `readOthers` ran: what it read belongs to the old location. The states read for it are retired, so no timer
+ * of theirs saves into the old folder later, and the `unsaved` ones (which may be in `read` too) are parked, keeping their edits.
+ */
+function bailOut(core: StoreCore, read: readonly (ProjectState | undefined)[], unsaved: readonly ProjectState[]): void {
+  for (const state of read) {
+    if (state && !unsaved.includes(state)) {
+      core.retire(state);
+    }
+  }
+  unsaved.forEach((state) => core.park(state));
 }
 
 /** Reads one file of the storage folder as a project. No backup is made of a file that can't be read: it's not this window's project. */

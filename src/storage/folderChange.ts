@@ -21,9 +21,31 @@ function absorbOtherProject(core: StoreCore, state: ProjectState): boolean {
     state.replaceAll(carried);
     core.markDirty(state);
   }
+  adoptMoves(core, other, state);
   core.retire(other);
   core.others?.delete(state.root);
   return true;
+}
+
+/**
+ * Hands the pending moves of `other` to `state`, the open project that takes its place, before `other` is retired. Retiring ends a state's
+ * moves, which would let the source file drop a bookmark the target's file doesn't have yet (or leave `state`'s file without the hold of
+ * a bookmark that moved away). The move objects are read-only, so they are replaced.
+ */
+function adoptMoves(core: StoreCore, other: ProjectState, state: ProjectState): void {
+  core.moves = core.moves.map((move) => {
+    if (move.target === other) {
+      return { ...move, target: state };
+    }
+    if (move.source === other) {
+      // Same storage file as `other`'s: the entry must be written by the file that stays.
+      state.file.hold([move.bookmark]);
+      // `state` may have read the entry from that file before the hold: in memory it would show a bookmark that lives in the target.
+      state.delete(move.sourceId);
+      return { ...move, source: state };
+    }
+    return move;
+  });
 }
 
 /**

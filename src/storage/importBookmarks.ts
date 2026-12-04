@@ -95,14 +95,16 @@ function skippedText(skipped: number, outsideBookmarks: number, outsideFiles: nu
 export async function importFromBookmarksJson(deps: ImportDeps): Promise<ImportResult> {
   const { store, fs, ui, log } = deps;
   await store.ready;
+  // Once: both uses must see the same folders, even when the workspace changes while files are read.
+  const projects = store.openProjects();
   const inside = insideOpenFolders(
     deps,
-    store.openProjects().map((project) => project.root),
+    projects.map((project) => project.root),
   );
   let found = 0;
   let outsideFiles = 0;
   const all: JsonBookmark[] = [];
-  for (const project of store.openProjects()) {
+  for (const project of projects) {
     const file = bookmarksJsonFileOf(project.root);
     if ((await fs.stat(file)) === undefined) {
       continue;

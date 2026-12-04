@@ -105,7 +105,7 @@ export class ProjectFile {
     return this.base;
   }
 
-  /** False after reading a file with `version` above 1: never written. */
+  /** False after reading a file of a version above the newest this build knows, in any shape. A file that is gone makes it writable again. */
   get writable(): boolean {
     return this.isWritable;
   }
@@ -263,9 +263,12 @@ export class ProjectFile {
   /**
    * Deletes the file and forgets the base. While a recovery copy is missing it makes the copy first, and throws `BackupFailedError` when it can't.
    * It also throws when the file reads fine by now: its bookmarks never reached memory, so a caller that moved memory elsewhere would lose them.
-   * A save that merges the file clears the flag.
+   * A save that merges the file clears the flag. Throws when the file isn't writable (a newer version wrote it): its bytes stay.
    */
   async deleteFile(): Promise<void> {
+    if (!this.isWritable) {
+      throw new Error(`${this.path} was written by a newer version, so it is not deleted.`);
+    }
     if (this.needsBackup) {
       const outcome = await this.readWithRetry();
       if (outcome.kind === 'ok' || outcome.kind === 'newer') {

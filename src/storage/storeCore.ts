@@ -149,12 +149,13 @@ export abstract class StoreCore {
    * A read of them still running drops its result. A project whose write failed is parked: it keeps its edits and tries again on a flush.
    */
   async dropOthers(): Promise<void> {
-    for (const state of await this.dropOthersKeepingDirty()) {
-      this.park(state);
-    }
+    await this.dropOthersKeepingDirty();
   }
 
-  /** `dropOthers`, but the projects whose write failed are handed back, not parked, for a read that puts them in the new set. */
+  /**
+   * `dropOthers`, but the projects whose write failed are handed back for a read that puts them in the new set, which takes them out of
+   * `parked` with `unpark`. Until then they are parked, so a flush in between still reaches them.
+   */
   async dropOthersKeepingDirty(): Promise<ProjectState[]> {
     const others = [...(this.others?.values() ?? [])];
     await Promise.all(others.map((state) => this.flushState(state)));
@@ -162,6 +163,7 @@ export abstract class StoreCore {
     const kept: ProjectState[] = [];
     for (const state of this.others?.values() ?? []) {
       if (state.dirty && !state.retired) {
+        this.park(state);
         kept.push(state);
       } else {
         this.retire(state);
@@ -179,6 +181,11 @@ export abstract class StoreCore {
       this.parked.push(state);
     }
     this.markDirty(state);
+  }
+
+  /** Takes a state out of `parked` because something else holds it now (the set of other projects). It stays dirty and keeps its timer. */
+  unpark(state: ProjectState): void {
+    this.parked = this.parked.filter((candidate) => candidate !== state);
   }
 
   /** Takes the parked state of a project back, when its storage file is the one the store uses now. */

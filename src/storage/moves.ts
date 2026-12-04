@@ -97,12 +97,20 @@ export function cancelMoveBack(core: StoreCore, from: ProjectState, bookmarkId: 
   }
 }
 
-/** A state is retired: its moves end. A bookmark that moved into it is in its file, or was lost with it, so its source stops holding it. */
+/**
+ * A state is retired: its moves end. A bookmark that moved into it is in its file, was removed by the user, or never got there: in the last
+ * case it goes back into the source's memory with its new path (a copy at worst, never a loss) and the source stops holding it.
+ */
 export function forgetMoves(core: StoreCore, state: ProjectState): void {
   for (const move of [...core.moves]) {
     if (move.source === state) {
       removeMove(core, move);
     } else if (move.target === state) {
+      const durable = state.file.synced.some((bookmark) => bookmark.id === move.targetId);
+      if (!durable && state.has(move.targetId) && !move.source.retired) {
+        move.source.set(move.bookmark);
+        core.emitter.fire({ projectRoots: [move.source.root], paths: [move.bookmark.path] });
+      }
       finish(core, move);
     }
   }

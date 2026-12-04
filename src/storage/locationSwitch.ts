@@ -4,7 +4,8 @@ import { mergeById } from '../core/storage/merge';
 import { errorMessage } from '../core/storage/messages';
 import type { Bookmark, StorageMode } from '../model';
 import { nextVersion, type ProjectState } from './projectState';
-import { storageFilePath, type StoreCore } from './storeCore';
+import type { PendingMove } from './moves';
+import { noop, storageFilePath, type StoreCore } from './storeCore';
 import type { MoveAnswer } from './ui';
 
 /** One open project on its way to the new location: its new state, written, and what the old state held when the copy began. */
@@ -22,6 +23,9 @@ interface Destination {
  * Two names for one folder (a link, or other case on a case-insensitive volume) are one location: nothing is asked or moved, and the old
  * name stays in use. Every new file is written before any old one is deleted. When a new file can't be written, or can't be read to merge
  * with, nothing is deleted, the location stays and one warning says so.
+ * Bookmarks that moved from one open project to another and aren't in the other's file yet stay safe: the new state of their source holds
+ * them, and an old file that holds some is rewritten with those entries only, not deleted. An old project that still has an edit its file
+ * refused is parked and keeps saving to its file, unless Move deleted that file (the edit is in the new one).
  */
 export async function applySettings(core: StoreCore): Promise<void> {
   const settings = core.options.settings();
@@ -50,6 +54,7 @@ export async function applySettings(core: StoreCore): Promise<void> {
     return;
   }
   await Promise.all(old.map((state) => core.flushState(state)));
+  const unsaved = new Set(old.filter((state) => state.dirty));
   // With nothing to move the question is noise: read the new location as it is, the same as Escape (manager's decision).
   const answer = changing.length > 0 && old.some((state) => state.size > 0) ? await core.options.ui.askMoveBookmarks() : undefined;
   core.unwatch();
@@ -58,17 +63,24 @@ export async function applySettings(core: StoreCore): Promise<void> {
     if (!destinations) {
       return;
     }
+    carryMoves(core, destinations);
     if (answer === 'move') {
       await deleteSources(core, destinations);
     }
-    const next = destinations.map((destination) => finishDestination(destination));
-    // Other projects edited meanwhile are written to the folder they came from before their states are dropped.
+    // Before the next states are made: an edit made while the other projects are written out lands in an old state, and the next
+    // states take it in. Nothing awaits between `finishDestination` and the switch of `core.open`.
     await core.dropOthers();
+    const next = destinations.map((destination) => finishDestination(destination));
     core.open = next;
     useLocation(core, mode, folder);
     core.membership = nextVersion();
     for (const state of old) {
-      core.retire(state);
+      // Still holding an edit its file refused: it keeps trying that file. After a Move that file is gone and the edit is in the new one.
+      if (unsaved.has(state) && answer !== 'move') {
+        core.park(state);
+      } else {
+        core.retire(state);
+      }
     }
     for (const state of next) {
       if (state.dirty) {
@@ -154,15 +166,46 @@ async function writeDestination(core: StoreCore, old: ProjectState, mode: Storag
 }
 
 /**
+ * Hands the pending moves of the old states to their new states, before the old ones are retired (which would end the moves): the new
+ * source writes the held entries, the new target gets saved so its file settles the move. A target that doesn't have the bookmark at the new
+ * location (Escape read a file that lacks it) can't settle it: the bookmark goes back into its source as an ordinary one, a copy at worst.
+ */
+function carryMoves(core: StoreCore, destinations: readonly Destination[]): void {
+  const next = new Map(destinations.map(({ old, state }) => [old, state]));
+  const carried: PendingMove[] = [];
+  for (const move of core.moves) {
+    const source = next.get(move.source) ?? move.source;
+    const target = next.get(move.target) ?? move.target;
+    if (source === move.source && target === move.target) {
+      carried.push(move);
+    } else if (target.has(move.targetId)) {
+      source.file.hold([move.bookmark]);
+      carried.push({ ...move, source, target });
+      core.markDirty(source);
+      core.markDirty(target);
+    } else {
+      source.set(move.bookmark);
+      core.markDirty(source);
+    }
+  }
+  core.moves = carried;
+}
+
+/**
  * Phase two of a Move: the old files go, now that every new file is written. A file written by a newer version stays: it isn't ours to
  * delete. So does a file that is also the new one under another name. A file that can't be deleted stays, with a warning: the bookmarks
- * are in the new files already.
+ * are in the new files already. An old file that holds entries for bookmarks that moved to another project goes too once the new state of
+ * its project (which carries them, see `carryMoves`) has written them to the new file; until then, or when that write failed, the old file
+ * is rewritten with those entries only.
  */
 async function deleteSources(core: StoreCore, destinations: readonly Destination[]): Promise<void> {
   const results = await Promise.allSettled(
     destinations.map(async ({ old, state }) => {
       if (state.file.writable && old.file.writable && !(await sameStorageFile(core.fs, old.file.path, state.file.path))) {
-        await core.enqueue(old, () => old.file.deleteFile());
+        if (old.file.held.length > 0) {
+          await releaseHeldIfDurable(core, old, state);
+        }
+        await core.enqueue(old, () => (old.file.held.length > 0 ? old.file.save([]).then(noop) : old.file.deleteFile()));
       }
     }),
   );
@@ -173,6 +216,20 @@ async function deleteSources(core: StoreCore, destinations: readonly Destination
   if (failed.length > 0) {
     core.options.ui.warn(`Moved the bookmarks, but could not delete ${failed.length === 1 ? 'an old file' : `${failed.length} old files`}: ${errorMessage(failed[0]?.reason)}`);
   }
+}
+
+/**
+ * Writes the new state of a project, which carries the entries its old file holds for other projects, and lets the old file stop holding
+ * the ones that are now in the new file. Without this the old file would keep them forever: `retire` ends the moves but never releases
+ * a hold of a state that is gone. A failed write releases nothing, so the old file keeps them.
+ */
+async function releaseHeldIfDurable(core: StoreCore, old: ProjectState, state: ProjectState): Promise<void> {
+  await core.flushState(state);
+  if (state.saveFailed) {
+    return;
+  }
+  const durable = new Set(state.file.synced.map((bookmark) => bookmark.id));
+  old.file.release(old.file.held.filter((entry) => durable.has(entry.id)).map((entry) => entry.id));
 }
 
 /** The new state of a destination, with the edits the old state got while the files were being written. */

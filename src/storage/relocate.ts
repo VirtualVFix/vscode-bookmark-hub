@@ -6,7 +6,7 @@ import { rebaseBookmarks } from '../core/storage/rewrite';
 import type { Bookmark } from '../model';
 import { mergeIncoming } from './mergeIncoming';
 import type { ProjectState } from './projectState';
-import { storageFilePath, type StoreCore } from './storeCore';
+import { noop, storageFilePath, type StoreCore } from './storeCore';
 
 /** What a relocation did. */
 export interface RelocateOutcome {
@@ -15,6 +15,8 @@ export interface RelocateOutcome {
   readonly targetName: string;
   /** True when a write of the latest edits failed: the bookmarks are in the target, but the old project and its file stay. Run it again. */
   readonly incomplete?: boolean;
+  /** True when nothing moved because the old and the new root have the same storage file under two names. `moved: 0` alone can also mean the project was emptied meanwhile. */
+  readonly sameFolder?: boolean;
 }
 
 /**
@@ -23,7 +25,8 @@ export interface RelocateOutcome {
  * Edits made to the old project while the target was being written go along. If the target can't be written, the copies are taken out again
  * and the error is thrown: nothing moved and no change is fired. If only a later write of those edits fails, the move is not finished:
  * the outcome says `incomplete`, the old project keeps its bookmarks and its file (its latest edits save there), and the target keeps what
- * it has for its own retry. Nothing moves when old and new root have the same storage file (two names of one folder): `moved` is 0.
+ * it has for its own retry. Nothing moves when old and new root have the same storage file (two names of one folder): `moved` is 0 and `sameFolder` is true.
+ * An old file that still holds bookmarks which moved into another project is not deleted: it is written with those entries only, until that project's file has them.
  * If the old file can't be deleted, a warning says so and the move still counts. Undefined, with a warning and nothing changed, when either file
  * was written by a newer version: such a file is never written or deleted, and copying out of it would leave duplicates behind on the next read.
  */
@@ -35,7 +38,7 @@ export async function relocateBookmarks(core: StoreCore, oldRoot: string, newRoo
   }
   if (await sameStorageFile(core.fs, source.file.path, storageFilePath(core.mode, core.folder, newRoot))) {
     // Another name for the same folder: copying and then deleting the source would delete the only file.
-    return { moved: 0, targetName };
+    return { moved: 0, targetName, sameFolder: true };
   }
   if (!source.file.writable) {
     return refuseNewerFile(core, source.info.name);
@@ -93,7 +96,9 @@ export async function relocateBookmarks(core: StoreCore, oldRoot: string, newRoo
   source.dirty = false;
   source.replaceAll([]);
   try {
-    await core.enqueue(source, () => source.file.deleteFile());
+    // Entries held for a bookmark that moved to another project are in no other file yet: deleting the file would lose them, so the file
+    // keeps only those (saving no bookmarks of ours writes the held ones) until the move ends and a save leaves them out.
+    await core.enqueue(source, () => (source.file.held.length > 0 ? source.file.save([]).then(noop) : source.file.deleteFile()));
   } catch (error) {
     // The move itself succeeded, so it isn't reported as a failure: the user only needs to know the old file stayed behind.
     core.logError(`Could not delete ${source.file.path} after moving its bookmarks`, error);

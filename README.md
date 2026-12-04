@@ -20,7 +20,9 @@ Bookmark Hub marks lines in your files and jumps between them. A bookmark keeps 
   - [The storage folder](#the-storage-folder)
   - [The file format](#the-file-format)
   - [How files are written](#how-files-are-written)
+  - [Unreadable files](#unreadable-files)
   - [Switching modes](#switching-modes)
+  - [Restricted Mode](#restricted-mode)
   - [Keep the file out of Git](#keep-the-file-out-of-git)
 - [Adding bookmarks](#adding-bookmarks)
   - [Labels](#labels)
@@ -63,7 +65,7 @@ Bookmark Hub marks lines in your files and jumps between them. A bookmark keeps 
 - [Limits](#limits)
 
 ## Install
-Bookmark Hub needs VS Code 1.81 or newer. It runs in Restricted Mode. It does not support virtual workspaces, because bookmarks need files on disk. Install it from the `.vsix` file:
+Bookmark Hub needs VS Code 1.81 or newer. It runs in Restricted Mode, with a few limits (see Restricted Mode under Storage). It does not support virtual workspaces, because bookmarks need files on disk. Install it from the `.vsix` file:
 
 ```sh
 code --install-extension vscode-bookmark-hub-<version>.vsix
@@ -153,7 +155,7 @@ Both modes write the same text: 2-space JSON with a final newline, bookmarks sor
 
 | Field | Meaning |
 |-------|---------|
-| `version` | The format version, `1`. A file with a higher number is read but never written |
+| `version` | The format version, `1`. A file with a higher number is never written. It is read when its shape is one this version knows. See Unreadable files |
 | `project.name` | The name shown in the side bar and the lists. For an open project it follows the folder's name |
 | `project.root` | The absolute path of the project's folder. It is the project's identity |
 | `id` | 8 lowercase hex characters, unique inside the file |
@@ -187,20 +189,57 @@ When Bookmark Hub loads the file, it completes each short entry:
 - Before a write, Bookmark Hub checks whether the file changed on disk. If it did, it reads the file again and merges by bookmark `id`: a bookmark that is new or edited on either side is kept, and a bookmark one side removed stays removed, unless the window changed it too. When both sides changed the same bookmark, the window's copy wins.
 - It watches the storage files. A change from another window, a `git pull` or a script loads without a reload. A change that arrives while you have unsaved edits is merged with them.
 - A project with no bookmarks has no file. The file is deleted when its last bookmark goes, and it is created with the first bookmark.
-- A file that can't be read is read again after 100, 250 and 500 ms, so four tries in under a second. A file that another program is still writing gets time to finish. If every try fails, it is copied to `<file>.bak` (like `bookmark-hub.json.bak`), a warning names both files, and the project starts empty. Other projects' unreadable files are skipped without a copy.
-- A file with a `version` above 1 is read but never written, and the log says so once. Relocate Project refuses to touch it.
+- A save that fails keeps the changes in memory and tries again at the next change or flush. That holds for other projects too, and for a workspace folder you remove: its project is kept out of sight and keeps trying to save, and adding the folder back picks it up again with its changes. Refresh merges the file into unsaved changes of any project and leaves them unsaved, so a failed write loses nothing.
+- A file that can't be read is read again after 100, 250 and 500 ms, so four tries in under a second. A file that another program is still writing gets time to finish. If every try fails, what happens next depends on the moment. See Unreadable files. Other projects' unreadable files are skipped without a copy.
+- A file with a `version` above 1 is never written, and the log says so once. When this version knows its shape, its bookmarks show. Otherwise none show. Relocate Project refuses to touch it.
 - In `project` mode, when the file's `project.root` is not the folder it sits in (you moved or copied the folder), the paths under the old root are rewritten to the new one on load, the project is saved, and the log says so.
+
+### Unreadable files
+A storage file counts as unreadable when it can't be read or isn't valid storage JSON after the four tries. The `.bak` copy and what the window shows depend on the moment Bookmark Hub finds out:
+
+| When | What the window shows | `.bak` copy | Log line |
+|------|-----------------------|-------------|----------|
+| Startup | No bookmarks for that project | Made | `Could not read <file>. A copy is at <file>.bak. Starting with no bookmarks.` |
+| Watcher reload: another program changed the file | The bookmarks the window holds stay as they are | None | `Could not read <file>. Keeping the bookmarks in memory.` |
+| Refresh with no unsaved changes | No bookmarks for that project, as at startup | Made | `Could not read <file>. A copy is at <file>.bak. Starting with no bookmarks.` |
+| Refresh with unsaved changes | Refresh saves first, so the next row applies. When that save can't go through, the bookmarks in memory stay | Made by the save. None when the save can't go through | The next row's line, or `Could not read <file>. Keeping the bookmarks in memory.` |
+| A save finds the file unreadable | The bookmarks in memory, written over the file | Made first | `Could not read <file>. A copy is at <file>.bak. Writing the bookmarks in memory over it.` |
+
+When the `.bak` copy fails, the file is left alone:
+
+- Nothing is saved over the file and nothing deletes it, not even when its last bookmark goes, until a copy works or the file reads again.
+- The bookmarks stay in memory. At startup and on a Refresh with no unsaved changes there are none yet, so the project starts empty, and the bookmarks you add stay in memory.
+- The log says `Could not read <file> and could not copy it to <file>.bak (<error>). The file is left alone, and nothing is saved over it until a copy works.`
+- One warning shows for the project: "Could not save the bookmarks of <name>: its file can't be read and no copy of it could be made, so it is left alone. The bookmarks stay in memory." It shows again only after a save has worked.
+- Every save tries again. It reads the file first. If the file reads now, it is merged as an outside change and needs no copy. If not, it tries the copy, and goes on to write only when the copy works.
+
+A file with an integer `version` above 1 in a shape this version can't read, like a different `project` or `bookmarks` layout, is not treated as broken. It is left alone: no copy, nothing written, and none of its bookmarks shown. This holds at startup and on a Refresh with no unsaved changes. In the other moments the window keeps the bookmarks it holds. The log says `<file> was written by a newer version (<n>). Its bookmarks cannot be read here, so none are shown, and the file is left alone.` once per file.
 
 ### Switching modes
 When you change `storage.mode` or `storage.folder`, Bookmark Hub asks "Move bookmarks to the new location?" in a modal.
 
 | Answer | What happens |
 |--------|--------------|
-| Move | Writes the bookmarks of the open projects to the new location, merged by id with what is there, and deletes the old files |
+| Move | Writes the bookmarks of the open projects to the new location, merged by id with what is there, and then deletes the old files |
 | Keep Both | Writes them to the new location and keeps the old files |
 | Escape | Copies nothing. The window reads what the new location holds |
 
 Each window moves only its own open projects. The question doesn't come when no open project has bookmarks, or when the files wouldn't change place, such as a change of `storage.folder` while the mode is `project`.
+
+- A new storage folder that is the same folder as the one in use under another name (through a link, or in other letter case on a disk that ignores case) moves nothing and asks nothing. Nothing is deleted, the old name stays in use, and an info message says so.
+- Move writes every new file before it deletes any old file. When a new file can't be written, or the file already at the new place can't be read to merge with, nothing is deleted, the old location stays in use, and one warning says so. Run it again once the cause is fixed.
+- When an old file can't be deleted after the move, the bookmarks are in the new files already, and one warning names the error.
+
+### Restricted Mode
+Bookmark Hub runs in Restricted Mode with these limits, because a repository can carry a storage file or a `bookmarks.json` that points anywhere on your disk:
+
+- Import skips every file that is outside the open folders once links are resolved, a `bookmarks.json` file included, and reads none of them. The message says how many it skipped.
+- A short entry in a storage file that points outside the open folders, links resolved, gets no line text. Bookmark Hub reads no file there.
+- In `project` mode the storage file is not written when its folder leads outside the project, for example when `.vscode` is a link to another place. The bookmarks stay in memory and one warning shows per project.
+- In `project` mode a storage file that can't be read and is a link to a file outside the project is not copied to `.bak`. The file is left alone, nothing is saved over it, and the warning says no copy of it could be made.
+- Trusting the workspace lifts these limits. Bookmark Hub saves what waited in memory at once. Run Import again to bring in what it skipped.
+
+In `folder` mode the storage folder is yours, so writes there go ahead in Restricted Mode.
 
 ### Keep the file out of Git
 In `project` mode the file holds absolute paths, so it belongs to this computer. Add it to `.gitignore`:
@@ -539,6 +578,9 @@ A bookmark whose file doesn't exist stays in storage, so a file that comes back,
 ## File renames
 A file or folder renamed or moved in VS Code takes its bookmarks along. Paths are rewritten by whole segments, so renaming `src` does not touch `src2`. A file moved into another open project moves its bookmarks into that project's storage file and keeps their ids unless one is taken.
 
+- Until the new project's file has the bookmark, the old project's file keeps it, with its new path. Bookmark Hub saves the new file first, so a window that closes in between leaves the bookmark in both files at worst. See Limits.
+- When the new project's file was written by a newer version of Bookmark Hub, it is left alone. The bookmark stays in its own project with its new path, and one warning says so.
+
 ## Import
 Import from .vscode/bookmarks.json reads the `.vscode/bookmarks.json` file in each open folder and adds its bookmarks. It is the one thing Import reads: no settings, no keybindings and no data that VS Code keeps for a workspace. If your bookmarks live somewhere else, this command can't see them.
 
@@ -546,6 +588,7 @@ Import from .vscode/bookmarks.json reads the `.vscode/bookmarks.json` file in ea
 - Paths may be relative to the folder, with `../` parts, start with `$ROOTPATH$`, or be absolute. `Untitled-N` entries are skipped.
 - The text of each line is read from the file when it exists. Labels are kept, and all imported bookmarks have the default color and no agent mark.
 - A bookmark on a path and line that already has one is skipped. The message says how many.
+- In Restricted Mode, Import skips a bookmark whose file is outside the open folders once links are resolved, and a `bookmarks.json` file that is. It reads none of them. The message counts them and says to trust the workspace and run Import again.
 - The imported bookmarks go into the current storage, like new ones. The `.vscode/bookmarks.json` file stays as it was.
 - When an open folder has the file, the side bar's welcome view offers Import Them. Bookmark Hub looks for the file at startup and when the workspace folders change, not when a file appears later. The palette command always works.
 
@@ -557,6 +600,9 @@ Use it when a project folder moved or was renamed, so its stored bookmarks point
 3. Pick its new root: one of the open projects, or Choose Folder... for a folder dialog.
 
 Paths under the old root are rewritten to the new root, the bookmarks are merged into the new project's file (an id that collides with a different bookmark gets a new one), and the old file is deleted. If the new file can't be written, nothing moves.
+
+- When the new root is the same folder as the old one under another name (through a link, or in other letter case on a disk that ignores case), nothing moves and nothing is deleted. The message is "<name> is already at that folder. Nothing moved."
+- Edits you make to the old project while the move runs go along. When writing those latest edits to the new file fails, the move is not finished. The old project keeps its bookmarks and its file, and a warning says to run Relocate Project again.
 
 ## Messages
 Texts you can search for. Messages in `<angle brackets>` change with the case.
@@ -613,15 +659,23 @@ They are modal warnings with a Clear button.
 |------|------|------|
 | "Move bookmarks to the new location?" | Modal, with Move and Keep Both | `storage.mode` or `storage.folder` changed and an open project has bookmarks. The detail reads "Move writes the bookmarks of this window to the new location and deletes the old files. Keep Both writes them and leaves the old files." |
 | "No .vscode/bookmarks.json found in the open folders." | Info | Import from .vscode/bookmarks.json with no such file |
+| "The bookmarks stay where they are: that storage folder is the one in use, under another name." | Info | `storage.folder` changed to the same folder under another name (a link, or other letter case on a disk that ignores case). Nothing is asked or moved |
+| "Could not move the bookmarks to the new storage location. Nothing was deleted and the old location stays in use. See the Bookmark Hub log." | Warning | A storage mode or folder change could not write a new file, or could not read the file already at the new place. The old location stays in use |
+| "Moved the bookmarks, but could not delete an old file: <error>" and "Moved the bookmarks, but could not delete <n> old files: <error>" | Warning | A storage mode or folder change moved the bookmarks, but an old file stayed. The error is the first one |
 | "Imported <n> bookmarks." and "Imported <n> bookmarks, skipped <m> already there." | Info | Import finished. "1 bookmark" when the count is 1 |
+| "Imported <n> bookmarks, skipped <a> already there, <b> outside the open folders, <c> files outside the open folders. Trust the workspace and run Import again to bring them in." | Info | Import in Restricted Mode left something out. Each part shows only when it applies. The last sentence shows when something outside the open folders was skipped. "1 file" when the count is 1 |
 | "No stored projects to relocate." | Info | Relocate Project with no stored project |
 | "<name> has no bookmarks to move." | Info | Relocate Project on a project without bookmarks |
-| "<name> is already at that folder. Nothing moved." | Info | The new root is the project's own root |
+| "<name> is already at that folder. Nothing moved." | Info | The new root is the project's own root, or the same folder under another name |
 | "Moved <n> bookmarks to <name>." | Info | Relocate Project finished. "1 bookmark" when the count is 1 |
+| "The move of <name> is not finished: the latest edits could not be written to <target>. The bookmarks are still in <name>. Run Relocate Project again." | Warning | Relocate Project copied the bookmarks, but a later write of your latest edits failed |
 | "Could not move the bookmarks of <name>. See the Bookmark Hub log." | Warning | Relocate Project failed |
 | "Could not move the bookmarks: the file of <name> was written by a newer version of Bookmark Hub." | Warning | Relocate Project with a file that has a newer `version` |
 | "Moved the bookmarks, but could not delete <file>." | Warning | Relocate Project moved the bookmarks but the old file stayed |
+| "Bookmarks of a moved file stay in their own project: the bookmark file of <target> was written by a newer version of Bookmark Hub and is left alone." | Warning | A file moved into a project whose storage file has a newer `version` |
 | "Could not save the bookmarks of <name>. See the Bookmark Hub log." | Warning | A write failed. The bookmarks stay in memory and are tried again at the next change |
+| "Could not save the bookmarks of <name>: its file can't be read and no copy of it could be made, so it is left alone. The bookmarks stay in memory." | Warning | The storage file can't be read and its `.bak` copy failed. Once per project, until a save works. See Unreadable files |
+| "Could not save the bookmarks of <name>: its storage folder leads outside the project and the workspace is in Restricted Mode. Trust the workspace to let it save. The bookmarks stay in memory." | Warning | In `project` mode and Restricted Mode, the storage file's folder leads outside the project. Once per project, until a save works |
 
 ### Prompts and pickers
 | Text | Where |
@@ -763,14 +817,15 @@ Bookmark Hub writes to the Bookmark Hub channel in the Output panel, a log chann
 | Level | Text | When |
 |-------|------|------|
 | Warning | `The storage folder "<setting>" is not an absolute path. Using <folder> instead.` | `storage.folder` is a relative path |
-| Warning | `<file> was written by a newer version (<n>). Its bookmarks are shown but the file is left alone.` | A storage file has a `version` above 1. Once per file |
+| Warning | `<file> was written by a newer version (<n>). Its bookmarks are shown but the file is left alone.` | A storage file has a `version` above 1 in a shape this version can read. Once per file |
+| Warning | `<file> was written by a newer version (<n>). Its bookmarks cannot be read here, so none are shown, and the file is left alone.` | A storage file has a `version` above 1 in a shape this version can't read. No copy is made. Once per file |
 | Warning | `Skipped <n> unusable entry in <file>.` or `Skipped <n> unusable entries in <file>.` | Bookmarks with no usable path or line, a bad column, or a repeated id |
 | Info | `Completed <n> short entry in <file>.` or `Completed <n> short entries in <file>.` | A file held short entries. They were completed in memory, and the file is written back once in full form |
 | Info | `The project moved from <old root> to <new root>. Updating the paths in <file>.` | `project` mode, the file's `project.root` is not its folder |
-| Warning | `Could not read <file>. A copy is at <file>.bak. Starting with no bookmarks.` | A storage file can't be read, at startup or on a reload |
-| Warning | `Could not read <file>. A copy is at <file>.bak. Writing the bookmarks in memory over it.` | A write found the file unreadable |
-| Warning | `Could not read <file> and could not copy it to <file>.bak (<error>). <what happens next>` | The copy failed too |
-| Warning | `Could not read <file>. Keeping the bookmarks in memory.` | A reload after an outside change found the file unreadable |
+| Warning | `Could not read <file>. A copy is at <file>.bak. Starting with no bookmarks.` | A storage file can't be read at startup, or on a Refresh with no unsaved changes |
+| Warning | `Could not read <file>. A copy is at <file>.bak. Writing the bookmarks in memory over it.` | A save found the file unreadable. This includes the save a Refresh with unsaved changes starts with |
+| Warning | `Could not read <file> and could not copy it to <file>.bak (<error>). The file is left alone, and nothing is saved over it until a copy works.` | The copy failed too. See Unreadable files |
+| Warning | `Could not read <file>. Keeping the bookmarks in memory.` | A reload after an outside change found the file unreadable, or a Refresh with unsaved changes found it unreadable after its save could not go through |
 | Warning | `Skipping <file>: <reason>` | An other project's file can't be used. Reasons: `Not valid JSON: <error>`, `The top level is not an object.`, `The version is not a positive integer.`, `The project needs a name and a root.`, `The bookmarks are not an array.` |
 | Warning | `Gave up writing <file>: the bookmarks kept changing. They stay in memory.` | Flushing a project never settled |
 | Warning | `Cannot restore a bookmark of <root>: the project is not known to this window.` | An undo or restore for a project that is gone |
@@ -779,7 +834,10 @@ Bookmark Hub writes to the Bookmark Hub channel in the Output panel, a log chann
 | Warning | `Could not look for bookmarks.json: <error>` | The check for a `.vscode/bookmarks.json` file failed |
 | Error | `Could not read <file>: <error>` | A storage file read failed |
 | Error | `Could not re-read <file>: <error>` | A reload after a change failed |
-| Error | `Could not write <file>: <error>` | A write failed |
+| Error | `Could not write <file>: <error>` | A write failed. The error is `Could not copy <file> to <file>.bak, so the file is left alone and the bookmarks are not saved.` when the recovery copy failed, and `<path> is outside <folder> once links are resolved, so it is not written.` or `<link> is a link to a place that doesn't exist, so <path> is not written.` in Restricted Mode when the folder leads outside the project |
+| Error | `Could not write the bookmarks to the new storage location: <error>` | A storage mode or folder change could not write a new file or read the file at the new place. Once per project that failed |
+| Error | `Could not delete an old storage file after moving its bookmarks: <error>` | A storage mode or folder change moved the bookmarks but an old file stayed |
+| Error | `Could not save after the workspace was trusted: <error>` | The save that follows trusting the workspace failed |
 | Error | `Skipping <file>: <error>` | An other project's file can't be read |
 | Error | `Could not handle a change of the workspace: <error>` | Adding, removing or renaming a folder, or a setting change, failed |
 | Error | `Could not handle a change of <file name>: <error>` | A change of another project's file failed |
@@ -830,6 +888,7 @@ Agents that can't fetch web pages need the text itself: copy the guide's Scenari
 - Jumping, lists, Select commands, Clear from All Files and Export cover the open projects. Other projects show in List from All Projects and in the side bar, in `folder` mode.
 - `.vscode/bookmarks.json` is the one thing Import reads.
 - There is no file lock. Two windows that save the same storage file within a few milliseconds can each read the other's new bookmark as a deletion. Windows on different projects never share a file.
+- When a file moves into another open project, the new project's file is saved first and the old project's file after it. If the window closes between the two, the bookmark is in both files and shows in both projects after a restart. That is a copy, not a loss. Remove the one you don't want.
 - `bookmarkHub.bookmarksJsonFound`, which makes the welcome view offer Import Them, updates at startup and when the workspace folders change, not when a `bookmarks.json` appears later. Import from .vscode/bookmarks.json always works from the palette.
 - A file that is never opened is not checked against its bookmarks' line text, so its bookmarks stay as stored.
 - The stored column does not follow edits. A jump puts the cursor at the stored column, kept inside the line.

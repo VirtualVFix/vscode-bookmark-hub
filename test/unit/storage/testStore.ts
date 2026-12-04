@@ -185,7 +185,10 @@ export class TestStore extends StoreCore {
     this.changed([state], removed);
   }
 
-  /** Writes every project's pending changes, the way `FileBookmarkStore.flush` does: every state `allStates()` gives. */
+  /**
+   * Writes the pending changes of every state `allStates()` gives, all at once and in no order. `FileBookmarkStore.flush` calls
+   * `flushEverything` instead, which writes the projects a bookmark moved into before the others: use that to test what a flush does.
+   */
   async flushAll(): Promise<void> {
     await Promise.all(this.allStates().map((state) => this.flushState(state)));
   }

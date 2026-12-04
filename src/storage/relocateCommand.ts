@@ -68,8 +68,7 @@ export async function relocateProject(deps: RelocateDeps, arg?: unknown): Promis
       return undefined;
     }
     if (moved === 0) {
-      // The store found both folders to be the same storage file under two names.
-      ui.info(`${project.name} is already at that folder. Nothing moved.`);
+      ui.info(outcome.sameFolder ? `${project.name} is already at that folder. Nothing moved.` : `${project.name} has no bookmarks to move.`);
       return undefined;
     }
     ui.info(`Moved ${plural(moved, 'bookmark')} to ${targetName}.`);
