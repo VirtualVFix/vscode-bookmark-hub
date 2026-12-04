@@ -28,10 +28,20 @@ export function startMove(core: StoreCore, move: PendingMove): void {
   core.moves.push(move);
 }
 
+/** Forgets a move. The source's file still holds the bookmark until `release`. */
+function removeMove(core: StoreCore, move: PendingMove): void {
+  core.moves = core.moves.filter((candidate) => candidate !== move);
+}
+
+/** Forgets a move and stops the source's file from writing the bookmark. */
+function endMove(core: StoreCore, move: PendingMove): void {
+  removeMove(core, move);
+  move.source.file.release([move.sourceId]);
+}
+
 /** Ends a move without reverting it: the source stops writing the bookmark, so its next save leaves it out. */
 function finish(core: StoreCore, move: PendingMove): void {
-  core.moves = core.moves.filter((candidate) => candidate !== move);
-  move.source.file.release([move.sourceId]);
+  endMove(core, move);
   if (!move.source.retired) {
     core.markDirty(move.source);
   }
@@ -83,8 +93,7 @@ function revertMoves(core: StoreCore, target: ProjectState, moves: readonly Pend
 export function cancelMoveBack(core: StoreCore, from: ProjectState, bookmarkId: string, to: ProjectState): void {
   const move = core.moves.find((candidate) => candidate.target === from && candidate.targetId === bookmarkId && candidate.source === to);
   if (move) {
-    core.moves = core.moves.filter((candidate) => candidate !== move);
-    move.source.file.release([move.sourceId]);
+    endMove(core, move);
   }
 }
 
@@ -92,7 +101,7 @@ export function cancelMoveBack(core: StoreCore, from: ProjectState, bookmarkId: 
 export function forgetMoves(core: StoreCore, state: ProjectState): void {
   for (const move of [...core.moves]) {
     if (move.source === state) {
-      core.moves = core.moves.filter((candidate) => candidate !== move);
+      removeMove(core, move);
     } else if (move.target === state) {
       finish(core, move);
     }

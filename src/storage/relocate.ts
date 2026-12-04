@@ -38,12 +38,12 @@ export async function relocateBookmarks(core: StoreCore, oldRoot: string, newRoo
     return { moved: 0, targetName };
   }
   if (!source.file.writable) {
-    return refuseNewerSource(core, source);
+    return refuseNewerFile(core, source.info.name);
   }
   await core.flushState(source);
   // The flush may have found a file of a newer version that another program wrote; it never wrote over it.
   if (!source.file.writable) {
-    return refuseNewerSource(core, source);
+    return refuseNewerFile(core, source.info.name);
   }
   let copied = rebaseBookmarks(source.list(), oldRoot, newRoot, newRoot);
   let copiedVersion = source.version;
@@ -58,8 +58,7 @@ export async function relocateBookmarks(core: StoreCore, oldRoot: string, newRoo
     if (!existing) {
       core.others?.delete(newRoot);
     }
-    core.options.ui.warn(`Could not move the bookmarks: the file of ${targetName} was written by a newer version of Bookmark Hub.`);
-    return undefined;
+    return refuseNewerFile(core, targetName);
   }
   // What the target held before the copies went in: the state a failed move puts back.
   const previous = target.list();
@@ -107,9 +106,9 @@ export async function relocateBookmarks(core: StoreCore, oldRoot: string, newRoo
   return { moved: copied.length, targetName };
 }
 
-/** The warning and refusal for an old project whose file is of a newer version. */
-function refuseNewerSource(core: StoreCore, source: ProjectState): undefined {
-  core.options.ui.warn(`Could not move the bookmarks: the file of ${source.info.name} was written by a newer version of Bookmark Hub.`);
+/** The warning and refusal for a project, old or target, whose file is of a newer version. */
+function refuseNewerFile(core: StoreCore, projectName: string): undefined {
+  core.options.ui.warn(`Could not move the bookmarks: the file of ${projectName} was written by a newer version of Bookmark Hub.`);
   return undefined;
 }
 

@@ -176,9 +176,7 @@ export class ProjectFile {
       return ours;
     }
     const { fs } = this;
-    const extra = this.heldNotIn(ours);
-    const extraIds = new Set(extra.map((entry) => entry.id));
-    const wanted = extra.length === 0 ? ours : [...ours, ...extra];
+    const { wanted, heldIds } = this.withHeld(ours);
     for (let round = 1; ; round++) {
       if (this.needsBackup) {
         await this.settleBackup();
@@ -217,7 +215,7 @@ export class ProjectFile {
       }
       this.base = merged;
       this.lastStamp = written.stamp;
-      return this.without(merged, extraIds);
+      return this.without(merged, heldIds);
     }
   }
 
@@ -242,16 +240,16 @@ export class ProjectFile {
       this.lastStamp = outcome.stamp;
       return { bookmarks: ours, needsSave: false, readable: true };
     }
-    const extra = this.heldNotIn(ours);
+    const { wanted, heldIds } = this.withHeld(ours);
     const onDisk = outcome.kind === 'ok' ? outcome.parsed.bookmarks : [];
     const interpreted = outcome.kind === 'ok' ? await this.interpret(outcome.parsed) : undefined;
     const theirs = interpreted?.bookmarks ?? [];
-    const merged = mergeById(this.base, extra.length === 0 ? ours : [...ours, ...extra], theirs);
+    const merged = mergeById(this.base, wanted, theirs);
     this.base = theirs;
     this.lastStamp = outcome.kind === 'ok' ? outcome.stamp : undefined;
     const completed = (interpreted?.completed ?? 0) > 0;
     return {
-      bookmarks: this.without(merged, new Set(extra.map((entry) => entry.id))),
+      bookmarks: this.without(merged, heldIds),
       needsSave: this.isWritable && (completed || !sameBookmarkSets(merged, onDisk)),
       readable: true,
     };
@@ -433,10 +431,14 @@ export class ProjectFile {
     }
   }
 
-  /** The held entries whose ids `ours` doesn't have: an entry of ours with the same id is the live one. */
-  private heldNotIn(ours: readonly Bookmark[]): Bookmark[] {
+  /**
+   * `ours` with the held entries whose ids it doesn't have (an entry of ours with the same id is the live one), and the ids of the held
+   * entries added, which are taken out again before bookmarks go back to the caller.
+   */
+  private withHeld(ours: readonly Bookmark[]): { wanted: readonly Bookmark[]; heldIds: ReadonlySet<string> } {
     const ids = new Set(ours.map((bookmark) => bookmark.id));
-    return this.held.filter((entry) => !ids.has(entry.id));
+    const extra = this.held.filter((entry) => !ids.has(entry.id));
+    return { wanted: extra.length === 0 ? ours : [...ours, ...extra], heldIds: new Set(extra.map((entry) => entry.id)) };
   }
 
   /** `bookmarks` without the ones whose id is in `ids`. */

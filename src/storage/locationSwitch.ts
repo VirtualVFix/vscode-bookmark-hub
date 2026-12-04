@@ -36,9 +36,7 @@ export async function applySettings(core: StoreCore): Promise<void> {
     // Nothing to move: no open project, or only the folder of the unused mode changed.
     const modeChanged = mode !== core.mode;
     await core.dropOthers();
-    core.mode = mode;
-    core.folder = folder;
-    core.foreignNames = undefined;
+    useLocation(core, mode, folder);
     if (modeChanged || mode === 'folder') {
       core.watch();
       // In `folder` mode the other projects are those of another folder now, even when no project is open.
@@ -67,9 +65,7 @@ export async function applySettings(core: StoreCore): Promise<void> {
     // Other projects edited meanwhile are written to the folder they came from before their states are dropped.
     await core.dropOthers();
     core.open = next;
-    core.mode = mode;
-    core.folder = folder;
-    core.foreignNames = undefined;
+    useLocation(core, mode, folder);
     core.membership = nextVersion();
     for (const state of old) {
       core.retire(state);
@@ -83,6 +79,13 @@ export async function applySettings(core: StoreCore): Promise<void> {
   } finally {
     core.watch();
   }
+}
+
+/** Makes `mode` and `folder` the location in use. The names of other projects seen before belong to the old location. */
+function useLocation(core: StoreCore, mode: StorageMode, folder: string): void {
+  core.mode = mode;
+  core.folder = folder;
+  core.foreignNames = undefined;
 }
 
 /** The items of `items` for which `keep` is true, in order. */

@@ -5,7 +5,7 @@ import { BOOKMARKS_JSON_FILE } from '../constants';
 import type { BookmarkStore, Log } from '../contracts';
 import type { StorageFileSystem } from '../core/storage/fileSystem';
 import { errorMessage, plural } from '../core/storage/messages';
-import { isInsideReal } from '../core/storage/realPaths';
+import { isInsideAnyReal } from '../core/storage/realPaths';
 import { parseBookmarksJson, planImport, type JsonBookmark } from '../core/storage/bookmarksJsonImport';
 import type { NewBookmark } from '../model';
 import type { StorageUi } from './ui';
@@ -70,7 +70,7 @@ function insideOpenFolders(deps: ImportDeps, roots: readonly string[]): (path: s
   return (path) => {
     let answer = answers.get(path);
     if (!answer) {
-      answer = Promise.all(roots.map((root) => isInsideReal(deps.fs, path, root))).then((inside) => inside.some(Boolean));
+      answer = isInsideAnyReal(deps.fs, path, roots);
       answers.set(path, answer);
     }
     return answer;
