@@ -1,6 +1,6 @@
 // Jump order and jump targets, inside a file and across files.
 import * as assert from 'node:assert/strict';
-import { compareFiles, navigationList, pickTarget, type NavPosition } from '../../../src/core/editor/navigation';
+import { compareFiles, navigationList, pickTarget, planJump, type NavPosition, type NavResult } from '../../../src/core/editor/navigation';
 
 interface Mark {
   id: string;
@@ -252,5 +252,253 @@ describe('pickTarget', () => {
     it('gives none with acrossFiles off and wrap off', () => {
       assert.deepEqual(pickTarget([], ROOTS, at(`${P}/a.ts`, 3), 'next', FILE_NO_WRAP), { kind: 'none' });
     });
+  });
+});
+
+describe('BH-10: two files whose names collate equal, file2.ts and file02.ts', () => {
+  const file2 = `${P}/file2.ts`;
+  const file02 = `${P}/file02.ts`;
+
+  it('navigationList gives the same order whatever order the bookmarks come in', () => {
+    const in2 = mark('in2', file2, 5);
+    const in02 = mark('in02', file02, 5);
+    assert.deepEqual(navigationList([in2, in02], ROOTS), navigationList([in02, in2], ROOTS));
+  });
+
+  it('navigationList keeps the bookmarks of each file together', () => {
+    const top2 = mark('top2', file2, 1);
+    const mid02 = mark('mid02', file02, 5);
+    const end2 = mark('end2', file2, 9);
+    for (const input of [
+      [top2, mid02, end2],
+      [mid02, end2, top2],
+    ]) {
+      const paths = navigationList(input, ROOTS).map((bookmark) => bookmark.path);
+      const runs = paths.filter((path, index) => index === 0 || paths[index - 1] !== path);
+      assert.deepEqual([...runs].sort(), [file02, file2].sort(), `order ${paths.join(', ')} splits a file`);
+    }
+  });
+
+  it('file-only Next goes to the next bookmark of the exact file, not the other one on the same line', () => {
+    const in2 = mark('in2', file2, 5);
+    const in02 = mark('in02', file02, 5);
+    for (const input of [
+      [in2, in02],
+      [in02, in2],
+    ]) {
+      const ordered = navigationList(input, ROOTS);
+      assert.deepEqual(pickTarget(ordered, ROOTS, at(file2, 0), 'next', FILE_WRAP), { kind: 'target', bookmark: in2 });
+      assert.deepEqual(pickTarget(ordered, ROOTS, at(file02, 0), 'next', FILE_WRAP), { kind: 'target', bookmark: in02 });
+    }
+  });
+
+  it('file-only Previous goes to the previous bookmark of the exact file, not the other one on the same line', () => {
+    const in2 = mark('in2', file2, 5);
+    const in02 = mark('in02', file02, 5);
+    for (const input of [
+      [in2, in02],
+      [in02, in2],
+    ]) {
+      const ordered = navigationList(input, ROOTS);
+      assert.deepEqual(pickTarget(ordered, ROOTS, at(file2, 9), 'previous', FILE_WRAP), { kind: 'target', bookmark: in2 });
+      assert.deepEqual(pickTarget(ordered, ROOTS, at(file02, 9), 'previous', FILE_WRAP), { kind: 'target', bookmark: in02 });
+    }
+  });
+
+  it('file-only Next with wrap off stops with noMore instead of going to the other file', () => {
+    const ordered = navigationList([mark('top2', file2, 1), mark('mid02', file02, 5)], ROOTS);
+    assert.deepEqual(pickTarget(ordered, ROOTS, at(file2, 3), 'next', FILE_NO_WRAP), { kind: 'noMore' });
+  });
+
+  it('file-only Previous with wrap off stops with noMore instead of going to the other file', () => {
+    const ordered = navigationList([mark('end2', file2, 9), mark('mid02', file02, 5)], ROOTS);
+    assert.deepEqual(pickTarget(ordered, ROOTS, at(file2, 7), 'previous', FILE_NO_WRAP), { kind: 'noMore' });
+  });
+
+  it('file-only Next with wrap on wraps to the first bookmark of the exact file', () => {
+    const mid2 = mark('mid2', file2, 5);
+    const ordered = navigationList([mid2, mark('top02', file02, 1)], ROOTS);
+    assert.deepEqual(pickTarget(ordered, ROOTS, at(file2, 9), 'next', FILE_WRAP), { kind: 'target', bookmark: mid2 });
+  });
+
+  it('file-only Previous with wrap on wraps to the last bookmark of the exact file', () => {
+    const mid2 = mark('mid2', file2, 5);
+    const ordered = navigationList([mid2, mark('end02', file02, 9)], ROOTS);
+    assert.deepEqual(pickTarget(ordered, ROOTS, at(file2, 1), 'previous', FILE_WRAP), { kind: 'target', bookmark: mid2 });
+  });
+
+  it('file-only gives none in a file without bookmarks even when the other file has some', () => {
+    const ordered = navigationList([mark('in02', file02, 5)], ROOTS);
+    assert.deepEqual(pickTarget(ordered, ROOTS, at(file2, 0), 'next', FILE_WRAP), { kind: 'none' });
+    assert.deepEqual(pickTarget(ordered, ROOTS, at(file2, 9), 'previous', FILE_WRAP), { kind: 'none' });
+  });
+
+  /** Jumps `steps` times from `start` across files with wrap on, and returns the ids it lands on. */
+  function walk(ordered: readonly Mark[], start: Mark, direction: 'next' | 'previous', steps: number): string[] {
+    const visited: string[] = [];
+    let position = at(start.path, start.line);
+    for (let step = 0; step < steps; step += 1) {
+      const target = pickTarget(ordered, ROOTS, position, direction, ACROSS_WRAP);
+      assert.equal(target.kind, 'target', `step ${step} from ${start.id} found no target`);
+      if (target.kind !== 'target') {
+        break;
+      }
+      visited.push(target.bookmark.id);
+      position = at(target.bookmark.path, target.bookmark.line);
+    }
+    return visited;
+  }
+
+  for (const direction of ['next', 'previous'] as const) {
+    it(`cross-file ${direction === 'next' ? 'Next' : 'Previous'} visits each file's same-line bookmark once per cycle`, () => {
+      const marks = [mark('a5', `${P}/a.ts`, 5), mark('in2', file2, 5), mark('in02', file02, 5), mark('z5', `${P}/z.ts`, 5)];
+      for (const input of [marks, [...marks].reverse()]) {
+        const ordered = navigationList(input, ROOTS);
+        for (const start of marks) {
+          const visited = walk(ordered, start, direction, marks.length);
+          assert.deepEqual([...visited].sort(), marks.map((m) => m.id).sort(), `from ${start.id}: visited ${visited.join(', ')}`);
+          assert.equal(visited[visited.length - 1], start.id, `from ${start.id}: the cycle ends where it started`);
+        }
+      }
+    });
+  }
+});
+
+describe('BH-21: planJump reads only what the jump needs', () => {
+  const a2 = mark('a2', `${P}/a.ts`, 2);
+  const a5 = mark('a5', `${P}/a.ts`, 5);
+  const a9 = mark('a9', `${P}/a.ts`, 9);
+  const c1 = mark('c1', `${P}/c.ts`, 1);
+  const c4 = mark('c4', `${P}/c.ts`, 4);
+  const q3 = mark('q3', `${Q}/b.ts`, 3);
+  const all = [q3, c4, a9, c1, a2, a5];
+
+  /** A planner input over `bookmarks`, with `missing` paths reported as gone, counting what it is asked. */
+  function source(bookmarks: readonly Mark[], missing: readonly string[] = []) {
+    const counts = { probedPaths: [] as string[], allCalls: 0, fileCalls: [] as string[] };
+    return {
+      counts,
+      fileBookmarks: (path: string): readonly Mark[] => {
+        counts.fileCalls.push(path);
+        // Not sorted on purpose: the planner owns the order.
+        return bookmarks.filter((bookmark) => bookmark.path === path).reverse();
+      },
+      allBookmarks: (): readonly Mark[] => {
+        counts.allCalls += 1;
+        return bookmarks;
+      },
+      existing: async (paths: readonly string[]): Promise<ReadonlySet<string>> => {
+        counts.probedPaths.push(...paths);
+        return new Set(paths.filter((path) => !missing.includes(path)));
+      },
+    };
+  }
+
+  /** What `pickTarget` gives over the bookmarks of existing files, the result the planner must match. */
+  function expected(
+    bookmarks: readonly Mark[],
+    current: NavPosition | undefined,
+    direction: 'next' | 'previous',
+    options: { acrossFiles: boolean; wrap: boolean },
+    missing: readonly string[] = [],
+  ): NavResult<Mark> {
+    const ordered = navigationList(
+      bookmarks.filter((bookmark) => !missing.includes(bookmark.path)),
+      ROOTS,
+    );
+    return pickTarget(ordered, ROOTS, current, direction, options);
+  }
+
+  for (const direction of ['next', 'previous'] as const) {
+    for (const options of [FILE_WRAP, FILE_NO_WRAP]) {
+      it(`file-only ${direction} (wrap ${options.wrap ? 'on' : 'off'}) probes no file and reads no other file's bookmarks`, async () => {
+        for (let line = 0; line <= 10; line += 1) {
+          const input = source(all);
+          const current = at(`${P}/a.ts`, line);
+          await planJump({ direction, current, roots: ROOTS, options, ...input });
+          assert.deepEqual(input.counts.probedPaths, [], `line ${line}: files probed`);
+          assert.equal(input.counts.allCalls, 0, `line ${line}: every bookmark read`);
+          assert.ok(
+            input.counts.fileCalls.every((path) => path === current.path),
+            `line ${line}: read bookmarks of ${input.counts.fileCalls.join(', ')}`,
+          );
+        }
+      });
+
+      it(`file-only ${direction} (wrap ${options.wrap ? 'on' : 'off'}) gives what pickTarget gives over every bookmark`, async () => {
+        for (let line = 0; line <= 10; line += 1) {
+          const current = at(`${P}/a.ts`, line);
+          const result = await planJump({ direction, current, roots: ROOTS, options, ...source(all) });
+          assert.deepEqual(result, expected(all, current, direction, options), `line ${line}`);
+        }
+      });
+    }
+  }
+
+  it('file-only Next wraps to the first bookmark of the file without probing files', async () => {
+    const input = source(all);
+    const result = await planJump({ direction: 'next', current: at(`${P}/a.ts`, 9), roots: ROOTS, options: FILE_WRAP, ...input });
+    assert.deepEqual(result, { kind: 'target', bookmark: a2 });
+    assert.deepEqual(input.counts.probedPaths, []);
+  });
+
+  it('file-only Previous wraps to the last bookmark of the file without probing files', async () => {
+    const input = source(all);
+    const result = await planJump({ direction: 'previous', current: at(`${P}/a.ts`, 1), roots: ROOTS, options: FILE_WRAP, ...input });
+    assert.deepEqual(result, { kind: 'target', bookmark: a9 });
+    assert.deepEqual(input.counts.probedPaths, []);
+  });
+
+  it('file-only gives noMore at the end of the file with wrap off, without probing files', async () => {
+    const input = source(all);
+    const result = await planJump({ direction: 'next', current: at(`${P}/a.ts`, 9), roots: ROOTS, options: FILE_NO_WRAP, ...input });
+    assert.deepEqual(result, { kind: 'noMore' });
+    assert.deepEqual(input.counts.probedPaths, []);
+  });
+
+  it('file-only gives none in a file without bookmarks, without probing files or reading the others', async () => {
+    const input = source(all);
+    const result = await planJump({ direction: 'next', current: at(`${P}/empty.ts`, 0), roots: ROOTS, options: FILE_WRAP, ...input });
+    assert.deepEqual(result, { kind: 'none' });
+    assert.deepEqual(input.counts.probedPaths, []);
+    assert.equal(input.counts.allCalls, 0);
+  });
+
+  it('across files skips the bookmarks of files that are gone', async () => {
+    const missing = [`${P}/c.ts`];
+    const result = await planJump({ direction: 'next', current: at(`${P}/a.ts`, 9), roots: ROOTS, options: ACROSS_WRAP, ...source(all, missing) });
+    assert.deepEqual(result, { kind: 'target', bookmark: q3 });
+  });
+
+  it('across files Previous skips the bookmarks of files that are gone', async () => {
+    const missing = [`${P}/c.ts`];
+    const result = await planJump({ direction: 'previous', current: at(`${Q}/b.ts`, 3), roots: ROOTS, options: ACROSS_WRAP, ...source(all, missing) });
+    assert.deepEqual(result, { kind: 'target', bookmark: a9 });
+  });
+
+  it('across files gives what pickTarget gives over the bookmarks of existing files', async () => {
+    const missing = [`${P}/c.ts`];
+    for (const direction of ['next', 'previous'] as const) {
+      for (const options of [ACROSS_WRAP, ACROSS_NO_WRAP]) {
+        for (const current of [at(`${P}/a.ts`, 0), at(`${P}/a.ts`, 9), at(`${P}/c.ts`, 2), at(`${Q}/b.ts`, 3), at(`${Q}/z.ts`, 0)]) {
+          const result = await planJump({ direction, current, roots: ROOTS, options, ...source(all, missing) });
+          assert.deepEqual(result, expected(all, current, direction, options, missing), `${direction} ${JSON.stringify(options)} from ${current.path}:${current.line}`);
+        }
+      }
+    }
+  });
+
+  it('without a current file skips the bookmarks of files that are gone, even with acrossFiles off', async () => {
+    const missing = [`${P}/a.ts`];
+    const next = await planJump({ direction: 'next', current: undefined, roots: ROOTS, options: FILE_WRAP, ...source(all, missing) });
+    assert.deepEqual(next, { kind: 'target', bookmark: c1 });
+    const previous = await planJump({ direction: 'previous', current: undefined, roots: ROOTS, options: FILE_WRAP, ...source([a2, a5, c1, c4], [`${P}/c.ts`]) });
+    assert.deepEqual(previous, { kind: 'target', bookmark: a5 });
+  });
+
+  it('gives none when every file is gone', async () => {
+    const missing = [`${P}/a.ts`, `${P}/c.ts`, `${Q}/b.ts`];
+    const result = await planJump({ direction: 'next', current: undefined, roots: ROOTS, options: ACROSS_WRAP, ...source(all, missing) });
+    assert.deepEqual(result, { kind: 'none' });
   });
 });

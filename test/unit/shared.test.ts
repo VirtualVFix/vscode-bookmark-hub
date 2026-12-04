@@ -1,12 +1,14 @@
 // The manager's shared helpers: settings, icons, ids, paths, confirmation, row targets.
 import * as assert from 'node:assert/strict';
-import { isBookmarkTarget, isFileTarget, isProjectTarget } from '../../src/contracts';
+import { isBookmarkKeyTarget, isBookmarkTarget, isFileTarget, isProjectTarget } from '../../src/contracts';
 import { needsConfirmation } from '../../src/core/confirm';
 import { bookmarkIconSvg, iconColors, safeCssColor, svgDataUri } from '../../src/core/icons';
 import { isBookmarkId, newBookmarkId, timestamp } from '../../src/core/ids';
 import { isSameOrInside, rebase } from '../../src/core/paths';
 import { parseSettings } from '../../src/core/settings';
-import { DEFAULT_SETTINGS, isBookmarkColor, sameKey } from '../../src/model';
+import { buildTree } from '../../src/core/sideBar/tree';
+import { DEFAULT_SETTINGS, isBookmarkColor, sameKey, type Bookmark } from '../../src/model';
+import { find, mark, options, project } from './sideBar/helpers';
 
 describe('parseSettings', () => {
   it('returns the defaults when nothing is set', () => {
@@ -103,8 +105,171 @@ describe('model and row targets', () => {
   it('recognizes row targets by their fields', () => {
     assert.ok(isProjectTarget({ kind: 'project', project: { name: 'p', root: '/p' }, open: true }));
     assert.ok(isFileTarget({ kind: 'file', projectRoot: '/p', path: '/p/a.ts' }));
-    assert.ok(isBookmarkTarget({ kind: 'bookmark', bookmark: { id: '00000001', projectRoot: '/p' } }));
+    assert.ok(isBookmarkTarget({ kind: 'bookmark', bookmark: COMPLETE }));
     assert.ok(!isBookmarkTarget({ kind: 'bookmark' }));
     assert.ok(!isProjectTarget(undefined));
+  });
+});
+
+/** A bookmark with every field `Bookmark` promises, optional ones left out. */
+const COMPLETE: Bookmark = {
+  id: '0000000a',
+  projectRoot: '/w/alpha',
+  path: '/w/alpha/src/main.ts',
+  line: 4,
+  column: 2,
+  color: 'default',
+  lineText: 'const steps = 10;',
+  created: '2026-11-29T12:00:00Z',
+};
+
+/** `COMPLETE` with one field replaced, or removed when `value` is `MISSING`. */
+const MISSING = Symbol('missing');
+function withField(field: string, value: unknown): Record<string, unknown> {
+  const bookmark: Record<string, unknown> = { ...COMPLETE };
+  if (value === MISSING) {
+    delete bookmark[field];
+  } else {
+    bookmark[field] = value;
+  }
+  return bookmark;
+}
+
+describe('BH-19: row targets check every field their type promises', () => {
+  describe('project rows', () => {
+    const alpha = project('alpha');
+    const gamma = project('gamma');
+    const tree = buildTree(
+      {
+        openProjects: [alpha, project('beta')],
+        openBookmarks: [mark(alpha, 'a1', 'a.ts', 0)],
+        other: { loaded: true, projects: [{ project: gamma, open: false, bookmarks: [mark(gamma, 'g1', 'y.ts', 0)] }] },
+      },
+      options(),
+    );
+
+    it('BH-19: isProjectTarget accepts an open and an other project row of the tree', () => {
+      assert.equal(isProjectTarget(find(tree, 'project alpha')), true);
+      assert.equal(isProjectTarget(find(tree, 'project gamma')), true);
+    });
+
+    it('BH-19: isProjectTarget accepts a project target with open true and with open false', () => {
+      assert.equal(isProjectTarget({ kind: 'project', project: alpha, open: true }), true);
+      assert.equal(isProjectTarget({ kind: 'project', project: gamma, open: false }), true);
+    });
+
+    it('BH-19: isProjectTarget refuses a project target without open', () => {
+      assert.equal(isProjectTarget({ kind: 'project', project: alpha }), false);
+    });
+
+    it('BH-19: isProjectTarget refuses a project target whose open is not a boolean', () => {
+      assert.equal(isProjectTarget({ kind: 'project', project: alpha, open: 'true' }), false);
+      assert.equal(isProjectTarget({ kind: 'project', project: alpha, open: 1 }), false);
+    });
+
+    it('BH-19: isProjectTarget refuses a project without a string root or name', () => {
+      assert.equal(isProjectTarget({ kind: 'project', project: { name: 'alpha' }, open: true }), false);
+      assert.equal(isProjectTarget({ kind: 'project', project: { name: 'alpha', root: 7 }, open: true }), false);
+      assert.equal(isProjectTarget({ kind: 'project', project: { root: '/w/alpha' }, open: true }), false);
+      assert.equal(isProjectTarget({ kind: 'project', open: true }), false);
+    });
+  });
+
+  describe('bookmark rows', () => {
+    const alpha = project('alpha');
+
+    it('BH-19: isBookmarkTarget accepts a bookmark row of the tree', () => {
+      const tree = buildTree(
+        { openProjects: [alpha], openBookmarks: [mark(alpha, 'a1', 'src/main.ts', 3, { label: 'Start', color: 'red', column: 5 })] },
+        options(),
+      );
+      assert.equal(isBookmarkTarget(find(tree, 'bookmark a1')), true);
+    });
+
+    it("BH-19: isBookmarkTarget accepts an agent's bookmark row of the tree", () => {
+      const tree = buildTree({ openProjects: [alpha], openBookmarks: [mark(alpha, 'a1', 'a.ts', 0, { source: 'agent' })] }, options());
+      assert.equal(isBookmarkTarget(find(tree, 'bookmark a1')), true);
+    });
+
+    it('BH-19: isBookmarkTarget accepts a complete bookmark, with and without a label and a source', () => {
+      assert.equal(isBookmarkTarget({ kind: 'bookmark', bookmark: COMPLETE }), true);
+      assert.equal(isBookmarkTarget({ kind: 'bookmark', bookmark: { ...COMPLETE, label: 'Ünïcode ✓' } }), true);
+      assert.equal(isBookmarkTarget({ kind: 'bookmark', bookmark: { ...COMPLETE, source: 'agent' } }), true);
+    });
+
+    it('BH-19: isBookmarkTarget accepts every bookmark color', () => {
+      for (const color of ['default', 'red', 'orange', 'yellow', 'green', 'blue', 'purple']) {
+        assert.equal(isBookmarkTarget({ kind: 'bookmark', bookmark: { ...COMPLETE, color } }), true, color);
+      }
+    });
+
+    it('BH-19: isBookmarkTarget refuses the key-only shape', () => {
+      assert.equal(isBookmarkTarget({ kind: 'bookmark', bookmark: { id: '00000001', projectRoot: '/p' } }), false);
+    });
+
+    it('BH-19: isBookmarkTarget refuses a partial snapshot: key and path without the position', () => {
+      assert.equal(isBookmarkTarget({ kind: 'bookmark', bookmark: { id: '0000000a', projectRoot: '/w/alpha', path: '/w/alpha/src/main.ts' } }), false);
+    });
+
+    const broken: readonly (readonly [field: string, value: unknown, what: string])[] = [
+      ['id', MISSING, 'missing'],
+      ['id', 10, 'a number'],
+      ['projectRoot', MISSING, 'missing'],
+      ['projectRoot', null, 'null'],
+      ['path', MISSING, 'missing'],
+      ['path', 42, 'a number'],
+      ['line', MISSING, 'missing'],
+      ['line', '4', 'a string'],
+      ['line', -1, 'negative'],
+      ['line', 1.5, 'not an integer'],
+      ['line', Number.NaN, 'NaN'],
+      ['line', Number.POSITIVE_INFINITY, 'infinite'],
+      ['column', MISSING, 'missing'],
+      ['column', '2', 'a string'],
+      ['column', -1, 'negative'],
+      ['column', 2.5, 'not an integer'],
+      ['color', MISSING, 'missing'],
+      ['color', 'pink', 'not a bookmark color'],
+      ['color', 3, 'a number'],
+      ['lineText', MISSING, 'missing'],
+      ['lineText', 7, 'a number'],
+      ['created', MISSING, 'missing'],
+      ['created', 1764417600000, 'a number'],
+      ['label', 42, 'a number'],
+      ['source', 'user', 'not a known source'],
+      ['source', true, 'a boolean'],
+    ];
+    for (const [field, value, what] of broken) {
+      it(`BH-19: isBookmarkTarget refuses a bookmark whose ${field} is ${what}`, () => {
+        assert.equal(isBookmarkTarget({ kind: 'bookmark', bookmark: withField(field, value) }), false);
+      });
+    }
+  });
+
+  describe('bookmark keys', () => {
+    it('BH-19: isBookmarkKeyTarget accepts the key-only shape', () => {
+      assert.equal(isBookmarkKeyTarget({ kind: 'bookmark', bookmark: { id: '00000001', projectRoot: '/p' } }), true);
+    });
+
+    it('BH-19: isBookmarkKeyTarget accepts a complete bookmark row and a partial snapshot, which both carry a key', () => {
+      assert.equal(isBookmarkKeyTarget({ kind: 'bookmark', bookmark: COMPLETE }), true);
+      assert.equal(isBookmarkKeyTarget({ kind: 'bookmark', bookmark: { id: '0000000a', projectRoot: '/w/alpha', path: '/w/alpha/src/main.ts' } }), true);
+    });
+
+    it('BH-19: isBookmarkKeyTarget refuses a key without a string id or project root', () => {
+      assert.equal(isBookmarkKeyTarget({ kind: 'bookmark', bookmark: { projectRoot: '/p' } }), false);
+      assert.equal(isBookmarkKeyTarget({ kind: 'bookmark', bookmark: { id: '00000001' } }), false);
+      assert.equal(isBookmarkKeyTarget({ kind: 'bookmark', bookmark: { id: 1, projectRoot: '/p' } }), false);
+      assert.equal(isBookmarkKeyTarget({ kind: 'bookmark', bookmark: { id: '00000001', projectRoot: null } }), false);
+    });
+
+    it('BH-19: isBookmarkKeyTarget refuses other kinds and non-objects', () => {
+      assert.equal(isBookmarkKeyTarget({ kind: 'file', bookmark: { id: '00000001', projectRoot: '/p' } }), false);
+      assert.equal(isBookmarkKeyTarget({ kind: 'bookmark' }), false);
+      assert.equal(isBookmarkKeyTarget({ kind: 'bookmark', bookmark: '00000001' }), false);
+      assert.equal(isBookmarkKeyTarget(undefined), false);
+      assert.equal(isBookmarkKeyTarget(null), false);
+      assert.equal(isBookmarkKeyTarget('bookmark'), false);
+    });
   });
 });

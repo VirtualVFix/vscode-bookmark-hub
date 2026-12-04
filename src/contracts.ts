@@ -1,7 +1,7 @@
 // Interfaces between the sections. Storage (A) implements `BookmarkStore`; Editor (B) and Side bar (C) use it.
 // Every doc comment here is part of the contract. Changes go through the manager.
 import type { Disposable, Event, ExtensionContext } from 'vscode';
-import type { Bookmark, BookmarkKey, BookmarkPatch, NewBookmark, ProjectBookmarks, ProjectInfo, StorageMode } from './model';
+import { isBookmarkColor, type Bookmark, type BookmarkKey, type BookmarkPatch, type NewBookmark, type ProjectBookmarks, type ProjectInfo, type StorageMode } from './model';
 
 /** Where sections write warnings: the "Bookmark Hub" output channel. A `LogOutputChannel` fits. */
 export interface Log {
@@ -106,7 +106,7 @@ export function isProjectTarget(arg: unknown): arg is ProjectTarget {
     return false;
   }
   const project = arg['project'];
-  return isRecord(project) && typeof project['root'] === 'string' && typeof project['name'] === 'string';
+  return isRecord(project) && typeof project['root'] === 'string' && typeof project['name'] === 'string' && typeof arg['open'] === 'boolean';
 }
 
 /** Whether a command argument is a file row. */
@@ -114,13 +114,48 @@ export function isFileTarget(arg: unknown): arg is FileTarget {
   return isRecord(arg) && arg['kind'] === 'file' && typeof arg['projectRoot'] === 'string' && typeof arg['path'] === 'string';
 }
 
-/** Whether a command argument is a bookmark row. */
+/** Whether a command argument is a bookmark row: every field of `Bookmark` is there and has the right type. */
 export function isBookmarkTarget(arg: unknown): arg is BookmarkTarget {
-  if (!isRecord(arg) || arg['kind'] !== 'bookmark') {
+  return isRecord(arg) && arg['kind'] === 'bookmark' && isBookmark(arg['bookmark']);
+}
+
+/** Whether `value` has every field `Bookmark` promises. A row built from outside the store may lack some. */
+function isBookmark(value: unknown): value is Bookmark {
+  if (!isRecord(value)) {
     return false;
   }
-  const bookmark = arg['bookmark'];
-  return isRecord(bookmark) && typeof bookmark['id'] === 'string' && typeof bookmark['projectRoot'] === 'string';
+  return (
+    isKey(value) &&
+    typeof value['path'] === 'string' &&
+    isCount(value['line']) &&
+    isCount(value['column']) &&
+    isBookmarkColor(value['color']) &&
+    typeof value['lineText'] === 'string' &&
+    typeof value['created'] === 'string' &&
+    (value['label'] === undefined || typeof value['label'] === 'string') &&
+    (value['source'] === undefined || value['source'] === 'agent')
+  );
+}
+
+/** Whether `value` is a non-negative integer, as a line or a column is. */
+function isCount(value: unknown): boolean {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0;
+}
+
+/** Whether `value` carries a bookmark's key: a string id and a string project root. */
+function isKey(value: Record<string, unknown>): boolean {
+  return typeof value['id'] === 'string' && typeof value['projectRoot'] === 'string';
+}
+
+/** A command argument that names a bookmark by its key only, like a row that may be a moment old. */
+export interface BookmarkKeyTarget {
+  readonly kind: 'bookmark';
+  readonly bookmark: BookmarkKey;
+}
+
+/** Whether a command argument names a bookmark by its key. A full bookmark row passes too. */
+export function isBookmarkKeyTarget(arg: unknown): arg is BookmarkKeyTarget {
+  return isRecord(arg) && arg['kind'] === 'bookmark' && isRecord(arg['bookmark']) && isKey(arg['bookmark']);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

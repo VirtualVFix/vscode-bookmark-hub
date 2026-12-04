@@ -1,13 +1,14 @@
 // Toggle, Toggle Labeled and the line number menu's add, add labeled and remove.
-import { Uri, window, workspace, type ExtensionContext, type TextDocument, type TextEditor } from 'vscode';
+import { Uri, workspace, type ExtensionContext, type TextDocument, type TextEditor } from 'vscode';
 import { COMMANDS } from '../constants';
 import { normalizeLabel, suggestLabel } from '../core/editor/label';
 import { planToggle, type TogglePlan } from '../core/editor/toggle';
 import { keyOf, type Bookmark, type NewBookmark } from '../model';
 import { readSettings } from '../shared/settings';
-import { isBookmarkable, lineTextAt, pathOf, textTabs } from './documents';
+import { isBookmarkable, lineTextAt, pathOf } from './documents';
 import { EMPTY_LABEL, LABEL_PLACEHOLDER, LABEL_PROMPT, NO_FOLDER, NOT_A_FILE } from './messages';
 import { activeFileEditor, registerCommand, type EditorServices } from './services';
+import { keepTabOpen } from './tabs';
 
 /** The unique lines of the cursors, in the order of the cursors, and the first cursor's column on each. */
 function cursorPlaces(editor: TextEditor): { lines: number[]; columns: Map<number, number> } {
@@ -45,16 +46,6 @@ function canAddTo(services: EditorServices, document: TextDocument): boolean {
     return false;
   }
   return true;
-}
-
-/** Turns a preview tab of `document` into a permanent one, as adding a bookmark is an intent to keep the file. */
-async function keepTabOpen(document: TextDocument): Promise<void> {
-  // A group has one preview tab at most, so this shows the document once per group that previews it.
-  for (const { tab, viewColumn, uri } of textTabs()) {
-    if (tab.isPreview && uri.toString() === document.uri.toString()) {
-      await window.showTextDocument(document, { viewColumn, preview: false, preserveFocus: true });
-    }
-  }
 }
 
 /** A new bookmark on `line` of `document`, labeled when `label` is set. */
@@ -204,9 +195,9 @@ async function gutterRemove(services: EditorServices, arg: unknown): Promise<voi
 
 /** Registers Toggle, Toggle Labeled and the three line number menu commands. */
 export function registerToggleCommands(context: ExtensionContext, services: EditorServices): void {
-  registerCommand(context, COMMANDS.toggle, () => toggleCommand(services));
-  registerCommand(context, COMMANDS.toggleLabeled, () => toggleLabeledCommand(services));
-  registerCommand(context, COMMANDS.gutterAdd, (arg) => gutterAdd(services, arg, false));
-  registerCommand(context, COMMANDS.gutterAddLabeled, (arg) => gutterAdd(services, arg, true));
-  registerCommand(context, COMMANDS.gutterRemove, (arg) => gutterRemove(services, arg));
+  registerCommand(context, services, COMMANDS.toggle, () => toggleCommand(services));
+  registerCommand(context, services, COMMANDS.toggleLabeled, () => toggleLabeledCommand(services));
+  registerCommand(context, services, COMMANDS.gutterAdd, (arg) => gutterAdd(services, arg, false));
+  registerCommand(context, services, COMMANDS.gutterAddLabeled, (arg) => gutterAdd(services, arg, true));
+  registerCommand(context, services, COMMANDS.gutterRemove, (arg) => gutterRemove(services, arg));
 }

@@ -511,6 +511,16 @@ export function textsSince(hooks: EditorTestHooks, mark: number): string[] {
   return messagesSince(hooks, mark).map((message) => message.text);
 }
 
+/** A mark for `loggedSince`: how many lines the editor section has logged so far. */
+export function logMark(hooks: EditorTestHooks): number {
+  return hooks.logged.length;
+}
+
+/** Lines the editor section logged since `mark`. */
+export function loggedSince(hooks: EditorTestHooks, mark: number): { level: string; message: string }[] {
+  return hooks.logged.slice(mark);
+}
+
 /** A position for comparisons. */
 export function pos(line: number, character: number): Position {
   return new Position(line, character);

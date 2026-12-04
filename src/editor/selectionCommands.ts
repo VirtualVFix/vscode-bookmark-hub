@@ -101,8 +101,8 @@ function shrink(services: EditorServices): void {
 
 /** Registers Select Lines, Expand Selection to Next and Previous, and Shrink Selection. */
 export function registerSelectionCommands(context: ExtensionContext, services: EditorServices): void {
-  registerCommand(context, COMMANDS.selectLines, () => selectBookmarkedLines(services));
-  registerCommand(context, COMMANDS.expandSelectionToNext, () => expand(services, 'next'));
-  registerCommand(context, COMMANDS.expandSelectionToPrevious, () => expand(services, 'previous'));
-  registerCommand(context, COMMANDS.shrinkSelection, () => shrink(services));
+  registerCommand(context, services, COMMANDS.selectLines, () => selectBookmarkedLines(services));
+  registerCommand(context, services, COMMANDS.expandSelectionToNext, () => expand(services, 'next'));
+  registerCommand(context, services, COMMANDS.expandSelectionToPrevious, () => expand(services, 'previous'));
+  registerCommand(context, services, COMMANDS.shrinkSelection, () => shrink(services));
 }

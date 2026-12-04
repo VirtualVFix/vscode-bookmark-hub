@@ -31,5 +31,5 @@ async function exportBookmarks(services: EditorServices): Promise<void> {
 
 /** Registers Export. */
 export function registerExportCommand(context: ExtensionContext, services: EditorServices): void {
-  registerCommand(context, COMMANDS.export, () => exportBookmarks(services));
+  registerCommand(context, services, COMMANDS.export, () => exportBookmarks(services));
 }

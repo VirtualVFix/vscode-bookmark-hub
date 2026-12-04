@@ -217,7 +217,7 @@ The `folder` mode keeps the files outside your repositories, so there is nothing
 - Only files saved on disk can have bookmarks. Untitled files, the Search Editor, output and `git:` documents get "Bookmarks work only in files saved on disk."
 - A window without a folder gets "Open a folder to keep bookmarks."
 - A line has one bookmark at most. Toggle removes every bookmark on a line it removes.
-- Adding a bookmark turns a preview tab into a normal tab, so the file stays open.
+- Adding a bookmark, with Toggle or with Add Bookmark in the side bar, turns a preview tab into a normal tab, so the file stays open.
 
 With several cursors, `bookmarkHub.multicursor.toggleMode` decides:
 
@@ -290,7 +290,7 @@ A gutter color setting that is not a plain CSS color (a hex value, a name, `rgb(
 ## Jumping
 Jump to Next and Jump to Previous go through the bookmarks of the open projects only. Bookmarks of other projects are never part of it.
 
-The order is: projects in the order of the workspace folders, then files by path (numbers by value and case ignored, so `file2` comes before `file10`), then bookmarks by line and column. Files that no longer exist are skipped. The file you are in takes its place in that order even when it has no bookmarks.
+The order is: projects in the order of the workspace folders, then files by path (numbers by value and case ignored, so `file2` comes before `file10`; names that differ only in number padding, like `file2.ts` and `file02.ts`, are two files), then bookmarks by line and column. Files that no longer exist are skipped. The file you are in takes its place in that order even when it has no bookmarks.
 
 | Situation | Result |
 |-----------|--------|
@@ -303,7 +303,7 @@ The order is: projects in the order of the workspace folders, then files by path
 | No bookmark in the open projects | "There are no bookmarks to jump to." |
 | No file editor is active | Next goes to the first bookmark in the order, Previous to the last |
 
-- The cursor lands on the bookmark's stored column, kept inside the line. A file that is visible already is used where it is. Another file opens in the current group.
+- The cursor lands on the bookmark's stored column, kept inside the line. A file that changed on disk while it was closed is checked as it opens, so the cursor lands on the bookmark's current line, also on the first jump. A file that is visible already is used where it is. Another file opens in the current group.
 - `revealLocation` `top` puts the line at the top of the editor. `center` centers it, but does not scroll when the target is the line the cursor is already on and it is in view.
 - A side bar click runs Open Bookmark. It opens the file by its absolute path, also for another project, with the same cursor and reveal rules. A file that no longer exists gets the warning "File not found: <path>". You see it only when the file went away before the side bar marked its row as missing, because a missing row has no click action.
 
@@ -397,6 +397,8 @@ Bookmarks stay with their text while you edit. Every open file that has bookmark
 **Undo and redo**:
 
 - Undo of an edit that removed bookmarks brings them back, on the line where their text is again. They keep their label, color and creation time. Redo removes them again.
+- Undo brings them back only when it reverts the edit that removed them, so the text is exactly what it was before that edit. Undoing another edit that puts the same text near the place does not bring a bookmark back.
+- Redo of an inserted line brings back the bookmarks its undo removed, with their label, color and id.
 - Undo brings back only what the edit removed. It does not bring back a bookmark you removed with Toggle, Clear, or the side bar.
 - Bookmarks are put back only where the undo changed text, or one line from it. An undo far from the old place does not pick up a bookmark because the same text happens to be there.
 
@@ -532,6 +534,7 @@ A bookmark whose file doesn't exist stays in storage, so a file that comes back,
 
 - In the side bar the file's rows get a warning icon, are dimmed, and show "File not found" as a tooltip. The check runs when a row is drawn, again when files are created, deleted or renamed in VS Code, and on Refresh. A file that comes back loses its warning on its own.
 - Lists, jumping, Select commands and Export skip missing files.
+- A folder that has taken the place of the file counts as missing too. The storage file keeps the bookmarks. A link to a file works as the file.
 - Relocate... on a missing file row or bookmark row asks you to pick a file. The picker opens in the project root, is titled "Relocate <file name>" where the system shows dialog titles, and its button reads "Relocate". Every bookmark of the old path in that project moves to the picked file.
 - A line has one bookmark. When a bookmark's line in the picked file already has one, that bookmark stays on the old path, and the message says how many stayed: "1 bookmark was not moved: its line in the new file already has a bookmark." or "3 bookmarks were not moved: their lines in the new file already have bookmarks."
 - Remove deletes that one bookmark. Clear on a missing file row removes its bookmarks.
@@ -794,6 +797,7 @@ Bookmark Hub writes to the Bookmark Hub channel in the Output panel, a log chann
 | Error | `The Bookmarks view could not refresh: <error>` | A refresh of the side bar failed |
 | Warning | `Could not set <context key>: <error>` | A menu context key could not be set. Only the title menus suffer |
 | Info | `Could not reveal a bookmark row: <error>` | Follow cursor could not select a row |
+| Info | `Open Bookmark: the bookmark is gone and the row has no place to open.` | Open Bookmark got a key the store doesn't know and no complete bookmark. Nothing opens |
 
 ## For AI agents
 [docs/agents-bookmark-hub.md](docs/agents-bookmark-hub.md) tells coding agents how to work with the bookmarks of a project that uses Bookmark Hub. An agent can't run VS Code commands, so everything goes through the storage file. The guide has four scenarios:
@@ -839,6 +843,7 @@ Agents that can't fetch web pages need the text itself: copy the guide's Scenari
 - A formatter that reorders lines and also rewrites some of them (organize imports that drops a name from one import) can leave the bookmarks of the rewritten lines on their old line numbers, with the new line text.
 - Edits that swap the text of lines in place, like toggling `true` and `false` on two lines with two cursors, move the bookmarks with the text, as a reorder would.
 - A pure delete never matches by text. Select all and Delete removes the bookmarks, and so does a file reloaded empty from disk. Undo brings them back.
+- When an earlier edit and the edit that removed a bookmark fall into one undo step, for example holding Backspace through a bookmarked line after deleting other text in the same run, one Undo goes back before both. The text is then not what it was before the removing edit, and the bookmark doesn't come back.
 - Undo of a whole-file rewrite moves bookmarks by their text again. A bookmark whose text appears on several lines, or whose text the rewrite changed, can end up on a different line than before.
 - Only a document that is shown in a tab keeps its undo history, up to 100 removed bookmarks per file, oldest dropped first. When no tab shows the file, the history is dropped.
 - On VS Code 1.81, deleting the selected row in the side bar moves the selection to the neighbor row.

@@ -1,7 +1,9 @@
 // List, List from All Files and List from All Projects: items, preview while moving, Escape and accept.
 import * as assert from 'node:assert/strict';
+import { basename } from 'node:path';
 import { commands, QuickPickItemKind, Range, Selection, TextEditorRevealType, window, type QuickPick, type QuickPickItem } from 'vscode';
 import { COMMANDS } from '../../../src/constants';
+import { NOTHING_TO_LIST } from '../../../src/editor/messages';
 import {
   activeTextTab,
   addBookmarks,
@@ -13,13 +15,24 @@ import {
   fixturePath,
   fixtureUri,
   hasTab,
+  messageMark,
   missingPath,
   openFixture,
   openQuickPick,
   sleep,
+  startCommand,
+  textsSince,
   useEditorEnv,
   type RunningCommand,
 } from './helpers';
+import {
+  bookmarkedFileReplacedByDirectory,
+  closedFileWithBookmark,
+  NEEDLE,
+  NEEDLE_LINE_AFTER,
+  prependOnDisk,
+  useScratchFiles,
+} from './scratchFiles';
 
 /** The items that aren't separators. */
 function entries(pick: QuickPick<QuickPickItem>): QuickPickItem[] {
@@ -212,3 +225,82 @@ describe('editor: List from All Projects separators', () => {
     assert.ok(otherItem > betaSeparator, 'the beta bookmark sits under the beta separator');
   });
 });
+
+for (const command of [COMMANDS.listFromAllFiles, COMMANDS.listFromAllProjects]) {
+  describe(`editor: ${command} with files changed on disk`, () => {
+    const env = useEditorEnv();
+    const scratch = useScratchFiles();
+
+    /** The list item of a scratch file in alpha, by the relative path it shows as detail. */
+    const itemOf =
+      (path: string) =>
+      (item: QuickPickItem): boolean =>
+        item.detail === `editor/${basename(path)}`;
+
+    it('BH-09: the first preview after lines were prepended to the closed file lands on the moved text, column kept', async () => {
+      assertStoreEmpty(env.store);
+      await addBookmarks(env.store, FILES.lines, [{ line: 3 }]);
+      const bookmark = await closedFileWithBookmark(scratch, env.store, 'list-moved', 4);
+      await prependOnDisk(scratch, bookmark.path);
+      await openFixture(FILES.lines);
+      const { pick } = await openQuickPick(env.hooks, command);
+      await highlight(pick, itemOf(bookmark.path));
+      await eventually(() => assert.equal(cursorOf(window.activeTextEditor), at(bookmark.path, NEEDLE_LINE_AFTER, 4)));
+    });
+
+    it('BH-09: accept after lines were prepended to the closed file lands on the moved text, column kept', async () => {
+      assertStoreEmpty(env.store);
+      await addBookmarks(env.store, FILES.lines, [{ line: 3 }]);
+      const bookmark = await closedFileWithBookmark(scratch, env.store, 'list-moved', 6);
+      await prependOnDisk(scratch, bookmark.path);
+      await openFixture(FILES.lines);
+      const { pick, run } = await openQuickPick(env.hooks, command);
+      await highlight(pick, itemOf(bookmark.path));
+      await accept(run);
+      await eventually(() => {
+        assert.equal(cursorOf(window.activeTextEditor), at(bookmark.path, NEEDLE_LINE_AFTER, 6));
+        assert.equal(activeTextTab()?.isPreview, false);
+      });
+      assert.equal(window.activeTextEditor?.document.lineAt(NEEDLE_LINE_AFTER).text, NEEDLE);
+    });
+
+    it('BH-09: accept after lines were prepended clamps a column past the end of the moved line', async () => {
+      assertStoreEmpty(env.store);
+      await addBookmarks(env.store, FILES.lines, [{ line: 3 }]);
+      const bookmark = await closedFileWithBookmark(scratch, env.store, 'list-moved', 60);
+      await prependOnDisk(scratch, bookmark.path);
+      await openFixture(FILES.lines);
+      const { pick, run } = await openQuickPick(env.hooks, command);
+      await highlight(pick, itemOf(bookmark.path));
+      await accept(run);
+      await eventually(() => assert.equal(cursorOf(window.activeTextEditor), at(bookmark.path, NEEDLE_LINE_AFTER, NEEDLE.length)));
+    });
+
+    it('BH-12: leaves out a bookmark whose file was replaced by a directory, and storage keeps it', async () => {
+      assertStoreEmpty(env.store);
+      await addBookmarks(env.store, FILES.lines, [{ line: 3 }]);
+      const replaced = await bookmarkedFileReplacedByDirectory(scratch, env.store, 'list-replaced');
+      await openFixture(FILES.lines);
+      const { pick } = await openQuickPick(env.hooks, command);
+      assert.deepEqual(
+        entries(pick).map((item) => item.detail),
+        ['editor/lines.txt'],
+      );
+      assert.ok(env.store.get(replaced), 'storage keeps the bookmark of the directory');
+    });
+
+    it('BH-12: says there is nothing to list when the only bookmark is in a file replaced by a directory', async () => {
+      assertStoreEmpty(env.store);
+      await bookmarkedFileReplacedByDirectory(scratch, env.store, 'list-replaced');
+      await openFixture(FILES.lines);
+      const mark = messageMark(env.hooks);
+      const before = env.hooks.lastQuickPick();
+      const run = startCommand(command);
+      await eventually(() => {
+        assert.equal(run.failure(), undefined, `${command} failed`);
+        assert.deepEqual(textsSince(env.hooks, mark), [NOTHING_TO_LIST]);
+      });
+      assert.equal(env.hooks.lastQuickPick(), before, 'no list opened');
+    });
+  });
+}

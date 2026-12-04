@@ -15,13 +15,18 @@ export function compareFiles(a: string, b: string): number {
   return a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
 }
 
+/** A total order on paths: the collation, then the exact path. Paths that collate equal but differ stay apart and keep a stable place. */
+function comparePaths(a: string, b: string): number {
+  return compareFiles(a, b) || (a < b ? -1 : a > b ? 1 : 0);
+}
+
 /** Position of a project in the open projects; unknown projects sort last. */
 function projectIndexOf(projectRoots: readonly string[], projectRoot: string): number {
   const index = projectRoots.indexOf(projectRoot);
   return index === -1 ? projectRoots.length : index;
 }
 
-/** The bookmarks in jump order: project order, then path, line, column. */
+/** The bookmarks in jump order: project order, then path (collation, then exact), line, column. */
 export function navigationList<B extends { path: string; line: number; column: number; projectRoot: string }>(
   bookmarks: readonly B[],
   projectRoots: readonly string[],
@@ -29,15 +34,15 @@ export function navigationList<B extends { path: string; line: number; column: n
   return [...bookmarks].sort(
     (a, b) =>
       projectIndexOf(projectRoots, a.projectRoot) - projectIndexOf(projectRoots, b.projectRoot) ||
-      compareFiles(a.path, b.path) ||
+      comparePaths(a.path, b.path) ||
       a.line - b.line ||
       a.column - b.column,
   );
 }
 
-/** Whether `b` sorts before (negative), in (0) or after (positive) the file the cursor is in. */
+/** Whether `b` sorts before (negative), in (0, the exact same file) or after (positive) the file the cursor is in. */
 function compareToCurrentFile(b: { path: string; projectRoot: string }, projectRoots: readonly string[], current: NavPosition): number {
-  return projectIndexOf(projectRoots, b.projectRoot) - current.projectIndex || compareFiles(b.path, current.path);
+  return projectIndexOf(projectRoots, b.projectRoot) - current.projectIndex || comparePaths(b.path, current.path);
 }
 
 function result<B>(bookmark: B | undefined, otherwise: NavResult<B>): NavResult<B> {
@@ -77,4 +82,35 @@ export function pickTarget<B extends { path: string; line: number; projectRoot: 
   };
   const further = forward ? ordered.find(isFurther) : ordered.filter(isFurther).pop();
   return result(further ?? (options.wrap ? edge(ordered) : undefined), { kind: 'noMore' });
+}
+
+/** What a jump needs to find its target: where the cursor is, the settings, and ways to read bookmarks and files. */
+export interface JumpInput<B> {
+  readonly direction: 'next' | 'previous';
+  readonly current: NavPosition | undefined;
+  readonly roots: readonly string[];
+  readonly options: { acrossFiles: boolean; wrap: boolean };
+  /** The bookmarks of one file. */
+  readonly fileBookmarks: (path: string) => readonly B[];
+  /** Every bookmark of the open projects. */
+  readonly allBookmarks: () => readonly B[];
+  /** The paths among `paths` whose files exist. */
+  readonly existing: (paths: readonly string[]) => Promise<ReadonlySet<string>>;
+}
+
+/** The bookmark Jump to Next or Previous goes to, reading only the bookmarks and files the jump needs. */
+export async function planJump<B extends { path: string; line: number; column: number; projectRoot: string }>(input: JumpInput<B>): Promise<NavResult<B>> {
+  const { current, roots } = input;
+  if (current !== undefined && !input.options.acrossFiles) {
+    // Only the current file counts, and it is open, so neither the other files' bookmarks nor a file probe is needed.
+    const inFile = input.fileBookmarks(current.path).filter((bookmark) => projectIndexOf(roots, bookmark.projectRoot) === current.projectIndex);
+    return pickTarget(navigationList(inFile, roots), roots, current, input.direction, input.options);
+  }
+  const all = input.allBookmarks();
+  const existing = await input.existing(all.map((bookmark) => bookmark.path));
+  const ordered = navigationList(
+    all.filter((bookmark) => existing.has(bookmark.path)),
+    roots,
+  );
+  return pickTarget(ordered, roots, current, input.direction, input.options);
 }

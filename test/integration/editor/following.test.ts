@@ -277,6 +277,68 @@ describe('editor: following edits', () => {
     await eventually(() => assert.equal(current(env.store, bookmark).line, 3));
   });
 
+  it('BH-11: undo of an edit to the surviving brace does not bring back the deleted brace\'s bookmark, undo of the delete does', async () => {
+    await setSetting('keepOnLineDelete', false);
+    const document = (await openFixture(FILES.lines)).document;
+    // Two matching braces with one line between them: lines 3 and 5.
+    const braces = new WorkspaceEdit();
+    braces.replace(document.uri, document.lineAt(5).range, '}');
+    braces.replace(document.uri, document.lineAt(3).range, '}');
+    assert.ok(await workspace.applyEdit(braces));
+    assert.equal(document.lineAt(3).text, '}');
+    assert.equal(document.lineAt(5).text, '}');
+    const [bookmark] = await addBookmarks(env.store, FILES.lines, [{ line: 3, label: 'upper brace', color: 'red' }]);
+    assert.ok(bookmark);
+
+    await pressKey(document, 'editor.action.deleteLines', { cursors: [[3, 0]] });
+    await eventually(() => assert.equal(env.store.get(bookmark), undefined));
+    // The surviving brace is now on line 4. Edit it, then undo that edit only.
+    assert.equal(document.lineAt(4).text, '}');
+    await pressKey(document, 'type', { cursors: [[4, 1]], args: { text: ';' } });
+    assert.equal(document.lineAt(4).text, '};');
+    await pressKey(document, 'undo');
+    assert.equal(document.lineAt(4).text, '}');
+    await sleep(300);
+    assert.equal(env.store.get(bookmark), undefined, 'the bookmark did not come back on the surviving brace');
+
+    // Undoing the delete brings it back on the upper brace, with its id.
+    await pressKey(document, 'undo');
+    assert.equal(document.lineAt(3).text, '}');
+    await eventually(() => assert.equal(current(env.store, bookmark).line, 3));
+    const back = current(env.store, bookmark);
+    assert.equal(back.id, bookmark.id);
+    assert.equal(back.label, 'upper brace');
+    assert.equal(back.color, 'red');
+    assert.equal(back.created, bookmark.created);
+    assert.deepEqual(linesOf(env.store, FILES.lines), [3]);
+  });
+
+  it('BH-14: redo of an inserted line brings back the bookmark its undo removed, with id, label, color and creation time', async () => {
+    await setSetting('keepOnLineDelete', false);
+    const document = (await openFixture(FILES.lines)).document;
+    const insert = new WorkspaceEdit();
+    insert.insert(document.uri, new Position(7, 0), 'inserted line\n');
+    assert.ok(await workspace.applyEdit(insert));
+    assert.equal(document.lineAt(7).text, 'inserted line');
+    const [bookmark] = await addBookmarks(env.store, FILES.lines, [{ line: 7, column: 3, label: 'new line', color: 'blue' }]);
+    assert.ok(bookmark);
+
+    await pressKey(document, 'undo');
+    assert.equal(document.lineAt(7).text, '07 hazel nut');
+    await eventually(() => assert.equal(env.store.get(bookmark), undefined));
+
+    await pressKey(document, 'redo');
+    assert.equal(document.lineAt(7).text, 'inserted line');
+    await eventually(() => assert.ok(env.store.get(bookmark), 'bookmark back after redo'));
+    const back = current(env.store, bookmark);
+    assert.equal(back.id, bookmark.id);
+    assert.equal(back.line, 7);
+    assert.equal(back.lineText, 'inserted line');
+    assert.equal(back.label, 'new line');
+    assert.equal(back.color, 'blue');
+    assert.equal(back.created, bookmark.created);
+  });
+
   it('a multi-cursor delete of two big blocks removes the bookmarks on their lines, and undo brings them back', async () => {
     const [inFirst, kept, inSecond] = await addBookmarks(env.store, FILES.lines, [{ line: 3 }, { line: 9 }, { line: 12 }]);
     assert.ok(inFirst && kept && inSecond);

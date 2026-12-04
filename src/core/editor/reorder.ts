@@ -31,6 +31,15 @@ export interface ReorderInput {
   readonly writesText: boolean;
 }
 
+/**
+ * Counters a test can pass to `followReorderedText` to see how much work one event took.
+ * `visits`: texts a walk of the text graph took up. `retained`: entries the event kept: component labels and reach marks.
+ */
+export interface ReorderStats {
+  visits: number;
+  retained: number;
+}
+
 /** A bookmark that stayed on its line while the line took new text. */
 interface Candidate {
   readonly bookmark: TrackedBookmark;
@@ -145,65 +154,184 @@ function preEventTextOf(input: ReorderInput): (line: number) => string | undefin
 }
 
 /**
- * How the texts of the changed lines lead to one another: each text points to the texts its lines said before the event.
- * Built once per event, so a move's chain is a set lookup instead of a walk over the lines.
+ * How the texts of the changed lines lead to one another: an edge runs from the text a line said before the event to the
+ * text it says now. Built once per event, with its strongly connected components, so a move's chain is a lookup (same
+ * component) or a short search that the components' order prunes, never a cached set per landing.
  */
 class TextChains {
-  /** Texts a line said before the event, by the text the line says now, turned around: old text to new texts. */
-  private readonly sources = new Map<string, Set<string>>();
-  /** Texts reaching one that has a line whose old line can't be told. */
-  private readonly reachesUnknown: Set<string>;
-  private readonly closing = new Map<string, Set<string>>();
+  private readonly ids = new Map<string, number>();
+  /** `adjacency[u]` lists the texts that lines which said `u` say now. */
+  private readonly adjacency: number[][] = [];
+  /** Component of each text, numbered in the order Tarjan finishes them: an edge never runs to a higher number. */
+  private readonly component: Int32Array;
+  /** Texts reachable from a line whose old line can't be told. */
+  private readonly reachesUnknown: Uint8Array;
+  /** One marker array for every search of the event: `seen[u] === searchId` means visited by the current search. */
+  private readonly seen: Int32Array;
+  private searchId = 0;
 
   constructor(
     index: ReadonlyMap<string, readonly number[]>,
     readonly preEventText: (line: number) => string | undefined,
+    private readonly stats?: ReorderStats,
   ) {
-    const unknown: string[] = [];
+    const unknown: number[] = [];
     for (const [text, lines] of index) {
+      const now = this.idOf(text);
       for (const line of lines) {
         const before = preEventText(line);
         if (before === undefined) {
-          unknown.push(text);
+          unknown.push(now);
         } else {
-          const from = this.sources.get(before);
-          if (from === undefined) {
-            this.sources.set(before, new Set([text]));
-          } else {
-            from.add(text);
-          }
+          this.adjacency[this.idOf(before)]?.push(now);
         }
       }
     }
-    this.reachesUnknown = this.reachBackFrom(unknown);
+    this.component = this.findComponents();
+    this.seen = new Int32Array(this.adjacency.length);
+    this.reachesUnknown = this.reachFrom(unknown);
+    if (this.stats) {
+      // The component labels, and the marks of what unknown lines reach.
+      this.stats.retained += this.adjacency.length + this.reachesUnknown.reduce((count, mark) => count + mark, 0);
+    }
   }
 
-  /** Every text that leads to one of `targets` through the chain, those included. */
-  private reachBackFrom(targets: readonly string[]): Set<string> {
-    const reached = new Set(targets);
-    const pending = [...reached];
-    for (let text = pending.pop(); text !== undefined; text = pending.pop()) {
-      for (const source of this.sources.get(text) ?? []) {
-        if (!reached.has(source)) {
-          reached.add(source);
-          pending.push(source);
+  private idOf(text: string): number {
+    let id = this.ids.get(text);
+    if (id === undefined) {
+      id = this.adjacency.length;
+      this.ids.set(text, id);
+      this.adjacency.push([]);
+    }
+    return id;
+  }
+
+  /** Tarjan's components of the text graph, without recursion. Visits each text once. */
+  private findComponents(): Int32Array {
+    const count = this.adjacency.length;
+    const order = new Int32Array(count).fill(-1);
+    const low = new Int32Array(count);
+    const component = new Int32Array(count).fill(-1);
+    const stack: number[] = [];
+    const nextEdge = new Int32Array(count);
+    let counter = 0;
+    let components = 0;
+    for (let root = 0; root < count; root += 1) {
+      if (order[root] !== -1) {
+        continue;
+      }
+      const path = [root];
+      order[root] = low[root] = counter++;
+      stack.push(root);
+      if (this.stats) {
+        this.stats.visits += 1;
+      }
+      while (path.length > 0) {
+        const node = path[path.length - 1] ?? root;
+        const edges = this.adjacency[node] ?? [];
+        const edge = nextEdge[node] ?? 0;
+        if (edge < edges.length) {
+          nextEdge[node] = edge + 1;
+          const next = edges[edge] ?? node;
+          if (order[next] === -1) {
+            order[next] = low[next] = counter++;
+            stack.push(next);
+            path.push(next);
+            if (this.stats) {
+              this.stats.visits += 1;
+            }
+          } else if (component[next] === -1) {
+            low[node] = Math.min(low[node] ?? 0, order[next] ?? 0);
+          }
+          continue;
+        }
+        path.pop();
+        const parent = path[path.length - 1];
+        if (parent !== undefined) {
+          low[parent] = Math.min(low[parent] ?? 0, low[node] ?? 0);
+        }
+        if (low[node] === order[node]) {
+          for (let member = stack.pop(); member !== undefined; member = stack.pop()) {
+            component[member] = components;
+            if (member === node) {
+              break;
+            }
+          }
+          components += 1;
         }
       }
     }
-    return reached;
+    return component;
+  }
+
+  /** Marks every text reachable from `starts`, those included. */
+  private reachFrom(starts: readonly number[]): Uint8Array {
+    const marks = new Uint8Array(this.adjacency.length);
+    const pending: number[] = [];
+    for (const start of starts) {
+      if (marks[start] === 0) {
+        marks[start] = 1;
+        pending.push(start);
+      }
+    }
+    for (let node = pending.pop(); node !== undefined; node = pending.pop()) {
+      if (this.stats) {
+        this.stats.visits += 1;
+      }
+      for (const next of this.adjacency[node] ?? []) {
+        if (marks[next] === 0) {
+          marks[next] = 1;
+          pending.push(next);
+        }
+      }
+    }
+    return marks;
   }
 
   /** Whether the chain that starts at `text` ends on `landing` or on a line whose old line can't be told. */
   closes(text: string, landing: string): boolean {
-    if (this.reachesUnknown.has(text)) {
+    // The search runs forward from the landing, along the edges, and looks for `text`.
+    const textId = this.ids.get(text);
+    const landingId = this.ids.get(landing);
+    if (textId !== undefined && this.reachesUnknown[textId] === 1) {
       return true;
     }
-    let reached = this.closing.get(landing);
-    if (reached === undefined) {
-      reached = this.reachBackFrom([landing]);
-      this.closing.set(landing, reached);
+    if (textId === undefined || landingId === undefined) {
+      // A text no changed line mentions leads nowhere, so only the landing itself matches.
+      return text === landing;
     }
-    return reached.has(text);
+    if (textId === landingId) {
+      return true;
+    }
+    const textComponent = this.component[textId] ?? 0;
+    const landingComponent = this.component[landingId] ?? 0;
+    if (textComponent === landingComponent) {
+      return true;
+    }
+    // Edges never lead to a higher component number, so a text numbered above the landing's is out of reach.
+    return textComponent < landingComponent && this.search(landingId, textId, textComponent);
+  }
+
+  /** Whether `target` is reachable from `start`, looking only at components numbered `floor` or higher. */
+  private search(start: number, target: number, floor: number): boolean {
+    this.searchId += 1;
+    this.seen[start] = this.searchId;
+    const pending = [start];
+    for (let node = pending.pop(); node !== undefined; node = pending.pop()) {
+      if (this.stats) {
+        this.stats.visits += 1;
+      }
+      for (const next of this.adjacency[node] ?? []) {
+        if (next === target) {
+          return true;
+        }
+        if (this.seen[next] !== this.searchId && (this.component[next] ?? 0) >= floor) {
+          this.seen[next] = this.searchId;
+          pending.push(next);
+        }
+      }
+    }
+    return false;
   }
 }
 
@@ -308,15 +436,16 @@ function placeCandidates(
 
 /**
  * Moves bookmarks that typing left on a line to the line their old text went to, for an event that reordered lines. A
- * bookmark keeps its place when no free changed line has its old text. Returns `after` when nothing moves.
+ * bookmark keeps its place when no free changed line has its old text. Returns `after` when nothing moves. `stats`, when
+ * given, adds this event's work to its counters.
  */
-export function followReorderedText(input: ReorderInput): TrackedBookmark[] {
+export function followReorderedText(input: ReorderInput, stats?: ReorderStats): TrackedBookmark[] {
   const { candidates, fixedLines } = findCandidates(input);
   if (candidates.length === 0) {
     return [...input.after];
   }
   const index = indexLines(input.newLines, input.ranges);
-  const chains = new TextChains(index, preEventTextOf(input));
+  const chains = new TextChains(index, preEventTextOf(input), stats);
   const placed = placeCandidates(candidates, fixedLines, index, (candidate, line) => closesChain(chains, candidate, line));
   const oldTexts = new Map(candidates.map((c) => [c.bookmark.id, c.oldText]));
   return input.after.map((bookmark) => {
