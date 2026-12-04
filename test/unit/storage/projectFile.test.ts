@@ -1,11 +1,13 @@
-// One storage file on a fake file system: load with retry and backup, the moved-root rewrite, atomic saves,
-// merging with changes made by another window, deletion of empty projects and outside-change detection.
+// One storage file on a fake file system: load with retries and backup, the moved-root rewrite, atomic saves,
+// merging with changes made by another window, deletion of empty projects, outside-change detection, and
+// short entries completed on every read.
 import * as assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { serializeStorageFile } from '../../../src/core/storage/format';
-import { ProjectFile } from '../../../src/core/storage/projectFile';
+import { ProjectFile, READ_RETRY_DELAYS_MS } from '../../../src/core/storage/projectFile';
 import type { Bookmark } from '../../../src/model';
 import { FakeFileSystem, RecordingLog, WRITE_OPERATIONS } from './fakeFileSystem';
-import { bookmark, bookmarksInText, plainById, storageText } from './helpers';
+import { bookmark, bookmarksInText, idsOf, plainById, storageText } from './helpers';
 
 const ROOT = '/w/alpha';
 const PROJECT = { name: 'alpha', root: ROOT };
@@ -24,20 +26,24 @@ interface Setup {
   readonly file: ProjectFile;
 }
 
-/** A `ProjectFile` for alpha's `.vscode/bookmark-hub.json` on a fake disk that has only `/w/alpha`. */
-function setup(options: { rewriteMovedRoot?: boolean } = {}): Setup {
+/** A `ProjectFile` for alpha's `.vscode/bookmark-hub.json` on a fake disk that has only `/w/alpha`. Three retries without a wait by default. */
+function setup(options: { rewriteMovedRoot?: boolean; retryDelaysMs?: readonly number[] } = {}): Setup {
   const fs = new FakeFileSystem([ROOT]);
   const log = new RecordingLog();
-  const file = new ProjectFile({
+  return { fs, log, file: fileOn(fs, log, options) };
+}
+
+/** A `ProjectFile` for alpha's storage file on `fs`. Two of them on one `fs` stand for two windows. `retryDelaysMs: undefined` keeps the default. */
+function fileOn(fs: FakeFileSystem, log: RecordingLog, options: { rewriteMovedRoot?: boolean; retryDelaysMs?: readonly number[] | undefined } = {}): ProjectFile {
+  return new ProjectFile({
     path: FILE,
     project: PROJECT,
     fs,
     log,
     rewriteMovedRoot: options.rewriteMovedRoot ?? true,
-    retryDelayMs: 0,
+    ...('retryDelaysMs' in options ? (options.retryDelaysMs === undefined ? {} : { retryDelaysMs: options.retryDelaysMs }) : { retryDelaysMs: [0, 0, 0] }),
     tempSuffix: () => 'abc123',
   });
-  return { fs, log, file };
 }
 
 /** Writes alpha's storage file as another window would. */
@@ -113,7 +119,7 @@ describe('storage ProjectFile: load', () => {
   it('logs one warning for a file with skipped entries', async () => {
     const { fs, log, file } = setup();
     const raw = JSON.parse(storageText(PROJECT, [A])) as { bookmarks: unknown[] };
-    raw.bookmarks.push({ id: 'bad', path: '/w/alpha/x.ts', line: 1, column: 0 }, { id: '000000ee', path: '', line: 1, column: 0 });
+    raw.bookmarks.push({ id: '000000dd', path: '/w/alpha/x.ts', column: 0 }, { id: '000000ee', path: '', line: 1, column: 0 });
     fs.writeOutside(FILE, JSON.stringify(raw));
     const result = await file.load();
     assert.deepEqual(
@@ -217,19 +223,19 @@ describe('storage ProjectFile: unreadable files', () => {
     assert.deepEqual(log.warnings, []);
   });
 
-  it('copies a file that fails twice to <path>.bak', async () => {
+  it('copies a file that fails on every try to <path>.bak', async () => {
     const { fs, file } = setup();
     writeFromOutside(fs, [A]);
     const original = fs.textOf(FILE);
-    fs.failNextReads(FILE, 2);
+    fs.failNextReads(FILE, 4);
     await file.load();
     assert.equal(fs.textOf(BACKUP), original);
   });
 
-  it('starts empty when the file fails twice', async () => {
+  it('starts empty when the file fails on every try', async () => {
     const { fs, file } = setup();
     writeFromOutside(fs, [A]);
-    fs.failNextReads(FILE, 2);
+    fs.failNextReads(FILE, 4);
     const result = await file.load();
     assert.deepEqual(result.bookmarks, []);
   });
@@ -237,7 +243,7 @@ describe('storage ProjectFile: unreadable files', () => {
   it('warns with the names of the file and its backup', async () => {
     const { fs, log, file } = setup();
     writeFromOutside(fs, [A]);
-    fs.failNextReads(FILE, 2);
+    fs.failNextReads(FILE, 4);
     await file.load();
     assert.ok(
       log.warnings.some((w) => w.includes(FILE) && w.includes(BACKUP)),
@@ -253,11 +259,11 @@ describe('storage ProjectFile: unreadable files', () => {
     assert.equal(fs.textOf(BACKUP), '{ "version": 1, "proj');
   });
 
-  it('reads the file twice before giving up', async () => {
+  it('reads the file once plus once per retry delay before giving up', async () => {
     const { fs, file } = setup();
     fs.writeOutside(FILE, 'not json');
     await file.load();
-    assert.equal(fs.callsOf('readText').filter((c) => c.path === FILE).length, 2);
+    assert.equal(fs.callsOf('readText').filter((c) => c.path === FILE).length, 4);
   });
 
   it('replaces the unreadable file on the next save', async () => {
@@ -746,5 +752,509 @@ describe('storage ProjectFile: deleteFile', () => {
     const { file } = setup();
     await file.load();
     await file.deleteFile();
+  });
+});
+
+/** Reads of alpha's storage file so far. */
+function readsOfFile(fs: FakeFileSystem): number {
+  return fs.callsOf('readText').filter((c) => c.path === FILE).length;
+}
+
+describe('storage ProjectFile: a write in progress', () => {
+  const HALF_WRITTEN = '{ "version": 1, "project": { "name": "alpha", "root": "/w/alpha" }, "bookmarks": [ { "id": "000';
+
+  it('loads the content fixed before the second try', async () => {
+    const { fs, file } = setup();
+    fs.writeOutside(FILE, HALF_WRITTEN);
+    fs.afterRead(FILE, (count) => {
+      if (count === 1) {
+        writeFromOutside(fs, [A, B]);
+      }
+    });
+    const result = await file.load();
+    assert.deepEqual(plainById(result.bookmarks), plainById([A, B]));
+  });
+
+  it('makes no backup when the file is fixed before the second try', async () => {
+    const { fs, file } = setup();
+    fs.writeOutside(FILE, HALF_WRITTEN);
+    fs.afterRead(FILE, (count) => {
+      if (count === 1) {
+        writeFromOutside(fs, [A]);
+      }
+    });
+    await file.load();
+    assert.ok(!fs.exists(BACKUP), 'backed up a file that was fixed before the next try');
+    assert.deepEqual(fs.callsOf('copy'), []);
+  });
+
+  it('logs no warning when the file is fixed before the second try', async () => {
+    const { fs, log, file } = setup();
+    fs.writeOutside(FILE, HALF_WRITTEN);
+    fs.afterRead(FILE, (count) => {
+      if (count === 1) {
+        writeFromOutside(fs, [A]);
+      }
+    });
+    await file.load();
+    assert.deepEqual(log.warnings, []);
+  });
+
+  it('loads the content fixed before the last try, with no backup', async () => {
+    const { fs, file } = setup();
+    fs.writeOutside(FILE, HALF_WRITTEN);
+    fs.afterRead(FILE, (count) => {
+      if (count === 3) {
+        writeFromOutside(fs, [C]);
+      }
+    });
+    const result = await file.load();
+    assert.deepEqual(plainById(result.bookmarks), plainById([C]));
+    assert.ok(!fs.exists(BACKUP));
+  });
+
+  it('remembers the stamp of the fixed file it read', async () => {
+    const { fs, file } = setup();
+    fs.writeOutside(FILE, HALF_WRITTEN);
+    fs.afterRead(FILE, (count) => {
+      if (count === 1) {
+        writeFromOutside(fs, [A]);
+      }
+    });
+    await file.load();
+    assert.deepEqual(file.stamp, await fs.stat(FILE));
+    assert.equal(await file.changedOnDisk(), false);
+  });
+
+  it('stops reading at the first good try', async () => {
+    const { fs, file } = setup();
+    fs.writeOutside(FILE, HALF_WRITTEN);
+    fs.afterRead(FILE, (count) => {
+      if (count === 1) {
+        writeFromOutside(fs, [A]);
+      }
+    });
+    await file.load();
+    assert.equal(readsOfFile(fs), 2);
+  });
+
+  it('backs up the broken content when the file is broken on every try', async () => {
+    const { fs, file } = setup();
+    fs.writeOutside(FILE, HALF_WRITTEN);
+    const result = await file.load();
+    assert.deepEqual(result.bookmarks, []);
+    assert.equal(fs.textOf(BACKUP), HALF_WRITTEN);
+  });
+
+  it('warns once, naming the file and its backup, when the file is broken on every try', async () => {
+    const { fs, log, file } = setup();
+    fs.writeOutside(FILE, HALF_WRITTEN);
+    await file.load();
+    assert.equal(log.warnings.length, 1, JSON.stringify(log.warnings));
+    assert.ok(log.warnings[0]?.includes(FILE) && log.warnings[0].includes(BACKUP), JSON.stringify(log.warnings));
+  });
+
+  it('tries once plus once per retry delay', async () => {
+    const { fs, file } = setup({ retryDelaysMs: [0, 0] });
+    fs.writeOutside(FILE, HALF_WRITTEN);
+    await file.load();
+    assert.equal(readsOfFile(fs), 3);
+  });
+
+  it('tries once and backs up at once with no retry delays', async () => {
+    const { fs, file } = setup({ retryDelaysMs: [] });
+    fs.writeOutside(FILE, HALF_WRITTEN);
+    await file.load();
+    assert.equal(readsOfFile(fs), 1);
+    assert.equal(fs.textOf(BACKUP), HALF_WRITTEN);
+  });
+
+  it('waits the given delays between tries', async () => {
+    const { fs, file } = setup({ retryDelaysMs: [30, 30, 30] });
+    fs.writeOutside(FILE, HALF_WRITTEN);
+    const started = Date.now();
+    await file.load();
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed >= 85, `the tries took ${elapsed} ms, expected at least 90`);
+  });
+
+  it('waits each delay before its own try', async () => {
+    const { fs, file } = setup({ retryDelaysMs: [10, 60] });
+    fs.writeOutside(FILE, HALF_WRITTEN);
+    const times: number[] = [];
+    const started = Date.now();
+    fs.afterRead(FILE, () => {
+      times.push(Date.now() - started);
+    });
+    await file.load();
+    assert.equal(times.length, 3);
+    const [first = 0, second = 0, third = 0] = times;
+    assert.ok(second - first >= 8, `second try after ${second - first} ms, expected about 10`);
+    assert.ok(third - second >= 55, `third try after ${third - second} ms, expected about 60`);
+  });
+
+  it('retries by default when no delays are given', async () => {
+    const fs = new FakeFileSystem([ROOT]);
+    const log = new RecordingLog();
+    const file = fileOn(fs, log, { retryDelaysMs: undefined });
+    fs.writeOutside(FILE, HALF_WRITTEN);
+    fs.afterRead(FILE, (count) => {
+      if (count === 1) {
+        writeFromOutside(fs, [A]);
+      }
+    });
+    const result = await file.load();
+    assert.deepEqual(plainById(result.bookmarks), plainById([A]));
+    assert.ok(!fs.exists(BACKUP));
+  });
+
+  it('has a default of at least three retries that all fit in a second', () => {
+    assert.ok(READ_RETRY_DELAYS_MS.length >= 3, `only ${READ_RETRY_DELAYS_MS.length} retries`);
+    const total = READ_RETRY_DELAYS_MS.reduce((sum: number, ms: number) => sum + ms, 0);
+    assert.ok(total > 0 && total <= 1000, `the retries wait ${total} ms in all`);
+    assert.ok(
+      READ_RETRY_DELAYS_MS.every((ms: number) => Number.isInteger(ms) && ms > 0),
+      JSON.stringify(READ_RETRY_DELAYS_MS),
+    );
+  });
+
+  it('reloadMerged takes the content fixed before its second try', async () => {
+    const { fs, log, file } = await loaded([A]);
+    fs.writeOutside(FILE, HALF_WRITTEN);
+    fs.afterRead(FILE, (count) => {
+      // The load already read the file once.
+      if (count === 2) {
+        writeFromOutside(fs, [A, D]);
+      }
+    });
+    const { bookmarks } = await file.reloadMerged([A]);
+    assert.deepEqual(plainById(bookmarks), plainById([A, D]));
+    assert.deepEqual(log.warnings, []);
+  });
+
+  it('a save merges with the content fixed before its second try, with no backup', async () => {
+    const { fs, file } = await loaded([A]);
+    fs.writeOutside(FILE, HALF_WRITTEN);
+    fs.afterRead(FILE, (count) => {
+      if (count === 2) {
+        writeFromOutside(fs, [A, D]);
+      }
+    });
+    const saved = await file.save([A, B]);
+    assert.ok(!fs.exists(BACKUP), 'backed up a file that was fixed before the next try');
+    assert.deepEqual(plainById(saved), plainById([A, B, D]));
+    assert.deepEqual(onDisk(fs), plainById([A, B, D]));
+  });
+
+  it('a save still backs up a file that is broken on every try', async () => {
+    const { fs, file } = await loaded([A]);
+    fs.writeOutside(FILE, HALF_WRITTEN);
+    await file.save([A, B]);
+    assert.equal(fs.textOf(BACKUP), HALF_WRITTEN);
+  });
+});
+
+describe('storage ProjectFile: short entries', () => {
+  const MAIN = '/w/alpha/src/main.ts';
+  const MAIN_TEXT = ['// main', 'import { x } from "./x";', '', '  export function run(): void {', '\tretry();  ', '}', ''].join('\n');
+
+  /** First 8 hex of the SHA-1 of `text`, computed here independently of the extension. */
+  function sha1Prefix(text: string): string {
+    return createHash('sha1').update(text, 'utf8').digest('hex').slice(0, 8);
+  }
+
+  /** The id a short entry of `path`, `line`, `label` gets when nothing collides. */
+  function shortId(path: string, line: number, label?: string): string {
+    return sha1Prefix(`${path}\n${line}\n${label ?? ''}`);
+  }
+
+  const RUN_ID = shortId(MAIN, 3);
+  const RETRY_ID = shortId(MAIN, 4, 'Retry here');
+
+  /** Alpha's storage file holding `full` bookmarks plus raw `short` entries. */
+  function writeShortFile(fs: FakeFileSystem, short: readonly Record<string, unknown>[], full: readonly Bookmark[] = [], version = 1): void {
+    const data = JSON.parse(storageText(PROJECT, full)) as { version: number; bookmarks: unknown[] };
+    data.version = version;
+    data.bookmarks.push(...short);
+    fs.writeOutside(FILE, JSON.stringify(data, null, 2));
+  }
+
+  /** The two short entries most tests use: one relative and plain, one with a label and the agent mark. */
+  const TWO_SHORT = [
+    { path: 'src/main.ts', line: 3 },
+    { path: MAIN, line: 4, label: 'Retry here', source: 'agent' },
+  ];
+
+  /** A setup with alpha's `src/main.ts` on the fake disk. */
+  function withMain(): Setup {
+    const s = setup();
+    s.fs.writeOutside(MAIN, MAIN_TEXT);
+    return s;
+  }
+
+  /** The bookmark with this id, or a failed assertion. */
+  function byId(bookmarks: readonly Bookmark[], id: string): Bookmark {
+    const found = bookmarks.find((b) => b.id === id);
+    assert.ok(found, `no bookmark ${id} in ${JSON.stringify(bookmarks.map((b) => b.id))}`);
+    return found;
+  }
+
+  /** Info lines that report completed entries. */
+  function completedLines(log: RecordingLog): string[] {
+    return log.infos.filter((line) => line.startsWith('Completed'));
+  }
+
+  it('load completes short entries with deterministic ids and absolute paths', async () => {
+    const { fs, file } = withMain();
+    writeShortFile(fs, TWO_SHORT);
+    const { bookmarks } = await file.load();
+    assert.deepEqual(
+      bookmarks.map((b) => [b.id, b.path, b.line, b.column]).sort(),
+      [
+        [RUN_ID, MAIN, 3, 0],
+        [RETRY_ID, MAIN, 4, 0],
+      ].sort(),
+    );
+  });
+
+  it('load fills a missing lineText with the trimmed text of the line on disk', async () => {
+    const { fs, file } = withMain();
+    writeShortFile(fs, TWO_SHORT);
+    const { bookmarks } = await file.load();
+    assert.equal(byId(bookmarks, RUN_ID).lineText, 'export function run(): void {');
+    assert.equal(byId(bookmarks, RETRY_ID).lineText, 'retry();');
+  });
+
+  it('load reads the line text through the storage file system', async () => {
+    const { fs, file } = withMain();
+    writeShortFile(fs, TWO_SHORT);
+    await file.load();
+    assert.equal(fs.callsOf('readText').filter((c) => c.path === MAIN).length, 1);
+  });
+
+  it('load keeps the agent mark and the label of a short entry', async () => {
+    const { fs, file } = withMain();
+    writeShortFile(fs, TWO_SHORT);
+    const { bookmarks } = await file.load();
+    assert.equal(byId(bookmarks, RETRY_ID).source, 'agent');
+    assert.equal(byId(bookmarks, RETRY_ID).label, 'Retry here');
+    assert.equal(byId(bookmarks, RUN_ID).source, undefined);
+  });
+
+  it('load gives a missing created the load time', async () => {
+    const { fs, file } = withMain();
+    writeShortFile(fs, [{ path: 'src/main.ts', line: 3 }]);
+    const before = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+    const { bookmarks } = await file.load();
+    const after = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+    const created = byId(bookmarks, RUN_ID).created;
+    assert.ok(created >= before && created <= after, `${created} is not between ${before} and ${after}`);
+  });
+
+  it('load gives an empty lineText when the bookmarked file is missing', async () => {
+    const { fs, file } = setup();
+    writeShortFile(fs, [{ path: 'src/gone.ts', line: 0 }]);
+    const { bookmarks } = await file.load();
+    assert.equal(bookmarks.length, 1);
+    assert.equal(bookmarks[0]?.lineText, '');
+  });
+
+  it('load asks for a save after completing entries', async () => {
+    const { fs, file } = withMain();
+    writeShortFile(fs, TWO_SHORT);
+    assert.equal((await file.load()).needsSave, true);
+  });
+
+  it('load logs one info line with the count and the file', async () => {
+    const { fs, log, file } = withMain();
+    writeShortFile(fs, TWO_SHORT);
+    await file.load();
+    assert.deepEqual(completedLines(log), [`Completed 2 short entries in ${FILE}.`]);
+  });
+
+  it('load of a newer version file with short entries logs no completed line', async () => {
+    const { fs, log, file } = withMain();
+    writeShortFile(fs, TWO_SHORT, [A], 2);
+    await file.load();
+    assert.deepEqual(completedLines(log), []);
+  });
+
+  it('load of a newer version file with short entries asks for no save', async () => {
+    const { fs, file } = withMain();
+    writeShortFile(fs, TWO_SHORT, [A], 2);
+    assert.equal((await file.load()).needsSave, false);
+  });
+
+  it('reloadMerged of a newer version file with short entries logs no completed line and asks for no save', async () => {
+    const { fs, log, file } = withMain();
+    writeShortFile(fs, [], [A], 2);
+    await file.load();
+    writeShortFile(fs, TWO_SHORT, [A], 2);
+    const { needsSave } = await file.reloadMerged([A]);
+    assert.deepEqual(completedLines(log), []);
+    assert.equal(needsSave, false);
+  });
+
+  it('load says "entry" for one completed entry', async () => {
+    const { fs, log, file } = withMain();
+    writeShortFile(fs, [{ path: 'src/main.ts', line: 3 }], [A]);
+    await file.load();
+    assert.deepEqual(completedLines(log), [`Completed 1 short entry in ${FILE}.`]);
+  });
+
+  it('load logs no completed line and reads no other file for a file of full entries', async () => {
+    const { fs, log, file } = withMain();
+    writeFromOutside(fs, [A, B]);
+    await file.load();
+    assert.deepEqual(completedLines(log), []);
+    assert.deepEqual(
+      fs.callsOf('readText').map((c) => c.path),
+      [FILE],
+    );
+  });
+
+  it('load does not read a bookmarked file for a short entry that has its lineText', async () => {
+    const { fs, file } = withMain();
+    writeShortFile(fs, [{ path: 'src/main.ts', line: 3, lineText: 'given' }]);
+    const { bookmarks } = await file.load();
+    assert.equal(bookmarks[0]?.lineText, 'given');
+    assert.equal(fs.callsOf('readText').filter((c) => c.path === MAIN).length, 0);
+  });
+
+  it('load completes entries and still warns about the unusable ones', async () => {
+    const { fs, log, file } = withMain();
+    writeShortFile(fs, [{ path: 'src/main.ts', line: 3 }, { path: 'src/main.ts' }, { line: 2 }]);
+    const { bookmarks } = await file.load();
+    assert.deepEqual(
+      bookmarks.map((b) => b.id),
+      [RUN_ID],
+    );
+    assert.deepEqual(completedLines(log), [`Completed 1 short entry in ${FILE}.`]);
+    assert.equal(log.warnings.length, 1, JSON.stringify(log.warnings));
+  });
+
+  it('the save after a load writes every entry in full form, with the agent mark kept', async () => {
+    const { fs, file } = withMain();
+    writeShortFile(fs, TWO_SHORT, [A]);
+    const { bookmarks } = await file.load();
+    await file.save(bookmarks);
+    const text = fs.textOf(FILE);
+    assert.ok(text !== undefined);
+    const stored = (JSON.parse(text) as { bookmarks: Record<string, unknown>[] }).bookmarks;
+    assert.equal(stored.length, 3);
+    for (const entry of stored) {
+      assert.deepEqual(
+        Object.keys(entry).filter((key) => ['id', 'path', 'line', 'column', 'lineText', 'created'].includes(key)),
+        ['id', 'path', 'line', 'column', 'lineText', 'created'],
+        JSON.stringify(entry),
+      );
+    }
+    const retry = stored.find((entry) => entry['id'] === RETRY_ID);
+    assert.equal(retry?.['source'], 'agent');
+    assert.equal(retry?.['path'], MAIN);
+    assert.equal(stored.find((entry) => entry['id'] === RUN_ID)?.['path'], MAIN);
+  });
+
+  it('a load after that save completes nothing and asks for no save', async () => {
+    const { fs, log, file } = withMain();
+    writeShortFile(fs, TWO_SHORT);
+    const { bookmarks } = await file.load();
+    await file.save(bookmarks);
+    const again = await file.load();
+    assert.equal(again.needsSave, false);
+    assert.equal(completedLines(log).length, 1);
+    assert.deepEqual(plainById(again.bookmarks), plainById(bookmarks));
+  });
+
+  it('reloadMerged completes short entries written after the load', async () => {
+    const { fs, file } = withMain();
+    writeFromOutside(fs, [A]);
+    await file.load();
+    writeShortFile(fs, TWO_SHORT, [A]);
+    const { bookmarks } = await file.reloadMerged([A]);
+    assert.deepEqual(idsOf(bookmarks), [A.id, RUN_ID, RETRY_ID].sort());
+    assert.equal(byId(bookmarks, RETRY_ID).lineText, 'retry();');
+    assert.equal(byId(bookmarks, RETRY_ID).source, 'agent');
+  });
+
+  it('reloadMerged asks for a save after completing entries, even without local changes', async () => {
+    const { fs, file } = withMain();
+    writeFromOutside(fs, [A]);
+    await file.load();
+    writeShortFile(fs, TWO_SHORT, [A]);
+    const { needsSave } = await file.reloadMerged([A]);
+    assert.equal(needsSave, true);
+  });
+
+  it('reloadMerged logs one completed line', async () => {
+    const { fs, log, file } = withMain();
+    writeFromOutside(fs, [A]);
+    await file.load();
+    writeShortFile(fs, TWO_SHORT, [A]);
+    await file.reloadMerged([A]);
+    assert.deepEqual(completedLines(log), [`Completed 2 short entries in ${FILE}.`]);
+  });
+
+  it('reloadMerged keeps local changes next to the completed entries', async () => {
+    const { fs, file } = withMain();
+    writeFromOutside(fs, [A]);
+    await file.load();
+    writeShortFile(fs, [{ path: 'src/main.ts', line: 3 }], [A]);
+    const { bookmarks } = await file.reloadMerged([A, C]);
+    assert.deepEqual(idsOf(bookmarks), [A.id, C.id, RUN_ID].sort());
+  });
+
+  it('a save that merges with short entries written outside writes them in full form', async () => {
+    const { fs, log, file } = withMain();
+    writeFromOutside(fs, [A]);
+    await file.load();
+    writeShortFile(fs, TWO_SHORT, [A]);
+    const saved = await file.save([A, B]);
+    assert.deepEqual(idsOf(saved), [A.id, B.id, RUN_ID, RETRY_ID].sort());
+    const retry = onDisk(fs).find((b) => b.id === RETRY_ID);
+    assert.equal(retry?.lineText, 'retry();');
+    assert.equal(retry?.path, MAIN);
+    assert.equal(retry?.source, 'agent');
+    assert.deepEqual(completedLines(log), [`Completed 2 short entries in ${FILE}.`]);
+  });
+
+  it('two windows that read the same short file pick the same ids', async () => {
+    const fs = new FakeFileSystem([ROOT]);
+    fs.writeOutside(MAIN, MAIN_TEXT);
+    writeShortFile(fs, TWO_SHORT, [A]);
+    const first = await fileOn(fs, new RecordingLog()).load();
+    const second = await fileOn(fs, new RecordingLog()).load();
+    assert.deepEqual(idsOf(first.bookmarks), idsOf(second.bookmarks));
+    assert.deepEqual(idsOf(first.bookmarks), [A.id, RUN_ID, RETRY_ID].sort());
+  });
+
+  it('two windows that read the same short file end with one copy of each entry after both save', async () => {
+    const fs = new FakeFileSystem([ROOT]);
+    fs.writeOutside(MAIN, MAIN_TEXT);
+    writeShortFile(fs, TWO_SHORT, [A]);
+    const one = fileOn(fs, new RecordingLog());
+    const two = fileOn(fs, new RecordingLog());
+    const loadedOne = await one.load();
+    const loadedTwo = await two.load();
+    const savedOne = await one.save(loadedOne.bookmarks);
+    const savedTwo = await two.save(loadedTwo.bookmarks);
+    assert.deepEqual(idsOf(onDisk(fs)), [A.id, RUN_ID, RETRY_ID].sort());
+    assert.deepEqual(plainById(savedTwo), plainById(savedOne), 'the second window did not take the first one\'s entries');
+    assert.deepEqual(onDisk(fs), plainById(savedOne));
+  });
+
+  it('the first window takes nothing new from disk after the second window saved the same entries', async () => {
+    const fs = new FakeFileSystem([ROOT]);
+    fs.writeOutside(MAIN, MAIN_TEXT);
+    writeShortFile(fs, TWO_SHORT);
+    const one = fileOn(fs, new RecordingLog());
+    const two = fileOn(fs, new RecordingLog());
+    const loadedOne = await one.load();
+    const loadedTwo = await two.load();
+    const savedOne = await one.save(loadedOne.bookmarks);
+    await two.save(loadedTwo.bookmarks);
+    const reloaded = await one.reloadMerged(savedOne);
+    assert.deepEqual(plainById(reloaded.bookmarks), plainById(savedOne));
+    assert.equal(reloaded.needsSave, false);
   });
 });

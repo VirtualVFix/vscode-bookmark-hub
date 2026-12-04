@@ -1,5 +1,6 @@
 // Serializes and parses the storage file.
-import { isBookmarkId } from '../ids';
+import * as nodePath from 'node:path';
+import { isBookmarkId, shortEntryId, timestamp } from '../ids';
 import { errorMessage } from './messages';
 import { isBookmarkColor, type Bookmark, type ProjectInfo, STORAGE_FILE_VERSION, type StoredBookmark } from '../../model';
 
@@ -11,10 +12,12 @@ export type ParseResult =
       readonly project: ProjectInfo;
       readonly bookmarks: readonly Bookmark[];
       readonly skipped: number;
+      /** How many entries were short: an agent's hand-written entries, completed with ids, absolute paths and defaults. */
+      readonly completed: number;
+      /** Ids of the bookmarks whose `lineText` was missing, so it is `''` until the caller fills it from the file. */
+      readonly needLineText: readonly string[];
     }
   | { readonly ok: false; readonly error: string };
-
-const EPOCH = '1970-01-01T00:00:00Z';
 
 /** Plain string compare, so the order doesn't depend on the locale. */
 function compareText(a: string, b: string): number {
@@ -26,7 +29,7 @@ function compareBookmarks(a: Bookmark, b: Bookmark): number {
   return compareText(a.path, b.path) || a.line - b.line || a.column - b.column || compareText(a.id, b.id);
 }
 
-/** A bookmark as the file holds it: no `projectRoot`, `label` and `color` left out when they have no value. */
+/** A bookmark as the file holds it: no `projectRoot`, `label`, `color` and `source` left out when they have no value. */
 function toStored(bookmark: Bookmark): StoredBookmark {
   return {
     id: bookmark.id,
@@ -37,6 +40,7 @@ function toStored(bookmark: Bookmark): StoredBookmark {
     ...(bookmark.color === 'default' ? {} : { color: bookmark.color }),
     lineText: bookmark.lineText,
     created: bookmark.created,
+    ...(bookmark.source === undefined ? {} : { source: bookmark.source }),
   };
 }
 
@@ -58,30 +62,55 @@ function isNonNegativeInteger(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 0;
 }
 
-/** One raw entry as a bookmark, or undefined when its id, path, line or column is unusable. */
-function readEntry(raw: unknown, projectRoot: string): Bookmark | undefined {
+/** One usable entry before its id is settled. */
+interface Entry {
+  /** The id the file gave it, when it has the form of one. */
+  readonly explicitId: string | undefined;
+  readonly bookmark: Omit<Bookmark, 'id'>;
+  /** Whether an agent left something out: an id, an absolute path, a column, a line text or a creation time. */
+  readonly isShort: boolean;
+  readonly needsLineText: boolean;
+}
+
+/** One raw entry, or undefined when its path, line or column is unusable. A relative path resolves against `projectRoot`. */
+function readEntry(raw: unknown, projectRoot: string, now: string): Entry | undefined {
   if (!isRecord(raw)) {
     return undefined;
   }
-  const { id, path, line, column, label, color, lineText, created } = raw;
-  if (!isBookmarkId(id) || typeof path !== 'string' || path === '' || !isNonNegativeInteger(line) || !isNonNegativeInteger(column)) {
+  const { id, path, line, column, label, color, lineText, created, source } = raw;
+  if (typeof path !== 'string' || path === '' || !isNonNegativeInteger(line)) {
     return undefined;
   }
+  if (column !== undefined && !isNonNegativeInteger(column)) {
+    return undefined;
+  }
+  const absolute = nodePath.isAbsolute(path) ? path : nodePath.resolve(projectRoot, path);
+  const hasLineText = typeof lineText === 'string';
+  const explicitId = isBookmarkId(id) ? id : undefined;
   return {
-    id,
-    projectRoot,
-    path,
-    line,
-    column,
-    ...(typeof label === 'string' && label !== '' ? { label } : {}),
-    color: isBookmarkColor(color) ? color : 'default',
-    lineText: typeof lineText === 'string' ? lineText : '',
-    created: typeof created === 'string' ? created : EPOCH,
+    explicitId,
+    bookmark: {
+      projectRoot,
+      path: absolute,
+      line,
+      column: column ?? 0,
+      ...(typeof label === 'string' && label !== '' ? { label } : {}),
+      color: isBookmarkColor(color) ? color : 'default',
+      lineText: hasLineText ? lineText : '',
+      created: typeof created === 'string' ? created : now,
+      ...(source === 'agent' ? { source } : {}),
+    },
+    isShort: explicitId === undefined || absolute !== path || column === undefined || !hasLineText || typeof created !== 'string',
+    needsLineText: !hasLineText,
   };
 }
 
-/** Reads a storage file's text. `bookmarks[].projectRoot` is the file's `project.root`. */
-export function parseStorageFile(text: string): ParseResult {
+/**
+ * Reads a storage file's text. `bookmarks[].projectRoot` is the file's `project.root`. Short entries are completed: a relative path
+ * resolves against that root, a missing column is 0, a missing `created` is `options.now` (default: the current time), a missing id
+ * comes from `shortEntryId`. A missing `lineText` stays `''` and the id goes to `needLineText`.
+ */
+export function parseStorageFile(text: string, options: { readonly now?: string } = {}): ParseResult {
   let data: unknown;
   try {
     data = JSON.parse(text);
@@ -102,18 +131,49 @@ export function parseStorageFile(text: string): ParseResult {
     return { ok: false, error: 'The bookmarks are not an array.' };
   }
   const info: ProjectInfo = { name: project['name'], root: project['root'] };
-  const seen = new Set<string>();
-  const bookmarks: Bookmark[] = [];
+  const now = options.now ?? timestamp();
+  const entries: Entry[] = [];
   let skipped = 0;
   for (const raw of rawBookmarks as unknown[]) {
-    const bookmark = readEntry(raw, info.root);
-    if (bookmark === undefined || seen.has(bookmark.id)) {
+    const entry = readEntry(raw, info.root, now);
+    if (entry === undefined) {
       skipped++;
-      continue;
+    } else {
+      entries.push(entry);
     }
-    seen.add(bookmark.id);
-    bookmarks.push(bookmark);
+  }
+  // Explicit ids are reserved first, so an id made for a short entry never takes one the file names further down.
+  const taken = new Set<string>();
+  const usable: Entry[] = [];
+  for (const entry of entries) {
+    if (entry.explicitId === undefined) {
+      usable.push(entry);
+    } else if (taken.has(entry.explicitId)) {
+      skipped++;
+    } else {
+      taken.add(entry.explicitId);
+      usable.push(entry);
+    }
+  }
+  const bookmarks: Bookmark[] = [];
+  const needLineText: string[] = [];
+  let completed = 0;
+  for (const entry of usable) {
+    const { bookmark } = entry;
+    const id = entry.explicitId ?? takeShortId(bookmark, taken);
+    bookmarks.push({ id, ...bookmark });
+    completed += entry.isShort ? 1 : 0;
+    if (entry.needsLineText) {
+      needLineText.push(id);
+    }
   }
   bookmarks.sort(compareBookmarks);
-  return { ok: true, version, project: info, bookmarks, skipped };
+  return { ok: true, version, project: info, bookmarks, skipped, completed, needLineText };
+}
+
+/** A derived id for an entry that has none, added to `taken`. */
+function takeShortId(bookmark: Omit<Bookmark, 'id'>, taken: Set<string>): string {
+  const id = shortEntryId(bookmark.path, bookmark.line, bookmark.label, (candidate) => taken.has(candidate));
+  taken.add(id);
+  return id;
 }

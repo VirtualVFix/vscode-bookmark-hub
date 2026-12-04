@@ -14,7 +14,7 @@ export interface StorageFileSystem {
   readText(path: string): Promise<string>;
   /** Writes the file as UTF-8, replacing it. */
   writeText(path: string, text: string): Promise<void>;
-  /** Overwrites `to`. */
+  /** Overwrites `to` in one step: a reader sees the old file or the new one, never none. */
   rename(from: string, to: string): Promise<void>;
   /** No error when missing. */
   delete(path: string): Promise<void>;

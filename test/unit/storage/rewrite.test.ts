@@ -197,3 +197,55 @@ describe('storage rewrite: mergeIntoProject', () => {
     assert.equal(added.length, 2);
   });
 });
+
+describe('storage rewrite: the agent mark', () => {
+  it('rebaseBookmarks keeps source on a moved bookmark', () => {
+    const [moved] = rebaseBookmarks([bookmark('0000000a', { path: '/old/alpha/a.ts', source: 'agent' })], '/old/alpha', '/w/alpha', '/w/alpha', '/');
+    assert.equal(moved?.source, 'agent');
+  });
+
+  it('rebaseBookmarks keeps source on a bookmark outside the old root', () => {
+    const [kept] = rebaseBookmarks([bookmark('0000000a', { path: '/w/outside/b.ts', source: 'agent' })], '/old/alpha', '/w/alpha', '/w/alpha', '/');
+    assert.equal(kept?.source, 'agent');
+  });
+
+  it('rebaseBookmarks adds no source to the user\'s bookmarks', () => {
+    const [moved] = rebaseBookmarks([bookmark('0000000a', { path: '/old/alpha/a.ts' })], '/old/alpha', '/w/alpha', '/w/alpha', '/');
+    assert.equal(moved?.source, undefined);
+  });
+
+  it('mergeIntoProject keeps source on an added bookmark', () => {
+    const incoming = bookmark('0000000a', { projectRoot: '/w/beta', source: 'agent' });
+    const { added } = mergeIntoProject([], [incoming], '/w/alpha', idSource([]).newId);
+    assert.equal(added[0]?.source, 'agent');
+  });
+
+  it('mergeIntoProject keeps source on a bookmark that gets a new id after a clash', () => {
+    const existing = bookmark('0000000a', { line: 1 });
+    const incoming = bookmark('0000000a', { line: 2, source: 'agent' });
+    const { added } = mergeIntoProject([existing], [incoming], '/w/alpha', idSource(['000000f1']).newId);
+    assert.equal(added[0]?.id, '000000f1');
+    assert.equal(added[0]?.source, 'agent');
+  });
+
+  it('mergeIntoProject treats the same bookmark with and without the mark as a clash, not a duplicate', () => {
+    const existing = bookmark('0000000a');
+    const incoming = bookmark('0000000a', { source: 'agent' });
+    const { all } = mergeIntoProject([existing], [incoming], '/w/alpha', idSource(['000000f1']).newId);
+    assert.deepEqual(idsOf(all), ['0000000a', '000000f1']);
+  });
+
+  it('mergeIntoProject drops an incoming agent bookmark equal to one already there, mark included', () => {
+    const existing = bookmark('0000000a', { source: 'agent' });
+    const { all, added } = mergeIntoProject([existing], [{ ...existing }], '/w/alpha', idSource([]).newId);
+    assert.deepEqual(idsOf(all), ['0000000a']);
+    assert.deepEqual(added, []);
+  });
+
+  it('keeps every other field and the source through a rebase, compared in full', () => {
+    const original = bookmark('0000000a', { path: '/old/alpha/a.ts', label: 'x', color: 'blue', lineText: 't', source: 'agent' });
+    const [moved] = rebaseBookmarks([original], '/old/alpha', '/w/alpha', '/w/alpha', '/');
+    assert.ok(moved);
+    assert.deepEqual(plain(moved), plain({ ...original, path: '/w/alpha/a.ts' }));
+  });
+});

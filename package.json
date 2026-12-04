@@ -88,6 +88,16 @@
         "category": "Bookmarks"
       },
       {
+        "command": "bookmarkHub.clearAgentBookmarks",
+        "title": "Clear Agent Bookmarks",
+        "category": "Bookmarks"
+      },
+      {
+        "command": "bookmarkHub.keepAgentBookmark",
+        "title": "Keep as My Bookmark",
+        "category": "Bookmarks"
+      },
+      {
         "command": "bookmarkHub.selectLines",
         "title": "Select Lines",
         "category": "Bookmarks (Selection)"
@@ -126,7 +136,7 @@
       },
       {
         "command": "bookmarkHub.importFromBookmarks",
-        "title": "Import from Bookmarks Extension",
+        "title": "Import from .vscode/bookmarks.json",
         "category": "Bookmarks"
       },
       {
@@ -367,6 +377,10 @@
         {
           "command": "bookmarkHub.sideBar.removeMissing",
           "when": "false"
+        },
+        {
+          "command": "bookmarkHub.keepAgentBookmark",
+          "when": "editorIsOpen"
         }
       ],
       "editor/context": [
@@ -488,47 +502,57 @@
         {
           "command": "bookmarkHub.editLabel",
           "group": "inline@1",
-          "when": "view == bookmarkHub.bookmarks && viewItem == bookmarkHub.bookmark"
+          "when": "view == bookmarkHub.bookmarks && viewItem =~ /^bookmarkHub\\.(agentB|b)ookmark$/"
         },
         {
           "command": "bookmarkHub.sideBar.deleteBookmark",
           "group": "inline@2",
-          "when": "view == bookmarkHub.bookmarks && viewItem == bookmarkHub.bookmark"
+          "when": "view == bookmarkHub.bookmarks && viewItem =~ /^bookmarkHub\\.(agentB|b)ookmark$/"
         },
         {
           "command": "bookmarkHub.editLabel",
           "group": "1_edit@1",
-          "when": "view == bookmarkHub.bookmarks && viewItem == bookmarkHub.bookmark"
+          "when": "view == bookmarkHub.bookmarks && viewItem =~ /^bookmarkHub\\.(agentB|b)ookmark$/"
         },
         {
           "command": "bookmarkHub.setColor",
           "group": "1_edit@2",
-          "when": "view == bookmarkHub.bookmarks && viewItem == bookmarkHub.bookmark"
+          "when": "view == bookmarkHub.bookmarks && viewItem =~ /^bookmarkHub\\.(agentB|b)ookmark$/"
+        },
+        {
+          "command": "bookmarkHub.keepAgentBookmark",
+          "group": "1_edit@3",
+          "when": "view == bookmarkHub.bookmarks && viewItem == bookmarkHub.agentBookmark"
+        },
+        {
+          "command": "bookmarkHub.keepAgentBookmark",
+          "group": "2_agent@1",
+          "when": "view == bookmarkHub.bookmarks && viewItem == bookmarkHub.missingAgentBookmark"
         },
         {
           "command": "bookmarkHub.sideBar.deleteBookmark",
           "group": "2_delete@1",
-          "when": "view == bookmarkHub.bookmarks && viewItem == bookmarkHub.bookmark"
+          "when": "view == bookmarkHub.bookmarks && viewItem =~ /^bookmarkHub\\.(agentB|b)ookmark$/"
         },
         {
           "command": "bookmarkHub.sideBar.relocateFile",
           "group": "inline@1",
-          "when": "view == bookmarkHub.bookmarks && viewItem == bookmarkHub.missingBookmark"
+          "when": "view == bookmarkHub.bookmarks && viewItem =~ /^bookmarkHub\\.(missingAgentB|missingB)ookmark$/"
         },
         {
           "command": "bookmarkHub.sideBar.removeMissing",
           "group": "inline@2",
-          "when": "view == bookmarkHub.bookmarks && viewItem == bookmarkHub.missingBookmark"
+          "when": "view == bookmarkHub.bookmarks && viewItem =~ /^bookmarkHub\\.(missingAgentB|missingB)ookmark$/"
         },
         {
           "command": "bookmarkHub.sideBar.relocateFile",
           "group": "1_fix@1",
-          "when": "view == bookmarkHub.bookmarks && viewItem == bookmarkHub.missingBookmark"
+          "when": "view == bookmarkHub.bookmarks && viewItem =~ /^bookmarkHub\\.(missingAgentB|missingB)ookmark$/"
         },
         {
           "command": "bookmarkHub.sideBar.removeMissing",
           "group": "1_fix@2",
-          "when": "view == bookmarkHub.bookmarks && viewItem == bookmarkHub.missingBookmark"
+          "when": "view == bookmarkHub.bookmarks && viewItem =~ /^bookmarkHub\\.(missingAgentB|missingB)ookmark$/"
         },
         {
           "command": "bookmarkHub.sideBar.clearFile",
@@ -568,6 +592,11 @@
         {
           "command": "bookmarkHub.sideBar.clearProject",
           "group": "2_delete@1",
+          "when": "view == bookmarkHub.bookmarks && viewItem == bookmarkHub.project"
+        },
+        {
+          "command": "bookmarkHub.clearAgentBookmarks",
+          "group": "2_delete@2",
           "when": "view == bookmarkHub.bookmarks && viewItem == bookmarkHub.project"
         },
         {
@@ -588,6 +617,11 @@
         {
           "command": "bookmarkHub.sideBar.clearProject",
           "group": "2_delete@1",
+          "when": "view == bookmarkHub.bookmarks && viewItem == bookmarkHub.otherProject"
+        },
+        {
+          "command": "bookmarkHub.clearAgentBookmarks",
+          "group": "2_delete@2",
           "when": "view == bookmarkHub.bookmarks && viewItem == bookmarkHub.otherProject"
         }
       ]
@@ -618,8 +652,8 @@
       },
       {
         "view": "bookmarkHub.bookmarks",
-        "when": "workbenchState != empty && bookmarkHub.referenceFileFound && !config.bookmarkHub.sideBar.hideWelcome",
-        "contents": "This workspace has bookmarks saved by the Bookmarks extension.\n[Import Them](command:bookmarkHub.importFromBookmarks)"
+        "when": "workbenchState != empty && bookmarkHub.bookmarksJsonFound && !config.bookmarkHub.sideBar.hideWelcome",
+        "contents": "This folder has bookmarks in .vscode/bookmarks.json.\n[Import Them](command:bookmarkHub.importFromBookmarks)"
       },
       {
         "view": "bookmarkHub.bookmarks",

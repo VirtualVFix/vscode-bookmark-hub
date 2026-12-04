@@ -1,5 +1,5 @@
 // What the editor section gives its integration tests through `BookmarkHubApi.test.editor`.
-import type { QuickPick, QuickPickItem } from 'vscode';
+import type { DecorationRenderOptions, QuickPick, QuickPickItem } from 'vscode';
 import type { BookmarkColor } from '../model';
 import type { EditorUi } from './ui';
 
@@ -8,8 +8,10 @@ export interface DecorationSnapshot {
   /** Absolute path of the editor's document. */
   readonly path: string;
   readonly viewColumn: number | undefined;
-  /** Bookmarked lines per color, sorted. Colors without bookmarks may be missing or empty. */
+  /** Lines of user bookmarks per color, sorted. Colors without bookmarks may be missing or empty. */
   readonly byColor: Readonly<Partial<Record<BookmarkColor, readonly number[]>>>;
+  /** Lines of agent bookmarks per color, sorted, drawn with the agent types. A line is in `byColor` or here, never both. */
+  readonly agentByColor: Readonly<Partial<Record<BookmarkColor, readonly number[]>>>;
   /** Lines with the whole-line background and border, sorted. */
   readonly lineBackground: readonly number[];
   /** Label texts drawn after the line end. Empty when `editor.showLabels` is off. */
@@ -18,12 +20,22 @@ export interface DecorationSnapshot {
   readonly generation: number;
 }
 
+/** The render options each per-color decoration type of the current generation was created with. */
+export interface DecorationTypeOptions {
+  /** The ribbon types, for user bookmarks. */
+  readonly byColor: Readonly<Record<BookmarkColor, DecorationRenderOptions>>;
+  /** The agent types, for agent bookmarks. */
+  readonly agentByColor: Readonly<Record<BookmarkColor, DecorationRenderOptions>>;
+}
+
 /** The editor section's test hooks. */
 export interface EditorTestHooks {
   /** The live UI seams. Tests replace members and restore them. */
   readonly ui: EditorUi;
   /** The last drawn state of every visible editor. */
   decorations(): readonly DecorationSnapshot[];
+  /** The options of the current generation's per-color decoration types. */
+  decorationTypeOptions(): DecorationTypeOptions;
   /** The quick pick most recently created through `ui.createQuickPick`. */
   lastQuickPick(): QuickPick<QuickPickItem> | undefined;
   /** Every message `ui.info`, `ui.warn` and `ui.status` showed, oldest first. */

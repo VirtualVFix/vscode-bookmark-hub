@@ -1,7 +1,10 @@
-// `StorageFileSystem` over `workspace.fs`, so storage works the same on local and remote file systems.
+// `StorageFileSystem` over `workspace.fs`. The replacing rename goes through node's fs instead: see `rename`.
+import { rename as nodeRename } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import { TextDecoder, TextEncoder } from 'node:util';
 import { FileSystemError, FileType, Uri, workspace } from 'vscode';
 import type { StorageFileSystem } from '../core/storage/fileSystem';
+import { RENAME_RETRY_DELAYS_MS, renameFailureAction } from '../core/storage/renamePolicy';
 
 /** Error codes that mean "there is nothing at this path". */
 const MISSING_CODES = new Set(['FileNotFound', 'FileNotADirectory', 'ENOENT', 'ENOTDIR']);
@@ -13,6 +16,14 @@ function isMissing(error: unknown): boolean {
   // Some providers throw a plain error whose name or message carries the code.
   const text = error instanceof Error ? `${error.name} ${error.message}` : String(error);
   return /EntryNotFound|FileNotFound|ENOENT|ENOTDIR/.test(text);
+}
+
+function errorCode(error: unknown): string | undefined {
+  return error instanceof Error && 'code' in error && typeof error.code === 'string' ? error.code : undefined;
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 /** The file system port of storage, backed by `workspace.fs` and `Uri.file`. */
@@ -40,7 +51,33 @@ export function createVscodeFileSystem(): StorageFileSystem {
       await fs.writeFile(Uri.file(path), encoder.encode(text));
     },
     async rename(from, to) {
-      await fs.rename(Uri.file(from), Uri.file(to), { overwrite: true });
+      // Storage paths are always local `file:` paths: this adapter takes string paths and builds `Uri.file`, and the
+      // roots come from `fsPath`. In a remote window the extension host runs on the remote machine, so node's fs and
+      // `Uri.file` point at the same disk. VS Code's main-thread file service deletes an existing target before a move
+      // with `overwrite`, so for a moment there would be no file; a node rename replaces it in one step, which is what
+      // keeps a reader, another window or an agent from seeing the project's bookmarks as gone.
+      let first: unknown;
+      for (let attempt = 1; ; attempt++) {
+        try {
+          await nodeRename(from, to);
+          return;
+        } catch (error) {
+          first ??= error;
+          const action = renameFailureAction(errorCode(error), attempt);
+          if (action === 'throw') {
+            throw error;
+          }
+          if (action === 'fallback') {
+            break;
+          }
+          await delay(RENAME_RETRY_DELAYS_MS[attempt - 1] ?? 0);
+        }
+      }
+      try {
+        await fs.rename(Uri.file(from), Uri.file(to), { overwrite: true });
+      } catch (error) {
+        throw new Error(`${messageOf(error)} (the node rename failed first: ${messageOf(first)})`, { cause: error });
+      }
     },
     async delete(path) {
       try {

@@ -1,6 +1,6 @@
 // Bookmark equality and the three-way merge by id that keeps two windows from losing each other's edits.
 import * as assert from 'node:assert/strict';
-import { mergeById, sameBookmark } from '../../../src/core/storage/merge';
+import { mergeById, sameBookmark, sameBookmarkSets } from '../../../src/core/storage/merge';
 import type { Bookmark } from '../../../src/model';
 import { bookmark, idsOf, plain, plainById } from './helpers';
 
@@ -38,6 +38,7 @@ describe('storage merge: sameBookmark', () => {
     ['color', { color: 'green' }],
     ['lineText', { lineText: 'changed' }],
     ['created', { created: '2027-01-01T00:00:00Z' }],
+    ['source', { source: 'agent' }],
   ];
   for (const [field, change] of changes) {
     it(`is false when ${field} differs`, () => {
@@ -176,5 +177,69 @@ describe('storage merge: mergeById, other cases', () => {
     const theirs = [A, theirsB, d, theirsF, theirsNew];
     const merged = mergeById(base, ours, theirs);
     assert.deepEqual(plainById(merged), plainById([oursA, theirsB, oursE, theirsF, oursNew, theirsNew]));
+  });
+});
+
+describe('storage merge: the agent mark', () => {
+  const agentA: Bookmark = { ...A, source: 'agent' };
+  const userA: Bookmark = { ...A, source: undefined };
+
+  it('sameBookmark is true for two agent bookmarks that are otherwise equal', () => {
+    assert.ok(sameBookmark(agentA, { ...agentA }));
+  });
+
+  it('sameBookmark is false when the agent mark was removed', () => {
+    assert.ok(!sameBookmark(agentA, userA));
+  });
+
+  it('sameBookmark treats an absent source and an undefined source as equal', () => {
+    const { source: _dropped, ...absent } = userA;
+    assert.ok(sameBookmark(absent, userA));
+  });
+
+  it('sameBookmarkSets is false when only the agent mark differs', () => {
+    assert.ok(!sameBookmarkSets([agentA, B], [userA, B]));
+  });
+
+  it('takes theirs when another window removed the mark and ours did not change', () => {
+    const merged = mergeById([agentA], [agentA], [userA]);
+    assert.equal(find(merged, A.id).source, undefined);
+  });
+
+  it('takes ours when we removed the mark and theirs did not change', () => {
+    const merged = mergeById([agentA], [userA], [agentA]);
+    assert.equal(find(merged, A.id).source, undefined);
+  });
+
+  it('keeps a removed mark of ours that theirs deleted, as a change', () => {
+    const merged = mergeById([agentA, B], [userA, B], [B]);
+    assert.deepEqual(idsOf(merged), [A.id, B.id]);
+    assert.equal(find(merged, A.id).source, undefined);
+  });
+
+  it('keeps the mark of an agent bookmark that only theirs relabeled', () => {
+    const theirs = { ...agentA, label: 'step done' };
+    const merged = mergeById([agentA], [agentA], [theirs]);
+    assert.deepEqual(plain(find(merged, A.id)), plain(theirs));
+    assert.equal(find(merged, A.id).source, 'agent');
+  });
+
+  it('keeps the mark of an agent bookmark that ours moved', () => {
+    const ours = { ...agentA, line: 30 };
+    const merged = mergeById([agentA], [ours], [agentA]);
+    assert.equal(find(merged, A.id).source, 'agent');
+    assert.equal(find(merged, A.id).line, 30);
+  });
+
+  it('keeps the mark of an agent bookmark added by theirs', () => {
+    const added = bookmark('000000a9', { line: 9, source: 'agent' });
+    const merged = mergeById([A], [A], [A, added]);
+    assert.equal(find(merged, added.id).source, 'agent');
+  });
+
+  it('keeps the mark of an unchanged agent bookmark when theirs changed another one', () => {
+    const theirsB = { ...B, label: 'theirs' };
+    const merged = mergeById([agentA, B], [agentA, B], [agentA, theirsB]);
+    assert.equal(find(merged, A.id).source, 'agent');
   });
 });

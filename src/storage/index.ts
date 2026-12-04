@@ -1,17 +1,21 @@
 // Section A's entry point: the file system adapter, the store, and the two storage commands.
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { ExtensionMode } from 'vscode';
 import type { ActivateStorage } from '../contracts';
 import { readSettings } from '../shared/settings';
 import { registerImportCommand } from './importCommand';
 import { registerRelocateCommand } from './relocateCommand';
 import { FileBookmarkStore } from './store';
-import type { StorageTestHooks } from './testHooks';
+import { recordingLog, type LoggedLine, type StorageTestHooks } from './testHooks';
 import { createVscodeUi, type StorageUi } from './ui';
 import { createVscodeFileSystem } from './vscodeFileSystem';
 
 /** Creates the bookmark store for this window and registers the storage commands. */
-export const activateStorage: ActivateStorage = (context, log) => {
+export const activateStorage: ActivateStorage = (context, outputLog) => {
+  // Only tests read the log back, so a normal session keeps no copy of it.
+  const logged: LoggedLine[] = [];
+  const log = context.extensionMode === ExtensionMode.Test ? recordingLog(outputLog, logged) : outputLog;
   const fs = createVscodeFileSystem();
   // One mutable object for the store, the commands and the test hooks, so a test can replace a member and all of them see it.
   const ui: StorageUi = createVscodeUi();
@@ -34,6 +38,7 @@ export const activateStorage: ActivateStorage = (context, log) => {
     storageFile: (root) => store.storageFileOf(root),
     settled: () => store.settled(),
     dropWatcherEvents: (drop) => store.dropWatcherEvents(drop),
+    logged: () => logged,
   };
   return { store, testHooks };
 };

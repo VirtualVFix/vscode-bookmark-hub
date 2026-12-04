@@ -37,7 +37,7 @@ export default defineConfig([
     // Two project folders, alpha and beta, plus files outside both in `outside/`.
     ...common('multi'),
     label: 'multi',
-    files: 'out/test/integration/{smoke,storage,editor,sideBar,e2e}/**/*.test.js',
+    files: 'out/test/integration/{smoke,storage,editor,sideBar,e2e,agent}/**/*.test.js',
     workspaceFolder: `${multi}/fixture.code-workspace`,
   },
   {

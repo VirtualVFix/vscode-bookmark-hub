@@ -1,9 +1,9 @@
-// Import from Bookmarks Extension: the fixture's alpha/.vscode/bookmarks.json, with `../beta` and `../outside` paths.
+// Import from .vscode/bookmarks.json: the fixture's alpha/.vscode/bookmarks.json, with `../beta` and `../outside` paths.
 import * as assert from 'node:assert/strict';
 import { existsSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import { commands } from 'vscode';
-import { COMMANDS, REFERENCE_STORAGE_FILE } from '../../../src/constants';
+import { COMMANDS, BOOKMARKS_JSON_FILE } from '../../../src/constants';
 import type { Bookmark } from '../../../src/model';
 import { addBookmark, captureInfo, cleanupStorage, idsOnDisk, plain, projectStorageFile, storageEnv, type StorageEnv } from './helpers';
 
@@ -21,10 +21,10 @@ function bookmarkAt(env: StorageEnv, path: string, line: number): Bookmark | und
   return env.store.bookmarksIn(path).find((bookmark) => bookmark.line === line);
 }
 
-describe('storage: import from the Bookmarks extension', () => {
+describe('storage: import from .vscode/bookmarks.json', () => {
   afterEach(cleanupStorage);
 
-  it('imports every bookmark of the reference file and reports the counts', async () => {
+  it('imports every bookmark of the file and reports the counts', async () => {
     const env = await storageEnv();
     captureInfo(env.hooks);
     assert.deepEqual(await runImport(), { found: 1, imported: 4, skipped: 0 });
@@ -121,17 +121,17 @@ describe('storage: import from the Bookmarks extension', () => {
   it('reports no file found when no open folder has one', async () => {
     const env = await storageEnv();
     const messages = captureInfo(env.hooks);
-    const reference = join(env.alpha.root, '.vscode', REFERENCE_STORAGE_FILE);
-    const hidden = `${reference}.hidden`;
-    renameSync(reference, hidden);
+    const file = join(env.alpha.root, '.vscode', BOOKMARKS_JSON_FILE);
+    const hidden = `${file}.hidden`;
+    renameSync(file, hidden);
     try {
       assert.deepEqual(await runImport(), { found: 0, imported: 0, skipped: 0 });
       assert.equal(env.store.openBookmarks().length, 0);
       assert.equal(messages.length, 1, JSON.stringify(messages));
       assert.match(messages[0] ?? '', /no .*bookmarks\.json/i);
     } finally {
-      renameSync(hidden, reference);
+      renameSync(hidden, file);
     }
-    assert.ok(existsSync(reference));
+    assert.ok(existsSync(file));
   });
 });

@@ -1,18 +1,18 @@
-// "Import from Bookmarks Extension": reads the reference extension's `.vscode/bookmarks.json` of each open folder.
+// "Import from .vscode/bookmarks.json": reads the `.vscode/bookmarks.json` file of each open folder.
 import { join } from 'node:path';
 import { commands, workspace, type Disposable } from 'vscode';
-import { COMMANDS, CONTEXT_KEYS, REFERENCE_STORAGE_FILE } from '../constants';
+import { COMMANDS, CONTEXT_KEYS, BOOKMARKS_JSON_FILE } from '../constants';
 import type { BookmarkStore, Log } from '../contracts';
 import type { StorageFileSystem } from '../core/storage/fileSystem';
 import { errorMessage, plural } from '../core/storage/messages';
-import { parseReferenceFile, planImport, type ReferenceBookmark } from '../core/storage/referenceImport';
+import { parseBookmarksJson, planImport, type JsonBookmark } from '../core/storage/bookmarksJsonImport';
 import type { NewBookmark } from '../model';
 import type { StorageUi } from './ui';
 import { workspaceProjects } from './workspaceFolders';
 
 /** What the import command returns. */
 export interface ImportResult {
-  /** Open folders that have the reference's file. */
+  /** Open folders that have a `.vscode/bookmarks.json` file. */
   readonly found: number;
   readonly imported: number;
   /** Bookmarks left out because one is already on the same path and line. */
@@ -27,12 +27,12 @@ export interface ImportDeps {
   readonly log: Log;
 }
 
-function referenceFileOf(root: string): string {
-  return join(root, '.vscode', REFERENCE_STORAGE_FILE);
+function bookmarksJsonFileOf(root: string): string {
+  return join(root, '.vscode', BOOKMARKS_JSON_FILE);
 }
 
 /** The trimmed text of each wanted line of a file, or '' for a file that can't be read or a line past its end. */
-async function lineTexts(fs: StorageFileSystem, bookmarks: readonly ReferenceBookmark[]): Promise<Map<ReferenceBookmark, string>> {
+async function lineTexts(fs: StorageFileSystem, bookmarks: readonly JsonBookmark[]): Promise<Map<JsonBookmark, string>> {
   const linesByPath = new Map<string, Promise<string[] | undefined>>();
   const readLines = (path: string): Promise<string[] | undefined> => {
     let lines = linesByPath.get(path);
@@ -45,27 +45,27 @@ async function lineTexts(fs: StorageFileSystem, bookmarks: readonly ReferenceBoo
     }
     return lines;
   };
-  const texts = new Map<ReferenceBookmark, string>();
+  const texts = new Map<JsonBookmark, string>();
   for (const bookmark of bookmarks) {
     texts.set(bookmark, (await readLines(bookmark.path))?.[bookmark.line]?.trim() ?? '');
   }
   return texts;
 }
 
-/** Reads the reference's files of the open folders and adds their bookmarks to the store. */
-export async function importFromReference(deps: ImportDeps): Promise<ImportResult> {
+/** Reads the `.vscode/bookmarks.json` files of the open folders and adds their bookmarks to the store. */
+export async function importFromBookmarksJson(deps: ImportDeps): Promise<ImportResult> {
   const { store, fs, ui, log } = deps;
   await store.ready;
   let found = 0;
-  const all: ReferenceBookmark[] = [];
+  const all: JsonBookmark[] = [];
   for (const project of store.openProjects()) {
-    const file = referenceFileOf(project.root);
+    const file = bookmarksJsonFileOf(project.root);
     if ((await fs.stat(file)) === undefined) {
       continue;
     }
     found++;
     try {
-      const parsed = parseReferenceFile(await fs.readText(file), project.root);
+      const parsed = parseBookmarksJson(await fs.readText(file), project.root);
       if (parsed.ok) {
         all.push(...parsed.bookmarks);
       } else {
@@ -76,7 +76,7 @@ export async function importFromReference(deps: ImportDeps): Promise<ImportResul
     }
   }
   if (found === 0) {
-    ui.info(`No .vscode/${REFERENCE_STORAGE_FILE} found in the open folders.`);
+    ui.info(`No .vscode/${BOOKMARKS_JSON_FILE} found in the open folders.`);
     return { found, imported: 0, skipped: 0 };
   }
   const { toAdd, skipped } = planImport(all, (path, line) => store.bookmarksIn(path).some((bookmark) => bookmark.line === line));
@@ -97,23 +97,23 @@ export async function importFromReference(deps: ImportDeps): Promise<ImportResul
   return { found, imported, skipped };
 }
 
-/** Sets `bookmarkHub.referenceFileFound` from the open folders: true when any has the reference's file. */
-async function updateReferenceFileContext(fs: StorageFileSystem, log: Log): Promise<void> {
+/** Sets `bookmarkHub.bookmarksJsonFound` from the open folders: true when any has a `.vscode/bookmarks.json` file. */
+async function updateBookmarksJsonContext(fs: StorageFileSystem, log: Log): Promise<void> {
   try {
     const roots = workspaceProjects().map((project) => project.root);
-    const found = (await Promise.all(roots.map((root) => fs.stat(referenceFileOf(root))))).some((stamp) => stamp !== undefined);
-    await commands.executeCommand('setContext', CONTEXT_KEYS.referenceFileFound, found);
+    const found = (await Promise.all(roots.map((root) => fs.stat(bookmarksJsonFileOf(root))))).some((stamp) => stamp !== undefined);
+    await commands.executeCommand('setContext', CONTEXT_KEYS.bookmarksJsonFound, found);
   } catch (error) {
-    log.warn(`Could not look for ${REFERENCE_STORAGE_FILE}: ${errorMessage(error)}`);
+    log.warn(`Could not look for ${BOOKMARKS_JSON_FILE}: ${errorMessage(error)}`);
   }
 }
 
-/** Registers the import command and keeps the `referenceFileFound` context key current. */
+/** Registers the import command and keeps the `bookmarksJsonFound` context key current. */
 export function registerImportCommand(deps: ImportDeps): Disposable {
-  void updateReferenceFileContext(deps.fs, deps.log);
-  const command = commands.registerCommand(COMMANDS.importFromBookmarks, () => importFromReference(deps));
+  void updateBookmarksJsonContext(deps.fs, deps.log);
+  const command = commands.registerCommand(COMMANDS.importFromBookmarks, () => importFromBookmarksJson(deps));
   const folders = workspace.onDidChangeWorkspaceFolders(() => {
-    void updateReferenceFileContext(deps.fs, deps.log);
+    void updateBookmarksJsonContext(deps.fs, deps.log);
   });
   return { dispose: () => [command, folders].forEach((disposable) => disposable.dispose()) };
 }

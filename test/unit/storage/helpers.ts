@@ -1,5 +1,5 @@
 // Bookmark builders and comparison helpers for the storage unit tests.
-import type { Bookmark, BookmarkColor } from '../../../src/model';
+import type { Bookmark, BookmarkColor, BookmarkSource } from '../../../src/model';
 
 /** A bookmark of `/w/alpha` with test defaults; `fields` overrides them. */
 export function bookmark(id: string, fields: Partial<Omit<Bookmark, 'id'>> = {}): Bookmark {
@@ -16,7 +16,7 @@ export function bookmark(id: string, fields: Partial<Omit<Bookmark, 'id'>> = {})
   };
 }
 
-/** A bookmark as a plain object with every key present (`label` may be undefined), so absent and undefined compare equal. */
+/** A bookmark as a plain object with every key present (`label` and `source` may be undefined), so absent and undefined compare equal. */
 export interface PlainBookmark {
   id: string;
   projectRoot: string;
@@ -27,6 +27,7 @@ export interface PlainBookmark {
   color: BookmarkColor;
   lineText: string;
   created: string;
+  source: BookmarkSource | undefined;
 }
 
 /** `b` as a `PlainBookmark`. */
@@ -41,6 +42,7 @@ export function plain(b: Bookmark): PlainBookmark {
     color: b.color,
     lineText: b.lineText,
     created: b.created,
+    source: b.source,
   };
 }
 
@@ -68,6 +70,7 @@ export function storageText(project: { name: string; root: string }, bookmarks: 
     ...(b.color === 'default' ? {} : { color: b.color }),
     lineText: b.lineText,
     created: b.created,
+    ...(b.source === undefined ? {} : { source: b.source }),
   }));
   return JSON.stringify({ version, project: { name: project.name, root: project.root }, bookmarks: stored }, null, 2) + '\n';
 }
@@ -76,7 +79,17 @@ export function storageText(project: { name: string; root: string }, bookmarks: 
 export function bookmarksInText(text: string): PlainBookmark[] {
   const data = JSON.parse(text) as {
     project: { root: string };
-    bookmarks: { id: string; path: string; line: number; column: number; label?: string; color?: BookmarkColor; lineText: string; created: string }[];
+    bookmarks: {
+      id: string;
+      path: string;
+      line: number;
+      column: number;
+      label?: string;
+      color?: BookmarkColor;
+      lineText: string;
+      created: string;
+      source?: BookmarkSource;
+    }[];
   };
   return plainById(
     data.bookmarks.map((b) => ({
@@ -89,6 +102,7 @@ export function bookmarksInText(text: string): PlainBookmark[] {
       color: b.color ?? 'default',
       lineText: b.lineText,
       created: b.created,
+      source: b.source,
     })),
   );
 }

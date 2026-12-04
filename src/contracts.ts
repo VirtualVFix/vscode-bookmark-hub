@@ -152,5 +152,6 @@ export interface BookmarkHubApi {
     readonly storage?: unknown;
     readonly editor?: unknown;
     readonly sideBar?: unknown;
+    readonly agent?: unknown;
   };
 }

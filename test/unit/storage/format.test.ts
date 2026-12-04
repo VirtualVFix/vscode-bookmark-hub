@@ -1,14 +1,16 @@
-// The storage file format: exact text on disk, round trip, lenient reading, skipped entries and unreadable files.
+// The storage file format: exact text on disk, round trip, lenient reading, skipped entries, unreadable files and the `source` mark.
 import * as assert from 'node:assert/strict';
 import { parseStorageFile, serializeStorageFile, type ParseResult } from '../../../src/core/storage/format';
 import type { Bookmark } from '../../../src/model';
 import { bookmark, plain, plainById } from './helpers';
 
 const PROJECT = { name: 'alpha', root: '/w/alpha' };
+/** The load time tests pass as `now`: what a missing `created` becomes. */
+const NOW = '2026-12-04T10:00:00Z';
 
 /** The successful parse, or a failed assertion. */
 function parsed(text: string): Extract<ParseResult, { ok: true }> {
-  const result = parseStorageFile(text);
+  const result = parseStorageFile(text, { now: NOW });
   assert.ok(result.ok, `expected ok, got ${result.ok ? '' : result.error}`);
   return result;
 }
@@ -208,14 +210,14 @@ describe('storage format: lenient fields', () => {
     assert.equal(onlyBookmark(entry({ lineText: 5 })).lineText, '');
   });
 
-  it('reads a missing created as the epoch', () => {
+  it('reads a missing created as the load time given as now', () => {
     const raw = entry();
     delete raw['created'];
-    assert.equal(onlyBookmark(raw).created, '1970-01-01T00:00:00Z');
+    assert.equal(onlyBookmark(raw).created, NOW);
   });
 
-  it('reads a created that is not a string as the epoch', () => {
-    assert.equal(onlyBookmark(entry({ created: 1764417600 })).created, '1970-01-01T00:00:00Z');
+  it('reads a created that is not a string as the load time given as now', () => {
+    assert.equal(onlyBookmark(entry({ created: 1764417600 })).created, NOW);
   });
 
   it('ignores unknown fields on a bookmark', () => {
@@ -229,10 +231,6 @@ describe('storage format: skipped entries', () => {
     ['an entry that is not an object', 'nope'],
     ['a null entry', null],
     ['an array entry', [1, 2]],
-    ['a missing id', { ...entry(), id: undefined }],
-    ['an id with uppercase hex', entry({ id: '0000000A' })],
-    ['an id of the wrong length', entry({ id: 'abc' })],
-    ['an id that is a number', entry({ id: 12345678 })],
     ['a missing path', { ...entry(), path: undefined }],
     ['an empty path', entry({ path: '' })],
     ['a path that is not a string', entry({ path: 7 })],
@@ -242,7 +240,7 @@ describe('storage format: skipped entries', () => {
     ['a missing line', { ...entry(), line: undefined }],
     ['a negative column', entry({ column: -2 })],
     ['a fractional column', entry({ column: 0.5 })],
-    ['a missing column', { ...entry(), column: undefined }],
+    ['a column given as text', entry({ column: '2' })],
   ];
 
   for (const [what, raw] of badEntries) {
@@ -265,7 +263,7 @@ describe('storage format: skipped entries', () => {
   });
 
   it('counts every skipped entry', () => {
-    const result = parsed(fileWith([entry({ id: 'bad' }), entry({ id: '000000aa', line: -1 }), entry({ id: '000000bb' }), 5]));
+    const result = parsed(fileWith([entry({ id: '000000cc', path: '' }), entry({ id: '000000aa', line: -1 }), entry({ id: '000000bb' }), 5]));
     assert.equal(result.bookmarks.length, 1);
     assert.equal(result.skipped, 3);
   });
@@ -320,5 +318,97 @@ describe('storage format: newer versions', () => {
       result.bookmarks.map((b) => b.id),
       ['0000000a'],
     );
+  });
+});
+
+describe('storage format: the source mark', () => {
+  it('writes source as the last field, after created, when it is set', () => {
+    const agent = bookmark('0000000a', { line: 2, label: 'Retry here', color: 'red', lineText: 'retry();', source: 'agent' });
+    const expected = [
+      '{',
+      '  "version": 1,',
+      '  "project": {',
+      '    "name": "alpha",',
+      '    "root": "/w/alpha"',
+      '  },',
+      '  "bookmarks": [',
+      '    {',
+      '      "id": "0000000a",',
+      '      "path": "/w/alpha/src/main.ts",',
+      '      "line": 2,',
+      '      "column": 0,',
+      '      "label": "Retry here",',
+      '      "color": "red",',
+      '      "lineText": "retry();",',
+      '      "created": "2026-11-29T12:00:00Z",',
+      '      "source": "agent"',
+      '    }',
+      '  ]',
+      '}',
+      '',
+    ].join('\n');
+    assert.equal(serializeStorageFile(PROJECT, [agent]), expected);
+  });
+
+  it('writes no source key for the user\'s own bookmark', () => {
+    const text = serializeStorageFile(PROJECT, [bookmark('0000000a')]);
+    assert.ok(!text.includes('"source"'), text);
+  });
+
+  it('writes no source key for a bookmark whose source is undefined', () => {
+    const text = serializeStorageFile(PROJECT, [{ ...bookmark('0000000a'), source: undefined }]);
+    assert.ok(!text.includes('"source"'), text);
+  });
+
+  it('marks only the agent bookmark in a file with both kinds', () => {
+    const text = serializeStorageFile(PROJECT, [bookmark('0000000a', { line: 1 }), bookmark('0000000b', { line: 2, source: 'agent' })]);
+    const stored = (JSON.parse(text) as { bookmarks: { id: string; source?: string }[] }).bookmarks;
+    assert.deepEqual(
+      stored.map((b) => [b.id, b.source]),
+      [
+        ['0000000a', undefined],
+        ['0000000b', 'agent'],
+      ],
+    );
+  });
+
+  it('reads back an agent bookmark with its source', () => {
+    const agent = bookmark('0000000a', { label: 'Retry here', source: 'agent' });
+    const result = parsed(serializeStorageFile(PROJECT, [agent]));
+    assert.deepEqual(plainById(result.bookmarks), plainById([agent]));
+  });
+
+  it('reads back a user bookmark without a source', () => {
+    const result = parsed(serializeStorageFile(PROJECT, [bookmark('0000000a')]));
+    assert.equal(result.bookmarks[0]?.source, undefined);
+  });
+
+  it('keeps source "agent" on a full entry', () => {
+    assert.equal(onlyBookmark(entry({ source: 'agent' })).source, 'agent');
+  });
+
+  it('does not count a full entry with source "agent" as completed', () => {
+    assert.equal(parsed(fileWith([entry({ source: 'agent' })])).completed, 0);
+  });
+
+  const unknownSources: [string, unknown][] = [
+    ['"user"', 'user'],
+    ['"Agent" in another case', 'Agent'],
+    ['an empty string', ''],
+    ['a number', 1],
+    ['true', true],
+    ['null', null],
+    ['an object', { kind: 'agent' }],
+  ];
+  for (const [what, value] of unknownSources) {
+    it(`drops a source of ${what} and keeps the bookmark`, () => {
+      assert.equal(onlyBookmark(entry({ source: value })).source, undefined);
+    });
+  }
+
+  it('writes no source for a bookmark read with an unknown source', () => {
+    const result = parsed(fileWith([entry({ source: 'robot' })]));
+    const text = serializeStorageFile(PROJECT, result.bookmarks);
+    assert.ok(!text.includes('"source"'), text);
   });
 });
