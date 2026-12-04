@@ -31,6 +31,10 @@ All notable changes to Bookmark Hub are listed here, newest first.
 - Changed how commands check their arguments. Open Bookmark, Edit Label, Set Color and Keep as My Bookmark accept a bookmark named by its key only (`{ kind: 'bookmark', bookmark: { projectRoot, id } }`). Open Bookmark with a key the store doesn't know and no complete bookmark does nothing and writes a line to the output channel.
 - Fixed a large reorder of many bookmarked lines, like sorting a long file, slowing down quadratically.
 - Changed jumping within the current file. It no longer checks other files on disk.
+- CI runs the integration tests on the newest VS Code and on 1.81.0, each in all three setups: the multi-root workspace, the single folder and the empty window. The identity check runs on pushes to `main` and in the release workflow, skips `package-lock.json` and prints file and line only.
+- The release workflow builds and tests one commit and is split into jobs by permission: build and dry run have read access, and one job that runs no npm writes the commit, the tag and the GitHub Release. `main` and the tag go in one atomic push. A failed GitHub Release step is finished by re-running the failed jobs, with no second version bump. Publish uses the locked `vsce`. Every action is pinned to a commit SHA. `docs/release-bookmark-hub.md` describes both artifacts, `vsix` and `release-vsix`, and the retry.
+- Dev dependency advisories are handled with npm `overrides`. Two minimatch advisories without a fix are listed in the release doc.
+- The test scripts clear `out/` first.
 
 ## 0.1.0
 - First release.

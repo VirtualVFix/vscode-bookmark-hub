@@ -3,7 +3,7 @@
 // third-party is bundled, and the lockfile holds no dev tool inside a known advisory range.
 import * as assert from 'node:assert/strict';
 import { execFileSync, execSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 
@@ -209,8 +209,79 @@ describe('BH-27: every integration config runs on the version CI asks for', () =
 // esbuild bundles src/extension.ts with only `vscode` left out, so any runtime dependency would ship inside
 // dist/extension.js and need its license notice in the .vsix. Today there is none; adding one fails here first.
 describe('Third-party code in the .vsix', () => {
+  /** Every `.ts` file under `dir`, as paths relative to ROOT. */
+  function sourceFiles(dir: string): string[] {
+    return readdirSync(path.join(ROOT, dir), { withFileTypes: true }).flatMap((entry) => {
+      const relative = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        return sourceFiles(relative);
+      }
+      return entry.isFile() && entry.name.endsWith('.ts') ? [relative] : [];
+    });
+  }
+
+  /**
+   * The modules a source text loads: `import ... from`, `export ... from`, bare `import '...'`, `import('...')` and
+   * `require('...')`. A dynamic `import()` or `require()` of anything but a plain string comes back as `<dynamic>`.
+   */
+  function loadedModules(source: string): string[] {
+    const patterns = [
+      /\bfrom\s*(['"])([^'"\n]+)\1/g,
+      /\bimport\s*(['"])([^'"\n]+)\1/g,
+      /\b(?:import|require)\s*\(\s*(['"`])([^'"`\n]+)\1\s*\)/g,
+    ];
+    const modules = patterns.flatMap((pattern) => [...source.matchAll(pattern)].map((match) => match[2] ?? ''));
+    const dynamic = [...source.matchAll(/\b(?:import|require)\s*\(\s*(?!['"`][^'"`\n$]*['"`]\s*\))/g)];
+    return [...modules, ...dynamic.map(() => '<dynamic>')];
+  }
+
+  /** Relative paths, the `vscode` API the editor provides, and Node builtins with the `node:` prefix. */
+  function isAllowedModule(name: string): boolean {
+    return name.startsWith('./') || name.startsWith('../') || name === 'vscode' || name.startsWith('node:');
+  }
+
   it('BH bundles no third-party runtime code: package.json has no dependencies', () => {
     assert.deepEqual(Object.keys(readJson<PackageJson>('package.json').dependencies ?? {}), []);
+  });
+
+  it('BH bundles no third-party runtime code: the import scan flags every way a source can load a package', () => {
+    const sample = [
+      "import * as vscode from 'vscode';",
+      "import { readFile } from 'node:fs/promises';",
+      "import type { Bookmark } from '../model';",
+      "export { store } from './store';",
+      'import {',
+      '  padStart,',
+      "} from 'left-pad';",
+      "import 'side-effect';",
+      "export * from 'reexported';",
+      "const lazy = await import('lazy-package');",
+      "const legacy = require(\"legacy-package\");",
+      "import eq = require('equals-require');",
+      'const anything = require(moduleName);',
+      'const templated = await import(`./${name}`);',
+    ].join('\n');
+    const flagged = loadedModules(sample).filter((name) => !isAllowedModule(name));
+    assert.deepEqual(flagged.sort(), ['<dynamic>', '<dynamic>', 'equals-require', 'lazy-package', 'left-pad', 'legacy-package', 'reexported', 'side-effect']);
+  });
+
+  it('BH bundles no third-party runtime code: every import in src is a relative path, vscode or a node: builtin', () => {
+    const files = sourceFiles('src');
+    assert.ok(files.length > 0, 'src holds no .ts files');
+    const found: string[] = [];
+    let vscodeImports = 0;
+    for (const file of files) {
+      for (const name of loadedModules(readFileSync(path.join(ROOT, file), 'utf8'))) {
+        if (name === 'vscode') {
+          vscodeImports++;
+        }
+        if (!isAllowedModule(name)) {
+          found.push(`${file}: ${name}`);
+        }
+      }
+    }
+    assert.ok(vscodeImports > 0, 'the scan found no vscode import, so it reads the sources wrong');
+    assert.deepEqual(found, [], 'src loads modules that esbuild would bundle into the .vsix');
   });
 });
 
