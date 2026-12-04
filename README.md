@@ -694,6 +694,14 @@ Run from the palette or a key, the side bar row commands get no row and do nothi
 
 The other commands have no key. Add one in Keyboard Shortcuts.
 
+When two extensions bind the same key with conditions that are both true, VS Code runs the command whose id sorts last, and `bookmarkHub.` sorts early. The Claude Code extension binds `Ctrl+Alt+K` and `Cmd+Alt+K` to Insert At-Mentioned in the editor, so with Claude Code installed that key inserts a mention instead of toggling a bookmark. A key in your own `keybindings.json` always wins over extensions:
+
+```json
+{ "key": "cmd+alt+k", "command": "bookmarkHub.toggle", "when": "editorTextFocus" }
+```
+
+Use `ctrl+alt+k` on Windows and Linux. Claude Code still inserts a mention with `Alt+K`. To see which commands share a key, open Keyboard Shortcuts, click Record Keys and press the key.
+
 ### Menus
 With `bookmarkHub.showCommandsInContextMenu` on (the default), these menus show for files on disk:
 

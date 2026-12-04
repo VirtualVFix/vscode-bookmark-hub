@@ -12,6 +12,7 @@ All notable changes to Bookmark Hub are listed here, newest first.
 
 ## Unreleased
 - README: a table of contents.
+- README: why `Cmd+Alt+K` (`Ctrl+Alt+K`) can insert a Claude Code mention instead of toggling a bookmark, and the `keybindings.json` line that takes the key back.
 
 ## 0.1.0
 - First release. Replaces the Bookmarks extension (`alefragnani.bookmarks`).
