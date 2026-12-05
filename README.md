@@ -464,8 +464,7 @@ The cases where this reads differently from what you may expect are listed under
 ## Agent bookmarks
 A coding agent can't click in VS Code, so it adds bookmarks by writing short entries into the storage file. Each has `"source": "agent"`. See The file format, and the agents guide under For AI agents. Bookmark Hub marks these bookmarks so you can tell them from your own:
 
-- The gutter icon and the side bar rows show a bookmark with a star cut out, in the bookmark's color, for light and dark themes.
-- The List quick picks show the `sparkle` icon for now. A named color tints it, and the default color leaves it in the theme's icon color.
+- The gutter icon, the side bar rows and the List quick picks show a bookmark with a star cut out, in the bookmark's color, for light and dark themes.
 - The tooltip of a side bar row has the line "Added by an agent".
 - The side bar search finds them: type `agent`.
 

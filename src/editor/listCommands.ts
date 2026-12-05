@@ -15,10 +15,9 @@ import { COMMANDS } from '../constants';
 import { bookmarkItemText, listGroups, type ListGroup } from '../core/editor/listItems';
 import type { BookmarkStore, Log } from '../contracts';
 import { isAgentBookmark, type Bookmark, type ProjectBookmarks } from '../model';
-import { agentThemeIcon } from '../shared/agentIcon';
 import { readSettings } from '../shared/settings';
 import { existingPaths, pathOf, textTabs, type TextTab } from './documents';
-import { bookmarkIconPath } from './icons';
+import { agentBookmarkIconPath, bookmarkIconPath } from './icons';
 import { LIST_PLACEHOLDER, NO_BOOKMARKS_IN_FILE, NOTHING_TO_LIST } from './messages';
 import { showBookmark } from './navigationCommands';
 import { activeFileEditor, registerCommand, type EditorServices } from './services';
@@ -51,7 +50,7 @@ function listItems(groups: readonly ListGroup[], scope: Scope): ListItem[] {
         label: plainLabel(text.label),
         description: text.description,
         ...(scope === 'file' ? {} : { detail: text.detail }),
-        iconPath: isAgentBookmark(bookmark) ? agentThemeIcon(bookmark.color) : bookmarkIconPath(bookmark.color, settings),
+        iconPath: isAgentBookmark(bookmark) ? agentBookmarkIconPath(bookmark.color, settings) : bookmarkIconPath(bookmark.color, settings),
         bookmark,
       });
     }

@@ -2,11 +2,11 @@
 // agent icon in the List quick picks.
 import * as assert from 'node:assert/strict';
 import { join } from 'node:path';
-import { commands, QuickPickItemKind, Selection, ThemeColor, ThemeIcon, type QuickPickItem } from 'vscode';
+import { commands, QuickPickItemKind, Selection, ThemeIcon, type QuickPickItem, type Uri } from 'vscode';
 import { COMMANDS } from '../../../src/constants';
-import { AGENT_ICON_ID } from '../../../src/core/agent/text';
-import { NAMED_COLOR_THEME_IDS } from '../../../src/core/icons';
-import { keyOf, type BookmarkKey, type ProjectInfo, type StoredBookmark } from '../../../src/model';
+import { agentIconSvg, bookmarkIconSvg, iconColors, NAMED_COLOR_VALUES, type IconColors } from '../../../src/core/icons';
+import { keyOf, type BookmarkColor, type BookmarkKey, type ProjectInfo, type StoredBookmark } from '../../../src/model';
+import { readSettings } from '../../../src/shared/settings';
 import {
   addBookmarks,
   current,
@@ -459,53 +459,82 @@ describe('agent: List quick picks', () => {
     return item;
   }
 
-  function isAgentIcon(icon: QuickPickItem['iconPath']): boolean {
-    return icon instanceof ThemeIcon && icon.id === AGENT_ICON_ID;
+  /** The SVG text of a `data:` URI icon, base64 or percent-encoded. */
+  function svgOf(icon: Uri): string {
+    const text = icon.toString(true);
+    assert.ok(text.startsWith('data:image/svg+xml'), `not an SVG data URI: ${text.slice(0, 40)}`);
+    const comma = text.indexOf(',');
+    const body = text.slice(comma + 1);
+    return text.slice(0, comma).endsWith(';base64') ? Buffer.from(body, 'base64').toString('utf8') : decodeURIComponent(body);
   }
 
-  it('List shows an agent bookmark with the agent icon', async () => {
+  /** The light and dark SVGs of an item's icon, failing when it is a codicon or a single icon. */
+  function iconSvgs(icon: QuickPickItem['iconPath']): { light: string; dark: string } {
+    assert.ok(icon !== undefined && !(icon instanceof ThemeIcon), 'the item shows a codicon, not SVG icons');
+    assert.ok(typeof icon === 'object' && 'light' in icon && 'dark' in icon, 'the item icon has no light and dark variants');
+    return { light: svgOf(icon.light), dark: svgOf(icon.dark) };
+  }
+
+  /** The light and dark SVGs `drawSvg` gives for `color`, with the current gutter icon settings as the defaults. */
+  function expectedSvgs(drawSvg: (colors: IconColors) => string, color: BookmarkColor): { light: string; dark: string } {
+    const settings = readSettings();
+    const defaults = { fill: settings.gutterIconFillColor, border: settings.gutterIconBorderColor };
+    return { light: drawSvg(iconColors(color, 'light', defaults)), dark: drawSvg(iconColors(color, 'dark', defaults)) };
+  }
+
+  it('List shows an agent bookmark with the agent SVG icon, light and dark', async () => {
     await addAgentBookmarks(env.store, FILES.lines, [{ line: 2 }]);
     await openFixture(FILES.lines);
     const { pick } = await openQuickPick(env.hooks, COMMANDS.list);
-    assert.ok(isAgentIcon(itemOn(pick.items, 2).iconPath), 'the agent item shows the agent codicon');
+    assert.deepEqual(iconSvgs(itemOn(pick.items, 2).iconPath), expectedSvgs(agentIconSvg, 'default'));
   });
 
-  it('List keeps the color icon for a user bookmark next to an agent one', async () => {
+  it('List keeps the ribbon icon for a user bookmark next to an agent one', async () => {
     await addAgentBookmarks(env.store, FILES.lines, [{ line: 2 }]);
     await addBookmarks(env.store, FILES.lines, [{ line: 6 }]);
     await openFixture(FILES.lines);
     const { pick } = await openQuickPick(env.hooks, COMMANDS.list);
-    const icon = itemOn(pick.items, 6).iconPath;
-    assert.ok(icon !== undefined && !(icon instanceof ThemeIcon), 'the user item keeps the color SVG');
+    assert.deepEqual(iconSvgs(itemOn(pick.items, 6).iconPath), expectedSvgs(bookmarkIconSvg, 'default'));
   });
 
-  it("List colors the agent icon with a named color's theme color", async () => {
+  it("List draws a named-color agent bookmark's icon in that color's light and dark values", async () => {
     await addAgentBookmarks(env.store, FILES.lines, [{ line: 2, color: 'red' }]);
     await openFixture(FILES.lines);
     const { pick } = await openQuickPick(env.hooks, COMMANDS.list);
-    const icon = itemOn(pick.items, 2).iconPath;
-    assert.ok(icon instanceof ThemeIcon, 'the agent item shows a codicon');
-    assert.deepEqual(icon.color, new ThemeColor(NAMED_COLOR_THEME_IDS.red));
+    const svgs = iconSvgs(itemOn(pick.items, 2).iconPath);
+    assert.deepEqual(svgs, expectedSvgs(agentIconSvg, 'red'));
+    assert.ok(svgs.light.includes(`fill="${NAMED_COLOR_VALUES.red.light}"`), svgs.light);
+    assert.ok(svgs.dark.includes(`fill="${NAMED_COLOR_VALUES.red.dark}"`), svgs.dark);
   });
 
-  it('List from All Files shows agent bookmarks of other files with the agent icon', async () => {
+  it('List draws a default-color agent bookmark in the gutter icon colors', async () => {
+    await setSetting('gutterIconFillColor', '#00AA00');
+    await setSetting('gutterIconBorderColor', '#AA0000');
+    await addAgentBookmarks(env.store, FILES.lines, [{ line: 2 }]);
+    await openFixture(FILES.lines);
+    const { pick } = await openQuickPick(env.hooks, COMMANDS.list);
+    const expected = agentIconSvg({ fill: '#00AA00', border: '#AA0000' });
+    assert.deepEqual(iconSvgs(itemOn(pick.items, 2).iconPath), { light: expected, dark: expected });
+  });
+
+  it('List from All Files shows agent bookmarks of other files with the agent SVG icon', async () => {
     await addAgentBookmarks(env.store, FILES.second, [{ line: 4 }]);
     const { pick } = await openQuickPick(env.hooks, COMMANDS.listFromAllFiles);
-    assert.ok(isAgentIcon(itemOn(pick.items, 4).iconPath));
+    assert.deepEqual(iconSvgs(itemOn(pick.items, 4).iconPath), expectedSvgs(agentIconSvg, 'default'));
   });
 
-  it('List from All Projects shows agent bookmarks with the agent icon', async () => {
+  it('List from All Projects shows agent bookmarks with the agent SVG icon', async () => {
     await addAgentBookmarks(env.store, FILES.other, [{ line: 8 }]);
     const { pick } = await openQuickPick(env.hooks, COMMANDS.listFromAllProjects);
-    assert.ok(isAgentIcon(itemOn(pick.items, 8).iconPath));
+    assert.deepEqual(iconSvgs(itemOn(pick.items, 8).iconPath), expectedSvgs(agentIconSvg, 'default'));
   });
 
-  it('List shows a kept bookmark with the color icon again', async () => {
+  it('List shows a kept bookmark with the ribbon icon again', async () => {
     const [bookmark] = await addAgentBookmarks(env.store, FILES.lines, [{ line: 2 }]);
     assert.ok(bookmark);
     env.store.update([{ key: keyOf(bookmark), patch: { source: 'user' } }]);
     await openFixture(FILES.lines);
     const { pick } = await openQuickPick(env.hooks, COMMANDS.list);
-    assert.ok(!(itemOn(pick.items, 2).iconPath instanceof ThemeIcon));
+    assert.deepEqual(iconSvgs(itemOn(pick.items, 2).iconPath), expectedSvgs(bookmarkIconSvg, 'default'));
   });
 });
