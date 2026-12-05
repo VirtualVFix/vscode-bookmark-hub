@@ -15,3 +15,11 @@ export class BackupFailedError extends Error {
     this.name = 'BackupFailedError';
   }
 }
+
+/** A save found the file written by a newer version of the extension, so it is left alone and the edit stays pending. */
+export class NewerVersionError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'NewerVersionError';
+  }
+}

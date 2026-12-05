@@ -3,6 +3,7 @@
 // short entries completed on every read.
 import * as assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { NewerVersionError } from '../../../src/core/storage/errors';
 import { serializeStorageFile } from '../../../src/core/storage/format';
 import { ProjectFile, READ_RETRY_DELAYS_MS } from '../../../src/core/storage/projectFile';
 import type { Bookmark } from '../../../src/model';
@@ -389,24 +390,22 @@ describe('storage ProjectFile: newer versions', () => {
     assert.equal(log.warnings.length, 1);
   });
 
-  it('writes nothing on save and returns ours unchanged', async () => {
+  it('throws NewerVersionError on save and writes nothing', async () => {
     const { fs, file } = setup();
     writeFromOutside(fs, [A], 2);
     const before = fs.textOf(FILE);
     await file.load();
     fs.clearCalls();
-    const ours = [A, C];
-    const saved = await file.save(ours);
-    assert.deepEqual(plainById(saved), plainById(ours));
+    await assert.rejects(file.save([A, C]), NewerVersionError);
     assert.deepEqual(fs.callsOf(...WRITE_OPERATIONS), []);
     assert.equal(fs.textOf(FILE), before);
   });
 
-  it('does not delete a version 2 file on an empty save', async () => {
+  it('does not delete a version 2 file on an empty save, and throws NewerVersionError', async () => {
     const { fs, file } = setup();
     writeFromOutside(fs, [A], 2);
     await file.load();
-    await file.save([]);
+    await assert.rejects(file.save([]), NewerVersionError);
     assert.ok(fs.exists(FILE));
   });
 

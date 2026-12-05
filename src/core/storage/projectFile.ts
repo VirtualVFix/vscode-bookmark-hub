@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto';
 import * as nodePath from 'node:path';
 import type { Log } from '../../contracts';
 import { STORAGE_FILE_VERSION, type Bookmark, type ProjectInfo } from '../../model';
-import { BackupFailedError } from './errors';
+import { BackupFailedError, NewerVersionError } from './errors';
 import { sameStamp, type FileStamp, type StorageFileSystem } from './fileSystem';
 import { parseStorageFile, serializeStorageFile, type ParseResult } from './format';
 import { fillLineTexts } from './lineTexts';
@@ -105,7 +105,7 @@ export class ProjectFile {
     return this.base;
   }
 
-  /** False after reading a file of a version above the newest this build knows, in any shape. A file that is gone makes it writable again. */
+  /** False after reading a file of a version above the newest this build knows, in any shape: `save` then throws `NewerVersionError` until the file changes. A file that is gone makes it writable again. */
   get writable(): boolean {
     return this.isWritable;
   }
@@ -132,7 +132,7 @@ export class ProjectFile {
   /**
    * Reads the file. Missing: empty. Unreadable: retries after each of `retryDelaysMs`, then copy to `<path>.bak`, warn naming both, start empty;
    * when the copy fails the file is left alone and `save` writes nothing over it until a copy works or the file reads. Newer version (a
-   * version above 1, in any shape): not writable, no copy, warn once; its bookmarks are loaded when they can be read. Skipped entries: one warning.
+   * version above 1, in any shape): not writable (`save` throws `NewerVersionError` while the file stays as it is), no copy, warn once; its bookmarks are loaded when they can be read. Skipped entries: one warning.
    * Held entries on disk are not returned.
    */
   async load(): Promise<LoadResult> {
@@ -166,32 +166,30 @@ export class ProjectFile {
    * (creating the parent folder first). Returns the bookmarks now on disk, without the held entries, which the caller puts in memory if they differ from `ours`.
    * Right before the delete or the rename it stats again: if another program wrote in between, it merges again instead (up to
    * `MAX_SAVE_ROUNDS` rounds, then it goes ahead with the last merge).
-   * Not writable: returns `ours` unchanged and writes nothing.
+   * A file of a newer version is never written: the save throws `NewerVersionError` and the caller keeps the edit pending. The cached flag alone
+   * doesn't decide it: when the stamp differs from the last read the file is read again, and a file that is gone or back at version 1 is written
+   * (merged as usual), so saving resumes.
    * While a recovery copy of an unreadable file is missing, it first reads the file again: readable, it merges as for any outside change;
    * else it tries the copy again, and throws `BackupFailedError` when that fails too, with the file untouched.
    * Throws `BoundaryError` when the write boundary says the file or its folder is outside it.
    */
   async save(ours: readonly Bookmark[]): Promise<readonly Bookmark[]> {
-    if (!this.isWritable) {
-      return ours;
-    }
     const { fs } = this;
     const { wanted, heldIds } = this.withHeld(ours);
     for (let round = 1; ; round++) {
-      if (this.needsBackup) {
-        await this.settleBackup();
-        if (!this.isWritable) {
-          return ours;
-        }
+      if (this.needsBackup && (await this.settleBackup()) === 'newer') {
+        return this.refuseNewer();
       }
       const current = await fs.stat(this.path);
       let merged: readonly Bookmark[] = wanted;
       if (!sameStamp(current, this.lastStamp)) {
         const theirs = await this.readForMerge();
-        if (!this.isWritable) {
-          return ours;
+        if (theirs === undefined) {
+          return this.refuseNewer();
         }
         merged = mergeById(this.base, wanted, theirs);
+      } else if (!this.isWritable) {
+        return this.refuseNewer();
       }
       // The last round skips the check: the merge is right for everything seen, and a save that never ends helps nobody.
       const isStale = round < MAX_SAVE_ROUNDS ? async () => !sameStamp(await fs.stat(this.path), current) : undefined;
@@ -204,6 +202,8 @@ export class ProjectFile {
         }
         this.base = [];
         this.lastStamp = undefined;
+        // What is on disk now is ours, or nothing: the flag from a newer file's read, left by a write over an unreadable one, ends here.
+        this.isWritable = true;
         return [];
       }
       if (current === undefined) {
@@ -215,6 +215,8 @@ export class ProjectFile {
       }
       this.base = merged;
       this.lastStamp = written.stamp;
+      // The file is now one this build wrote at version 1, whatever the flag said about the file it replaced.
+      this.isWritable = true;
       return this.without(merged, heldIds);
     }
   }
@@ -264,6 +266,7 @@ export class ProjectFile {
    * Deletes the file and forgets the base. While a recovery copy is missing it makes the copy first, and throws `BackupFailedError` when it can't.
    * It also throws when the file reads fine by now: its bookmarks never reached memory, so a caller that moved memory elsewhere would lose them.
    * A save that merges the file clears the flag. Throws when the file isn't writable (a newer version wrote it): its bytes stay.
+   * It trusts what was last read, so a cleanup after a move uses `removeAfterMove`, which looks at the disk again.
    */
   async deleteFile(): Promise<void> {
     if (!this.isWritable) {
@@ -282,6 +285,40 @@ export class ProjectFile {
     await this.fs.delete(this.path);
     this.base = [];
     this.lastStamp = undefined;
+  }
+
+  /**
+   * The cleanup of an old file after its bookmarks moved elsewhere: looks at the file on disk again instead of trusting what was read earlier.
+   * Throws and touches nothing when the stamp differs from the last read or write (another program replaced it), or when a fresh read finds
+   * a newer version. Else, with held entries it writes only those, so entries for another project's pending move survive; without them it
+   * deletes the file, with the recovery-copy rules of `deleteFile`.
+   */
+  async removeAfterMove(): Promise<void> {
+    const current = await this.fs.stat(this.path);
+    if (!sameStamp(current, this.lastStamp)) {
+      throw this.changedSinceReadError();
+    }
+    if (current !== undefined) {
+      const outcome = await this.readWithRetry();
+      if (outcome.kind === 'newer' || (outcome.kind === 'ok' && outcome.parsed.version > STORAGE_FILE_VERSION)) {
+        this.isWritable = false;
+        throw new Error(`${this.path} was written by a newer version, so it is left as it is.`);
+      }
+      // The read has its own stat: a file that landed between the first stat and the read is not the one that was agreed on.
+      if ('stamp' in outcome && !sameStamp(outcome.stamp, this.lastStamp)) {
+        throw this.changedSinceReadError();
+      }
+    }
+    if (this.heldById.size > 0) {
+      await this.save([]);
+    } else {
+      await this.deleteFile();
+    }
+  }
+
+  /** The error `removeAfterMove` throws when another program replaced the file since it was last read or written. */
+  private changedSinceReadError(): Error {
+    return new Error(`${this.path} changed after it was read, so it is left as it is.`);
   }
 
   /** Stats and reads the file, with a retry after each of the retry delays when a read or parse fails. A file that reads needs no recovery copy. */
@@ -339,22 +376,34 @@ export class ProjectFile {
   /**
    * Before a save or delete while a recovery copy is missing: reads the file again. If it reads, the flag is gone and the save merges with it
    * as with any outside change. If it doesn't, the copy is tried again; when that works the save may write over the file, else
-   * `BackupFailedError`.
+   * `BackupFailedError`. Returns `newer` when the file turned out to be of a newer version in a shape this build can't read.
    */
-  private async settleBackup(): Promise<void> {
+  private async settleBackup(): Promise<'newer' | 'settled'> {
     const outcome = await this.read();
+    if (outcome.kind === 'newer') {
+      return 'newer';
+    }
     if (outcome.kind === 'ok') {
       // Forget the stamp, so the save reads the file and merges with what it holds.
       this.lastStamp = undefined;
     } else if (outcome.kind === 'unreadable') {
       await this.backUpOrThrow('Writing the bookmarks in memory over it.');
+      // What a newer file's read left behind is stale: the file is unreadable now, and the copy of it exists.
+      this.isWritable = true;
       // The stamp of the broken file makes the save write over it instead of merging against it.
       this.lastStamp = outcome.stamp;
     }
+    return 'settled';
   }
 
-  /** The file's current bookmarks for a merge in `save`: none when it's gone, the base when it can't be read. */
-  private async readForMerge(): Promise<readonly Bookmark[]> {
+  /** Throws `NewerVersionError` for this file. The stamp stays as it was, so `changedOnDisk` still sees the file and the watcher reloads what it holds. */
+  private refuseNewer(): never {
+    this.isWritable = false;
+    throw new NewerVersionError(`${this.path} was written by a newer version, so it is not saved. The edit stays pending.`);
+  }
+
+  /** The file's current bookmarks for a merge in `save`: none when it's gone, the base when it can't be read, undefined when it is of a newer version. */
+  private async readForMerge(): Promise<readonly Bookmark[] | undefined> {
     const outcome = await this.read();
     if (outcome.kind === 'missing') {
       return [];
@@ -365,9 +414,10 @@ export class ProjectFile {
       return this.base;
     }
     if (outcome.kind === 'newer') {
-      return this.base;
+      return undefined;
     }
-    return (await this.interpret(outcome.parsed)).bookmarks;
+    const { bookmarks } = await this.interpret(outcome.parsed);
+    return this.isWritable ? bookmarks : undefined;
   }
 
   /** Applies the rules for a good read: version check, skipped entries, moved root, then completes short entries. */

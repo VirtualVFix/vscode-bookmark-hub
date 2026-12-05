@@ -1,6 +1,6 @@
 // `bookmarkHub.sideBar.followCursor`: moving the cursor onto a bookmarked line selects its row without taking focus.
 import * as assert from 'node:assert/strict';
-import { commands, Selection, Uri, window, workspace, type TextEditor, type TreeView } from 'vscode';
+import { commands, Selection, Uri, window, workspace, type Disposable, type TextEditor, type TreeView } from 'vscode';
 import { VIEW_CONTAINER_ID } from '../../../src/constants';
 import type { Log } from '../../../src/contracts';
 import type { SideBarNode } from '../../../src/core/sideBar/nodes';
@@ -48,6 +48,50 @@ function recordingView(visible: boolean): {
     },
   };
   return { view, reveals };
+}
+
+/** How long the focus test waits for typed text before it looks at why none came. Well inside mocha's 20 s. */
+const TYPED_WAIT_MS = 5000;
+
+/** A wait for text typed into an editor, started before the keystroke so the change can't be missed. */
+interface TypedWait {
+  /** `typed` when the document's text changed, `timedOut` when nothing came within the wait. */
+  readonly result: Promise<'typed' | 'timedOut'>;
+  /** Whether the window lost the OS focus at any moment since the wait started. */
+  focusLost(): boolean;
+  dispose(): void;
+}
+
+/** Waits for a text change in `editor`'s document, at most `timeoutMs`, and notes whether the window lost the OS focus meanwhile. */
+function untilTypedOrFocusLost(editor: TextEditor, timeoutMs: number): TypedWait {
+  const uri = editor.document.uri.toString();
+  let lost = false;
+  const subscriptions: Disposable[] = [
+    window.onDidChangeWindowState((state) => {
+      if (!state.focused) {
+        lost = true;
+      }
+    }),
+  ];
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const result = new Promise<'typed' | 'timedOut'>((resolve) => {
+    subscriptions.push(
+      workspace.onDidChangeTextDocument((event) => {
+        if (event.document.uri.toString() === uri && event.contentChanges.length > 0) {
+          resolve('typed');
+        }
+      }),
+    );
+    timer = setTimeout(() => resolve('timedOut'), timeoutMs);
+  });
+  const dispose = (): void => {
+    clearTimeout(timer);
+    for (const subscription of subscriptions.splice(0)) {
+      subscription.dispose();
+    }
+  };
+  void result.then(dispose);
+  return { result, focusLost: () => lost, dispose };
 }
 
 /** A log that drops everything. */
@@ -107,17 +151,26 @@ describe('side bar follow cursor', () => {
     // `type` goes to the focused editor only: with the focus still in the editor, the text lands in the document.
     // Keyboard focus exists only while the test window has the OS focus (not when it runs in the background),
     // so this half of the check runs only then, and the test shows as pending otherwise.
-    if (!window.state.focused) {
-      this.skip();
-    }
     cleanup.defer(async () => {
       if (editor.document.isDirty) {
         await window.showTextDocument(editor.document);
         await commands.executeCommand('workbench.action.files.revert');
       }
     });
+    const typed = untilTypedOrFocusLost(editor, TYPED_WAIT_MS);
+    cleanup.defer(() => typed.dispose());
+    if (!window.state.focused) {
+      this.skip();
+    }
     await commands.executeCommand('type', { text: 'x' });
-    await waitFor('the typed text reaches the editor', () => editor.document.isDirty, 2000);
+    const outcome = await typed.result;
+    // The window can lose the OS focus between the check above and the keystroke (a CI runner's desktop, another
+    // window): then the text goes nowhere and that says nothing about the side bar, so the test shows as pending.
+    // With the OS focus kept throughout, text that never arrives means the focus left the editor: a real failure.
+    if (outcome === 'timedOut' && (typed.focusLost() || !window.state.focused)) {
+      this.skip();
+    }
+    assert.equal(outcome, 'typed', `the typed text did not reach the editor within ${TYPED_WAIT_MS} ms while the window had the OS focus`);
   });
 
   it('leaves the selection alone on a line without a bookmark', async () => {

@@ -14,7 +14,7 @@ export function bookmarkIconUri(color: BookmarkColor, theme: 'light' | 'dark', s
   return iconUri(bookmarkIconSvg, color, theme, settings);
 }
 
-/** The agent bookmark icon (the ribbon with a sparkle) in `color` for one theme kind, as a `data:` URI. */
+/** The agent bookmark icon (the ribbon with a star cut out) in `color` for one theme kind, as a `data:` URI. */
 export function agentBookmarkIconUri(color: BookmarkColor, theme: 'light' | 'dark', settings: Settings): Uri {
   return iconUri(agentIconSvg, color, theme, settings);
 }
@@ -22,4 +22,9 @@ export function agentBookmarkIconUri(color: BookmarkColor, theme: 'light' | 'dar
 /** Light and dark variants of the bookmark icon, for `QuickPickItem.iconPath`. */
 export function bookmarkIconPath(color: BookmarkColor, settings: Settings): { light: Uri; dark: Uri } {
   return { light: bookmarkIconUri(color, 'light', settings), dark: bookmarkIconUri(color, 'dark', settings) };
+}
+
+/** Light and dark variants of the agent bookmark icon, for `QuickPickItem.iconPath`. */
+export function agentBookmarkIconPath(color: BookmarkColor, settings: Settings): { light: Uri; dark: Uri } {
+  return { light: agentBookmarkIconUri(color, 'light', settings), dark: agentBookmarkIconUri(color, 'dark', settings) };
 }

@@ -57,17 +57,17 @@ export function bookmarkIconSvg(colors: IconColors): string {
   );
 }
 
-/** A 16 by 16 agent bookmark: the ribbon with a sparkle in its top right corner, matching the `sparkle` codicon. */
+/** A 16 by 16 agent bookmark: the ribbon with a star and a small sparkle cut out. */
 export function agentIconSvg(colors: IconColors): string {
-  // The mask cuts a star-shaped notch larger than the sparkle, so a clear gap of background separates the two at
-  // gutter size on any theme. The mask id lives inside this one SVG image, so it can't clash with another icon's.
-  const notch = 'M12 -1.4Q13.68 2.52 17.6 4.2Q13.68 5.88 12 9.8Q10.32 5.88 6.4 4.2Q10.32 2.52 12 -1.4z';
-  const sparkle = 'M12 0.7Q12.66 3.34 15.3 4Q12.66 4.66 12 7.3Q11.34 4.66 8.7 4Q11.34 3.34 12 0.7z';
+  // The star and the sparkle are extra subpaths of the filled ribbon, so the even-odd rule leaves them as holes. The
+  // outline is drawn on top without a fill, so the ribbon edge stays whole.
+  const ribbon = 'M4.5 1.5h7a1 1 0 0 1 1 1v11.6l-4.5-3.2-4.5 3.2V2.5a1 1 0 0 1 1-1z';
+  const star = 'M7.5 3.5L8.35 5.65L10.5 6.5L8.35 7.35L7.5 9.5L6.65 7.35L4.5 6.5L6.65 5.65z';
+  const sparkle = 'M10.5 2.2L10.95 3.05L11.8 3.5L10.95 3.95L10.5 4.8L10.05 3.95L9.2 3.5L10.05 3.05z';
   return (
     '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">' +
-    `<defs><mask id="notch"><rect width="16" height="16" fill="#fff"/><path d="${notch}" fill="#000"/></mask></defs>` +
-    `<path d="M4.5 1.5h7a1 1 0 0 1 1 1v11.6l-4.5-3.2-4.5 3.2V2.5a1 1 0 0 1 1-1z" mask="url(#notch)" fill="${colors.fill}" stroke="${colors.border}" stroke-width="1" stroke-linejoin="round"/>` +
-    `<path d="${sparkle}" fill="${colors.fill}" stroke="${colors.border}" stroke-width="1" stroke-linejoin="round"/>` +
+    `<path d="${ribbon}${star}${sparkle}" fill-rule="evenodd" fill="${colors.fill}"/>` +
+    `<path d="${ribbon}" fill="none" stroke="${colors.border}" stroke-width="1" stroke-linejoin="round"/>` +
     '</svg>'
   );
 }

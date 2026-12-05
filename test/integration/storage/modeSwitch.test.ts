@@ -118,16 +118,26 @@ describe('storage: switching modes', () => {
     assert.deepEqual(plain(env.store.get(inAlpha)), plain(inAlpha));
   });
 
-  it('keeps the old file on Move when the new location holds a file of a newer version', async () => {
+  // BH-17: a newer file at the new location can't take the bookmarks, so the whole Move stops, as for a malformed file.
+  it('keeps both old files and the project mode on Move when the new location holds a file of a newer version', async () => {
     const env = await storageEnv();
-    await bookmarksInBothProjects(env);
+    const { inAlpha, inBeta } = await bookmarksInBothProjects(env);
     const folder = tempDir('switch-newer');
     const newer = storedBookmark('cccc0002', join(env.alpha.root, 'src', 'util.ts'), 1, { label: 'from a newer version' });
-    writeOutside(folderStorageFile(folder, env.alpha.root), storageFileText(env.alpha, [newer], 2));
+    const destination = folderStorageFile(folder, env.alpha.root);
+    const newerText = storageFileText(env.alpha, [newer], 2);
+    writeOutside(destination, newerText);
+    const warnings = captureWarnings(env.hooks);
     answerMove(env, 'move');
-    await switchToFolder(env, folder);
+    // Not `switchToFolder`: the store must stay in project mode, so there is no folder mode to wait for.
+    await setSetting('storage.folder', folder, env.hooks);
+    await setSetting('storage.mode', 'folder', env.hooks);
     await env.store.flush();
-    assert.ok(existsSync(projectStorageFile(env.alpha.root)), 'deleted the old file although the new one cannot take the bookmarks');
+    assert.deepEqual(idsOnDisk(projectStorageFile(env.alpha.root)), [inAlpha.id], 'the old file of alpha lost its bookmarks');
+    assert.deepEqual(idsOnDisk(projectStorageFile(env.beta.root)), [inBeta.id], 'the old file of beta lost its bookmarks');
+    assert.equal(readFileSync(destination, 'utf8'), newerText, 'the newer file was changed');
+    assert.equal(env.store.mode, 'project', 'the location switched although the new file cannot take the bookmarks');
+    assert.equal(warnings.length, 1, JSON.stringify(warnings));
   });
 
   it('keeps the bookmarks in memory on Move when the new location holds a file of a newer version', async () => {
@@ -137,8 +147,10 @@ describe('storage: switching modes', () => {
     const newer = storedBookmark('cccc0003', join(env.alpha.root, 'src', 'util.ts'), 1, { label: 'from a newer version' });
     writeOutside(folderStorageFile(folder, env.alpha.root), storageFileText(env.alpha, [newer], 2));
     answerMove(env, 'move');
-    await switchToFolder(env, folder);
+    await setSetting('storage.folder', folder, env.hooks);
+    await setSetting('storage.mode', 'folder', env.hooks);
     await env.store.flush();
+    assert.equal(env.store.mode, 'project');
     assert.deepEqual(plain(env.store.get(inAlpha)), plain(inAlpha));
   });
 

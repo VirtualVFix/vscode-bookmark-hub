@@ -54,9 +54,9 @@ function inlineCommand(key: string, command: string): string {
   return spans[0] ?? '';
 }
 
-/** What `script` prints on stdout when run by `sh -c`, with `env` added to the current environment. */
+/** What `script` prints on stdout when run by `sh -c`, with `env` added to the current environment. Its stderr is kept out of the test output. */
 function runSh(script: string, env: Record<string, string> = {}, cwd?: string): string {
-  return execFileSync('sh', ['-c', script], { env: { ...process.env, ...env }, encoding: 'utf8', ...(cwd === undefined ? {} : { cwd }) });
+  return execFileSync('sh', ['-c', script], { env: { ...process.env, ...env }, encoding: 'utf8', stdio: 'pipe', ...(cwd === undefined ? {} : { cwd }) });
 }
 
 /** Whether `name` is a command `sh` can find. */
@@ -137,7 +137,9 @@ describe('agents guide: the file name snippet', () => {
 
 describe('agents guide: the safe write snippet', () => {
   const WRITE_MARKER = 'mv "$TMP"';
-  /** The root and user bookmark the snippet's heredoc writes, set up as the file already on disk. */
+  /** The short entry the snippet appends to `bookmarks`. */
+  const SHORT_ENTRY = { path: 'src/main.ts', line: 41, label: 'Retry here', source: 'agent' };
+  /** The root and user bookmark of the guide's example, set up as the file already on disk. */
   const PROJECT = { name: 'alpha', root: '/Users/me/projects/alpha' };
   const USER_ID = '3f9a1c2e';
   const USER_BOOKMARK = bookmark(USER_ID, {
@@ -148,8 +150,21 @@ describe('agents guide: the safe write snippet', () => {
     lineText: 'const server = createServer(options);',
     created: '2026-11-20T09:15:00Z',
   });
+  /** A user bookmark the guide doesn't name, so only a snippet that builds from the file keeps it. */
+  const EXTRA_ID = 'b7e4d091';
+  const EXTRA_BOOKMARK = bookmark(EXTRA_ID, {
+    projectRoot: PROJECT.root,
+    path: '/Users/me/projects/alpha/src/café/日本.ts',
+    line: 3,
+    column: 2,
+    label: 'Check: déjà vu',
+    color: 'purple',
+    lineText: 'export const naïve = "日本";',
+    created: '2026-11-21T08:00:00Z',
+  });
   const ORIGINAL = serializeStorageFile(PROJECT, [USER_BOOKMARK]);
   const STORAGE = '.vscode/bookmark-hub.json';
+  const NOW = '2026-12-05T10:00:00Z';
 
   let root: string | undefined;
 
@@ -160,28 +175,34 @@ describe('agents guide: the safe write snippet', () => {
     }
   });
 
-  /** Paths of a disposable project whose storage file holds `ORIGINAL`, and of a `bin` folder for fake commands next to it. */
+  /** Paths of a disposable project whose storage file holds the given text, and of a `bin` folder for fake commands next to it. */
   interface Sandbox {
     readonly project: string;
     readonly bin: string;
     readonly storage: string;
     /** Where the recording `mv` logs its arguments. */
     readonly mvLog: string;
+    /** Where the failing `node` saves the whole output the real `node` gave. */
+    readonly nodeOutput: string;
   }
 
-  /** A new sandbox under the OS temp folder, removed after the test. Its `bin` has an `mv` that logs its arguments, then runs the real one. */
-  function sandbox(): Sandbox {
+  /**
+   * A new sandbox under the OS temp folder, removed after the test, its storage file holding `content`. The project folder's name has a space.
+   * Its `bin` has an `mv` that logs its arguments, then runs the real one.
+   */
+  function sandbox(content: string = ORIGINAL): Sandbox {
     root = mkdtempSync(nodePath.join(os.tmpdir(), 'bh-guide-'));
-    const project = nodePath.join(root, 'alpha');
+    const project = nodePath.join(root, 'alpha app');
     const bin = nodePath.join(root, 'bin');
     const storage = nodePath.join(project, STORAGE);
     const mvLog = nodePath.join(root, 'mv.log');
+    const nodeOutput = nodePath.join(root, 'node.out');
     mkdirSync(nodePath.dirname(storage), { recursive: true });
     mkdirSync(bin);
-    writeFileSync(storage, ORIGINAL);
+    writeFileSync(storage, content);
     const realMv = runSh('command -v mv').trim();
     fakeCommand(bin, 'mv', `printf '%s\\n' "$@" >> ${shQuote(mvLog)}\nexec ${shQuote(realMv)} "$@"`);
-    return { project, bin, storage, mvLog };
+    return { project, bin, storage, mvLog, nodeOutput };
   }
 
   /** Writes an executable `name` into `bin` that runs `body` with `sh`. */
@@ -191,21 +212,23 @@ describe('agents guide: the safe write snippet', () => {
     chmodSync(file, 0o755);
   }
 
-  /** A `cat` that copies the first half of its input to its output, then fails, like a write cut off by a full disk. */
-  function fakeFailingCat(bin: string): void {
-    const script = nodePath.join(bin, 'halfcat.js');
+  /**
+   * A `node` that runs the real one with the same arguments, saves its whole output to `box.nodeOutput`,
+   * then prints only the first half of it and fails, like a write cut off by a full disk.
+   */
+  function fakeFailingNode(box: Sandbox): void {
+    const script = nodePath.join(box.bin, 'halfnode.js');
     writeFileSync(
       script,
       [
-        'const chunks = [];',
-        "process.stdin.on('data', (chunk) => chunks.push(chunk));",
-        "process.stdin.on('end', () => {",
-        '  const all = Buffer.concat(chunks);',
-        '  process.stdout.write(all.subarray(0, Math.floor(all.length / 2)), () => process.exit(1));',
-        '});',
+        "const { spawnSync } = require('node:child_process');",
+        "const { writeFileSync } = require('node:fs');",
+        "const run = spawnSync(process.execPath, process.argv.slice(2), { stdio: ['inherit', 'pipe', 'inherit'] });",
+        `writeFileSync(${JSON.stringify(box.nodeOutput)}, run.stdout);`,
+        'process.stdout.write(run.stdout.subarray(0, Math.floor(run.stdout.length / 2)), () => process.exit(1));',
       ].join('\n'),
     );
-    fakeCommand(bin, 'cat', `exec ${shQuote(process.execPath)} ${shQuote(script)}`);
+    fakeCommand(box.bin, 'node', `exec ${shQuote(process.execPath)} ${shQuote(script)} "$@"`);
   }
 
   /** `text` in single quotes for `sh`. */
@@ -224,16 +247,16 @@ describe('agents guide: the safe write snippet', () => {
     }
   }
 
-  /** The heredoc body of the snippet, as `cat` writes it. */
-  function heredocBody(script: string): string {
-    const match = /<<'EOF'\n([\s\S]*?)^EOF$/m.exec(script);
-    assert.ok(match, "expected a <<'EOF' heredoc in the write snippet");
-    return match[1] ?? '';
-  }
-
   /** What the recording `mv` was called with, one argument per line, or undefined when it never ran. */
   function mvCalls(box: Sandbox): string[] | undefined {
     return existsSync(box.mvLog) ? readFileSync(box.mvLog, 'utf8').trimEnd().split('\n') : undefined;
+  }
+
+  /** The successful parse of `text`, or a failed assertion. */
+  function parseOk(text: string): Extract<ReturnType<typeof parseStorageFile>, { ok: true }> {
+    const result = parseStorageFile(text, { now: NOW });
+    assert.ok(result.ok, `expected ok, got ${result.ok ? '' : result.error}`);
+    return result;
   }
 
   it('sets FILE to the project storage file, starts with set -e and removes its temp file on exit', () => {
@@ -243,17 +266,69 @@ describe('agents guide: the safe write snippet', () => {
     assert.ok(lines.includes(`trap 'rm -f "$TMP"' EXIT`), 'expected a trap that removes $TMP on exit');
   });
 
-  it('replaces the file with the heredoc text and leaves no temp file', function () {
-    requireShell(this, 'openssl', 'cat', 'mv', 'rm');
-    const script = shBlock(WRITE_MARKER);
+  it('writes the file it read with the short entry appended, as 2-space JSON with a final newline, and leaves no temp file', function () {
+    requireShell(this, 'openssl', 'node', 'mv', 'rm');
     const box = sandbox();
-    assert.equal(runInProject(box, script), 0);
-    assert.equal(readFileSync(box.storage, 'utf8'), heredocBody(script));
+    assert.equal(runInProject(box, shBlock(WRITE_MARKER)), 0);
+    const before = JSON.parse(ORIGINAL) as { bookmarks: unknown[] };
+    const expected = { ...before, bookmarks: [...before.bookmarks, SHORT_ENTRY] };
+    assert.equal(readFileSync(box.storage, 'utf8'), `${JSON.stringify(expected, null, 2)}\n`);
     assert.deepEqual(readdirSync(nodePath.dirname(box.storage)), ['bookmark-hub.json']);
   });
 
+  it('keeps a user bookmark the guide does not name, unchanged, next to the example one and the added short entry', function () {
+    requireShell(this, 'openssl', 'node', 'mv', 'rm');
+    const original = serializeStorageFile(PROJECT, [USER_BOOKMARK, EXTRA_BOOKMARK]);
+    const box = sandbox(original);
+    assert.equal(runInProject(box, shBlock(WRITE_MARKER)), 0);
+    const before = parseOk(original);
+    const after = parseOk(readFileSync(box.storage, 'utf8'));
+    assert.equal(after.skipped, 0);
+    assert.equal(after.completed, 1);
+    assert.equal(after.bookmarks.length, 3);
+    for (const id of [USER_ID, EXTRA_ID]) {
+      assert.deepEqual(
+        after.bookmarks.find((b) => b.id === id),
+        before.bookmarks.find((b) => b.id === id),
+        `the user bookmark ${id} changed or went missing`,
+      );
+    }
+    const short = after.bookmarks.find((b) => b.id !== USER_ID && b.id !== EXTRA_ID);
+    assert.ok(short, 'no completed short entry');
+    assert.equal(short.path, '/Users/me/projects/alpha/src/main.ts');
+    assert.equal(short.line, 41);
+    assert.equal(short.label, 'Retry here');
+    assert.equal(short.source, 'agent');
+  });
+
+  it("keeps the project of the file it read, not the guide example's", function () {
+    requireShell(this, 'openssl', 'node', 'mv', 'rm');
+    const otherProject = { name: 'beta', root: '/srv/work/beta' };
+    const otherBookmark = bookmark('0c1d2e3f', {
+      projectRoot: otherProject.root,
+      path: '/srv/work/beta/lib/index.ts',
+      line: 7,
+      lineText: 'export * from "./api";',
+      created: '2026-11-22T07:30:00Z',
+    });
+    const original = serializeStorageFile(otherProject, [otherBookmark]);
+    const box = sandbox(original);
+    assert.equal(runInProject(box, shBlock(WRITE_MARKER)), 0);
+    const after = parseOk(readFileSync(box.storage, 'utf8'));
+    assert.deepEqual(after.project, otherProject);
+    assert.deepEqual(
+      after.bookmarks.find((b) => b.id === otherBookmark.id),
+      parseOk(original).bookmarks[0],
+      'the user bookmark changed or went missing',
+    );
+    assert.equal(after.bookmarks.length, 2);
+    const short = after.bookmarks.find((b) => b.id !== otherBookmark.id);
+    assert.ok(short, 'no completed short entry');
+    assert.equal(short.path, '/srv/work/beta/src/main.ts');
+  });
+
   it('renames a temp file named <file>.<8 hex>.tmp over the file, once', function () {
-    requireShell(this, 'openssl', 'cat', 'mv', 'rm');
+    requireShell(this, 'openssl', 'node', 'mv', 'rm');
     const box = sandbox();
     runInProject(box, shBlock(WRITE_MARKER));
     const calls = mvCalls(box);
@@ -264,20 +339,17 @@ describe('agents guide: the safe write snippet', () => {
   });
 
   it('writes a file the parser reads with nothing skipped, the user bookmark kept and the short entry completed', function () {
-    requireShell(this, 'openssl', 'cat', 'mv', 'rm');
+    requireShell(this, 'openssl', 'node', 'mv', 'rm');
     const box = sandbox();
     runInProject(box, shBlock(WRITE_MARKER));
-    const result = parseStorageFile(readFileSync(box.storage, 'utf8'), { now: '2026-12-05T10:00:00Z' });
-    assert.ok(result.ok, `expected ok, got ${result.ok ? '' : result.error}`);
+    const result = parseOk(readFileSync(box.storage, 'utf8'));
     assert.equal(result.skipped, 0);
     assert.equal(result.completed, 1);
     assert.deepEqual(result.project, PROJECT);
     assert.equal(result.bookmarks.length, 2);
-    const before = parseStorageFile(ORIGINAL);
-    assert.ok(before.ok);
     assert.deepEqual(
       result.bookmarks.find((b) => b.id === USER_ID),
-      before.bookmarks.find((b) => b.id === USER_ID),
+      parseOk(ORIGINAL).bookmarks.find((b) => b.id === USER_ID),
       'the user bookmark changed',
     );
     const short = result.bookmarks.find((b) => b.id !== USER_ID);
@@ -291,11 +363,33 @@ describe('agents guide: the safe write snippet', () => {
     assert.deepEqual(result.needLineText, [short.id]);
   });
 
+  it('leaves a file that is not valid JSON byte for byte, fails, runs no mv and leaves no temp file', function () {
+    requireShell(this, 'openssl', 'node', 'mv', 'rm');
+    const broken = '{\n  "version": 1,\n  "project": {\n    "name": "alpha",\n';
+    const box = sandbox(broken);
+    assert.notEqual(runInProject(box, shBlock(WRITE_MARKER)), 0, 'the script should fail on a file it cannot parse');
+    assert.equal(readFileSync(box.storage, 'utf8'), broken);
+    assert.equal(mvCalls(box), undefined, 'mv ran after the failed parse');
+    assert.deepEqual(readdirSync(nodePath.dirname(box.storage)), ['bookmark-hub.json']);
+  });
+
+  it('refuses a file of a newer version: fails, leaves it byte for byte, runs no mv and leaves no temp file', function () {
+    requireShell(this, 'openssl', 'node', 'mv', 'rm');
+    const newer = ORIGINAL.replace('"version": 1,', '"version": 2,');
+    assert.notEqual(newer, ORIGINAL, 'expected a version line to change');
+    const box = sandbox(newer);
+    assert.notEqual(runInProject(box, shBlock(WRITE_MARKER)), 0, 'the script should refuse a file with a version above 1');
+    assert.equal(readFileSync(box.storage, 'utf8'), newer);
+    assert.equal(mvCalls(box), undefined, 'mv ran over a newer file');
+    assert.deepEqual(readdirSync(nodePath.dirname(box.storage)), ['bookmark-hub.json']);
+  });
+
   it('leaves the original file byte for byte, runs no mv and leaves no temp file when the temp write fails', function () {
     requireShell(this, 'openssl', 'mv', 'rm');
     const box = sandbox();
-    fakeFailingCat(box.bin);
-    assert.notEqual(runInProject(box, shBlock(WRITE_MARKER)), 0, 'the script should fail when cat fails');
+    fakeFailingNode(box);
+    assert.notEqual(runInProject(box, shBlock(WRITE_MARKER)), 0, 'the script should fail when the node step fails');
+    assert.ok(existsSync(box.nodeOutput), 'the snippet never ran node to write the temp file');
     assert.equal(readFileSync(box.storage, 'utf8'), ORIGINAL);
     assert.equal(mvCalls(box), undefined, 'mv ran after the failed write');
     assert.deepEqual(readdirSync(nodePath.dirname(box.storage)), ['bookmark-hub.json']);
@@ -310,11 +404,14 @@ describe('agents guide: the safe write snippet', () => {
       .join('\n');
     assert.notEqual(unguarded, script, 'expected a set -e line to take out');
     const box = sandbox();
-    fakeFailingCat(box.bin);
+    fakeFailingNode(box);
     runInProject(box, unguarded);
+    assert.ok(existsSync(box.nodeOutput), 'the snippet never ran node to write the temp file');
+    const full = readFileSync(box.nodeOutput);
+    assert.ok(full.length > 0, 'the real node step printed nothing');
     const text = readFileSync(box.storage, 'utf8');
+    assert.equal(text, full.subarray(0, Math.floor(full.length / 2)).toString('utf8'), 'expected the first half of the node output');
     assert.notEqual(text, ORIGINAL);
-    assert.ok(heredocBody(script).startsWith(text), 'expected the first part of the heredoc text');
     assert.equal(parseStorageFile(text).ok, false);
   });
 });

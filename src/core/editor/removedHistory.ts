@@ -1,8 +1,8 @@
 // Bookmarks removed by edits, kept per document so an undo can bring them back.
 import { nearestInRanges, type LineRange } from './nearest';
 import { mapLineStart, mapLineThrough, type Span } from './ranges';
-import { textStateOf } from './textState';
 import { trimmedLine } from './text';
+import { UndoPath } from './undoPath';
 
 /** A removed bookmark with its line carried through later edits, and where inside the removed block it sat. */
 interface Entry<T> {
@@ -11,12 +11,12 @@ interface Entry<T> {
   readonly offset: number;
   /** True for a bookmark a rewrite removed or found in the history: its line means nothing in the new text, so later edits don't move it. */
   readonly loose: boolean;
-  /** The `textStateOf` the document had before the event that removed it. Only an undo or redo that lands on this text takes it back. */
-  readonly stateBefore?: string;
+  /** The `UndoPath` mark of the node the document was on before the event that removed it. Only an undo or redo that lands on it takes the entry back. */
+  readonly mark?: string;
 }
 
 /** `item` with its line carried through `spans`, and the offset it had inside the first span that removed it. */
-function carried<T extends { line: number }>(item: T, spans: readonly Span[], stateBefore?: string): Entry<T> {
+function carried<T extends { line: number }>(item: T, spans: readonly Span[], mark?: string): Entry<T> {
   let line = item.line;
   let offset: number | undefined;
   for (const span of spans) {
@@ -25,13 +25,15 @@ function carried<T extends { line: number }>(item: T, spans: readonly Span[], st
     }
     line = mapLineStart(line, span);
   }
-  return { item: { ...item, line }, offset: offset ?? 0, loose: false, stateBefore };
+  return { item: { ...item, line }, offset: offset ?? 0, loose: false, mark };
 }
 
 /** A bounded list of bookmarks removed by edits, newest last. */
 export class RemovedHistory<T extends { id: string; line: number; lineText: string }> {
   private entries: Entry<T>[] = [];
   private readonly limit: number;
+  /** The undo path of the document, while entries wait: it gives each entry the mark of the node it was removed from. */
+  readonly path = new UndoPath();
 
   /** `limit` entries at most (default 100); the oldest are dropped first. */
   constructor(limit = 100) {
@@ -40,16 +42,16 @@ export class RemovedHistory<T extends { id: string; line: number; lineText: stri
 
   /**
    * Adds removed bookmarks, with `line` as it was before the edit. `spans` are the edit's changes: each entry's line is
-   * carried through them, so it lands on the place the edit removed it from. `stateBefore` is the `textStateOf` the
-   * document had before the removing event: an entry recorded with one comes back only to lines with that state.
+   * carried through them, so it lands on the place the edit removed it from. An entry recorded with a `mark` comes back
+   * only when a take names that mark as its landing.
    */
-  record(items: readonly T[], spans: readonly Span[] = [], stateBefore?: string): void {
-    this.add(items.map((item) => carried(item, spans, stateBefore)));
+  record(items: readonly T[], spans: readonly Span[] = [], mark?: string): void {
+    this.add(items.map((item) => carried(item, spans, mark)));
   }
 
   /** Adds bookmarks a rewrite of the text removed, at the line they had in the old text. Later edits don't move them. */
-  recordLoose(items: readonly T[], stateBefore?: string): void {
-    this.add(items.map((item) => ({ item, offset: 0, loose: true, stateBefore })));
+  recordLoose(items: readonly T[], mark?: string): void {
+    this.add(items.map((item) => ({ item, offset: 0, loose: true, mark })));
   }
 
   /**
@@ -67,6 +69,17 @@ export class RemovedHistory<T extends { id: string; line: number; lineText: stri
     );
   }
 
+  /** Drops every entry whose mark `live` rejects: it names something that can't be landed on any more. */
+  retain(live: (mark: string) => boolean): void {
+    this.entries = this.entries.filter((entry) => entry.mark === undefined || live(entry.mark));
+  }
+
+  /** Drops every entry and the undo path. */
+  clear(): void {
+    this.entries = [];
+    this.path.clear();
+  }
+
   /** How many entries the history holds. */
   get size(): number {
     return this.entries.length;
@@ -76,19 +89,20 @@ export class RemovedHistory<T extends { id: string; line: number; lineText: stri
    * Takes the newest entries whose lineText is on a free line inside `ranges`; returns them with the line found. An
    * entry only matches in a range its line lies in or within one line of, so an undo far from where the bookmark was
    * removed doesn't pick it up because the same text happens to be there. Among the matching lines, the one nearest to
-   * where the bookmark sat in the block that was removed wins.
+   * where the bookmark sat in the block that was removed wins. Entries with a mark come back only when it equals `landed`.
    */
   takeMatches(
     lines: readonly string[],
     ranges: readonly LineRange[],
     occupied: ReadonlySet<number>,
+    landed?: string,
   ): { item: T; line: number }[] {
-    return this.take(lines, occupied, (item) => ranges.filter(([low, high]) => item.line >= low - 1 && item.line <= high + 1));
+    return this.take(lines, occupied, (item) => ranges.filter(([low, high]) => item.line >= low - 1 && item.line <= high + 1), landed);
   }
 
   /** Like `takeMatches` for an event with no changed ranges to go by: entries match on their own line or one line from it. */
-  takeNear(lines: readonly string[], occupied: ReadonlySet<number>): { item: T; line: number }[] {
-    return this.take(lines, occupied, (item) => [[item.line - 1, item.line + 1]]);
+  takeNear(lines: readonly string[], occupied: ReadonlySet<number>, landed?: string): { item: T; line: number }[] {
+    return this.take(lines, occupied, (item) => [[item.line - 1, item.line + 1]], landed);
   }
 
   /** Appends `entries`, dropping the oldest past the limit. */
@@ -104,25 +118,21 @@ export class RemovedHistory<T extends { id: string; line: number; lineText: stri
     lines: readonly string[],
     occupied: ReadonlySet<number>,
     rangesFor: (item: T) => readonly LineRange[],
+    landed?: string,
   ): { item: T; line: number }[] {
     const taken = new Set(occupied);
     const found: { item: T; line: number }[] = [];
     const left: Entry<T>[] = [];
-    // Hashing the document costs a pass over it, so it's done once per take and only when some entry has a state.
-    let state: string | undefined;
     // Newest first, so when several entries want one line the newest gets it.
     for (let i = this.entries.length - 1; i >= 0; i--) {
       const entry = this.entries[i];
       if (entry === undefined) {
         continue;
       }
-      const { item, offset, stateBefore } = entry;
-      if (stateBefore !== undefined) {
-        state ??= textStateOf(lines);
-        if (stateBefore !== state) {
-          left.push(entry);
-          continue;
-        }
+      const { item, offset, mark } = entry;
+      if (mark !== undefined && mark !== landed) {
+        left.push(entry);
+        continue;
       }
       const line = nearestInRanges(rangesFor(item), item.line + offset, (candidate) => !taken.has(candidate) && trimmedLine(lines[candidate] ?? '') === item.lineText);
       if (line === undefined) {

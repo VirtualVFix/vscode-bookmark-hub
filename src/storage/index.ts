@@ -5,6 +5,7 @@ import { ExtensionMode, workspace } from 'vscode';
 import type { ActivateStorage } from '../contracts';
 import { readSettings } from '../shared/settings';
 import { registerImportCommand } from './importCommand';
+import { openRelocateJournal } from './journalMemento';
 import { registerRelocateCommand } from './relocateCommand';
 import { FileBookmarkStore } from './store';
 import { recordingLog, type LoggedLine, type StorageTestHooks } from './testHooks';
@@ -27,6 +28,7 @@ export const activateStorage: ActivateStorage = (context, outputLog) => {
     home: homedir(),
     settings: readSettings,
     isTrusted: () => workspace.isTrusted,
+    relocateJournal: openRelocateJournal(context.globalState, log),
   });
   context.subscriptions.push(
     store,

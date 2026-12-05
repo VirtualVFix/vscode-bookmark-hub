@@ -295,6 +295,54 @@ describe('release guide (docs/release-bookmark-hub.md)', () => {
     });
   });
 
+  // The release job's recovery moved into scripts/release-github.mjs: record in the build job, check-tag before the
+  // push, github-release after it. The guide must say what each part checks, so a maintainer can read a failure.
+  describe('BH-26: release-github.mjs in the guide', () => {
+    const RETRY = /\b(retry|retrying|re-?run)\w*/i;
+
+    it('BH-26: links scripts/release-github.mjs from the table of contents', () => {
+      const toc = releaseDoc()
+        .split('\n')
+        .filter((line) => line.startsWith('> '));
+      assert.ok(
+        toc.some((line) => line.includes('](../scripts/release-github.mjs)')),
+        `no TOC line links ../scripts/release-github.mjs:\n${toc.join('\n')}`,
+      );
+    });
+
+    it('BH-26: says release-files holds release-asset.json with the name and SHA-256 of the .vsix', () => {
+      const found = blocksNaming('release-files').filter(
+        (block) => block.includes('`release-asset.json`') && /\bSHA-256\b/.test(block) && /\bname\b/i.test(block),
+      );
+      assert.ok(found.length > 0, 'no paragraph on `release-files` says it holds `release-asset.json` with the .vsix name and SHA-256');
+    });
+
+    it('BH-26: says check-tag accepts a tag only when it changes just the three release files, byte for byte as built', () => {
+      const text = region(RETRY);
+      assert.match(text, /\bcheck-tag\b/, 'the retry text must name check-tag');
+      for (const file of ['package.json', 'package-lock.json', 'CHANGELOG.md']) {
+        assert.ok(text.includes(`\`${file}\``), `the retry text must name \`${file}\` among the files the tag may change`);
+      }
+      assert.match(text, /\bbyte for byte\b/i, "the retry text must say the files at the tag must be the build's, byte for byte");
+    });
+
+    it('BH-26: says github-release checks the uploaded .vsix against the record and publishes only after that', () => {
+      const text = region(RETRY);
+      assert.match(text, /\bgithub-release\b/, 'the retry text must name github-release');
+      assert.match(text, /\bdraft\b/i, 'the retry text must say the release starts as a draft');
+      assert.match(text, /--clobber\b/, 'the retry text must say a wrong asset is uploaded again with --clobber');
+      assert.match(text, /\bSHA-256\b/, 'the retry text must say the download is compared by SHA-256');
+      assert.match(text, /\bonly then\b|\bonly after\b/i, 'the retry text must say the release goes public only after the check');
+    });
+
+    it('BH-26: warns not to re-run the whole workflow once the publish job has passed', () => {
+      const found = sentences(region(RETRY)).filter(
+        (s) => /\b(don't|do not|never)\b[^.]*\bre-?run\b[^.]*\bwhole workflow\b/i.test(s) && /\bpublish\b/i.test(s),
+      );
+      assert.ok(found.length > 0, 'the retry text must warn not to re-run the whole workflow after the publish job passed');
+    });
+  });
+
   describe('Style', () => {
     it('Style: has no em dash', () => {
       assert.deepEqual(emDashLines(releaseDoc()), []);

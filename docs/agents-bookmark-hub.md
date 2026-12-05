@@ -10,7 +10,7 @@ Instructions for AI coding agents that read or add bookmarks in a project whose 
 - [Theme color IDs](https://code.visualstudio.com/api/references/theme-color)
 
 ## Scenarios
-You can't run VS Code commands. Everything you do with bookmarks goes through the storage file, and the rules below say how to find it and write it. In VS Code, the user sees your bookmarks with a sparkle icon in the gutter, the side bar and the lists, and a tooltip line "Added by an agent". The user can make one their own with Keep as My Bookmark, or remove all of them with Clear Agent Bookmarks. Their own bookmarks stay either way.
+You can't run VS Code commands. Everything you do with bookmarks goes through the storage file, and the rules below say how to find it and write it. In VS Code, the user sees your bookmarks with an icon of a bookmark with a star cut out in the gutter, the side bar and the lists, and a tooltip line "Added by an agent". The user can make one their own with Keep as My Bookmark, or remove all of them with Clear Agent Bookmarks. Their own bookmarks stay either way.
 
 ### 1. Read the bookmarks before you search
 Use it when the user gives you a task in a project: a bug, a feature, a question about the code. The bookmarks show what the user cares about, so they point you to the code faster than a search. A label written as a request, like "Split this into two functions", is a task for you.
@@ -98,7 +98,7 @@ Use it in `folder` mode when the task involves a library or a sibling project th
    |----------|-----------------------------|
    | `id` | 8 hex characters from the SHA-1 of the absolute path, the line and the label. The same entry always gets the same id, and a collision gets another one |
    | `column` | `0` |
-   | `lineText` | The trimmed text of that line, read from the file on disk. Empty when the file can't be read or has no such line |
+   | `lineText` | The trimmed text of that line, read from the file on disk. Empty when the file can't be read or has no such line. Also empty in Restricted Mode when the file's real path is outside the open folders: that file is not read |
    | `created` | The time the file was loaded |
 
    A relative `path` is resolved against `project.root`, so `src/main.ts` works. Prefer relative paths in short entries: an absolute path must be spelled exactly like `project.root`, including the case of a Windows drive letter, or the bookmark never matches the open file. Lines are 0-based, as in rule 5. A `column` you do write must be a whole number from 0, or the entry is skipped. The extension then writes the file back once in full form and logs `Completed 2 short entries in <file>.` The file stays short until a VS Code window with the project loads it. Write the full form instead when you need to choose the `id`, the `column` or the `lineText`.
@@ -111,40 +111,27 @@ Use it in `folder` mode when the task involves a library or a sibling project th
     2. Write the whole new text to a temp file in the same folder, named like `<file>.<random>.tmp`. Don't end its name in `.json`: in `folder` mode every `.json` file in the folder is read as a project.
     3. Rename the temp file over the target (`mv` does this in one step), and only when the temp file was written in full. A failed write must leave the old file as it was.
 
-    Run from the project root, with `FILE` set to the storage file from rule 2. The text in the heredoc is the whole new file: every bookmark that was there, the user's included, plus yours. Here the user's bookmark `3f9a1c2e` stays and one short agent entry is added. `set -e` stops the script when a step fails, so `mv` never runs after a failed write, and the `trap` removes a temp file that was left behind.
+    Run from the project root, with `FILE` set to the storage file from rule 2. The script is for a file that already exists. For a missing file, write a new one (rule 8). It reads the file on disk and adds one short agent entry to what it finds, so every bookmark that was there, the user's included, stays. It stops without writing when the file is not valid JSON or has a `version` above `1` (rule 14). It uses Node.js. Any JSON tool works the same way, as long as it starts from the file on disk and never from a pasted copy of it. `set -e` stops the script when a step fails, so `mv` never runs after a failed write, and the `trap` removes a temp file that was left behind.
 
     ```sh
     set -e
     FILE=.vscode/bookmark-hub.json
     TMP="$FILE.$(openssl rand -hex 4).tmp"
     trap 'rm -f "$TMP"' EXIT
-    cat > "$TMP" <<'EOF'
-    {
-      "version": 1,
-      "project": {
-        "name": "alpha",
-        "root": "/Users/me/projects/alpha"
-      },
-      "bookmarks": [
-        {
-          "id": "3f9a1c2e",
-          "path": "/Users/me/projects/alpha/src/main.ts",
-          "line": 11,
-          "column": 4,
-          "lineText": "const server = createServer(options);",
-          "created": "2026-11-20T09:15:00Z"
-        },
-        { "path": "src/main.ts", "line": 41, "label": "Retry here", "source": "agent" }
-      ]
-    }
-    EOF
+    node -e '
+    const fs = require("fs");
+    const data = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+    if (data.version !== 1) { console.error("Not version 1: leave this file alone."); process.exit(1); }
+    data.bookmarks.push({ "path": "src/main.ts", "line": 41, "label": "Retry here", "source": "agent" });
+    process.stdout.write(JSON.stringify(data, null, 2) + "\n");
+    ' "$FILE" > "$TMP"
     mv "$TMP" "$FILE"
     ```
 
-12. How the extension reacts: a window that has the project open reloads the file when it changes and merges by `id`. A new `id`, or a short entry, is added. A bookmark you changed (same `id`, other content) replaces the window's copy, unless the window changed it too. Then the window's copy wins. A bookmark whose entry you removed from the file is removed, unless the window changed that bookmark since its last write. The window saves its own changes about half a second after the last one, and may rewrite the file in its own format. Don't write while the user is typing in a bookmarked file if you can avoid it. There is no file lock. A file that fails to read or parse is read again after 100, 250 and 500 ms, so a write in progress is not taken for a broken file. Only after the fourth failed try is the file copied to `<file>.bak`.
+12. How the extension reacts: a window that has the project open reloads the file when it changes and merges by `id`. A new `id`, or a short entry, is added. A bookmark you changed (same `id`, other content) replaces the window's copy, unless the window changed it too. Then the window's copy wins. A bookmark whose entry you removed from the file is removed, unless the window changed that bookmark since its last write. The window saves its own changes about half a second after the last one, and may rewrite the file in its own format. Don't write while the user is typing in a bookmarked file if you can avoid it. There is no file lock. A file that fails to read or parse is read again after 100, 250 and 500 ms, so a write in progress is not taken for a broken file. When a reload after an outside change still fails on the fourth try, the window keeps its bookmarks in memory and makes no copy. Only when the project is loaded (startup, a folder added, a storage switch that moves nothing), on a Refresh or on a save is the file copied to `<file>.bak` after the fourth failed try.
 13. Keep the `id` of a bookmark you change. A new `id` reads as one bookmark removed and one added. To move a bookmark to another line, change `line` and `lineText` together. A short entry has no `id` yet: change its `line`, or remove it, and write a new one.
 14. Don't touch:
-    - a file with `version` above `1`: it was written by a newer Bookmark Hub, and the extension never writes it either
+    - a file with `version` above `1`: it was written by a newer Bookmark Hub, and the extension never writes it either. The user's edits to that project stay unsaved in the window, with a warning, until the file is deleted or back at version `1`
     - `<file>.bak`: the extension copied an unreadable file there for the user to look at
     - the storage files of other projects in `folder` mode, unless the user asks
     - a file that is not valid JSON: tell the user, don't overwrite it

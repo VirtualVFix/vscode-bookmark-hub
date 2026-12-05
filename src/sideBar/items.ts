@@ -3,7 +3,6 @@ import * as os from 'node:os';
 import { ThemeColor, ThemeIcon, TreeItem, TreeItemCollapsibleState, Uri } from 'vscode';
 import { COMMANDS, TREE_ITEM_CONTEXT } from '../constants';
 import { isAgentBookmark } from '../model';
-import { agentThemeIcon } from '../shared/agentIcon';
 import { bookmarkAriaLabel, bookmarkDescription, bookmarkRowLabel, bookmarkTooltip, fileAriaLabel, fileRowText, groupRowText, tildify } from '../core/sideBar/rows';
 import type { BookmarkNode, FileNode, GroupNode, ProjectNode, SideBarNode } from '../core/sideBar/nodes';
 import { missingResourceUri } from './missing';
@@ -92,7 +91,7 @@ function bookmarkItem(node: BookmarkNode, env: ItemEnv): TreeItem {
     return item;
   }
   item.contextValue = agent ? TREE_ITEM_CONTEXT.agentBookmark : TREE_ITEM_CONTEXT.bookmark;
-  item.iconPath = agent ? agentThemeIcon(bookmark.color) : env.icons.forColor(bookmark.color);
+  item.iconPath = agent ? env.icons.forAgent(bookmark.color) : env.icons.forColor(bookmark.color);
   item.command = { command: COMMANDS.openBookmark, title: 'Open Bookmark', arguments: [{ kind: 'bookmark', bookmark }] };
   return item;
 }

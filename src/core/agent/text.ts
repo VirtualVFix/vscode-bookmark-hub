@@ -1,7 +1,4 @@
-// The icon and the words of agent bookmarks, in one place so the designer can change them without touching logic.
-
-/** The codicon of an agent bookmark in the side bar and the List quick picks. A bare id, without `$(...)`. */
-export const AGENT_ICON_ID = 'sparkle';
+// The words of agent bookmarks, in one place so the designer can change them without touching logic.
 
 /** The extra tooltip line of an agent bookmark's row. */
 export const AGENT_TOOLTIP_LINE = 'Added by an agent';

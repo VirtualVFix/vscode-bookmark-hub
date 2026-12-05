@@ -7,13 +7,14 @@ import { PROJECT_STORAGE_FILE, WRITE_DEBOUNCE_MS } from '../constants';
 import type { BookmarkStoreChange, Log } from '../contracts';
 import { isSameOrInside } from '../core/paths';
 import type { StorageFileSystem } from '../core/storage/fileSystem';
-import { BackupFailedError, BoundaryError } from '../core/storage/errors';
+import { BackupFailedError, BoundaryError, NewerVersionError } from '../core/storage/errors';
 import { mergeById, sameBookmarkSets } from '../core/storage/merge';
 import { errorMessage } from '../core/storage/messages';
 import { resolveStorageFolder, storageFileName } from '../core/storage/naming';
 import { ProjectFile, type LoadResult } from '../core/storage/projectFile';
+import type { RelocateJournal } from '../core/storage/relocateJournal';
 import type { Bookmark, ProjectInfo, Settings, StorageMode } from '../model';
-import { forgetMoves, settleMoves, type PendingMove } from './moves';
+import { forgetMoves, revertMovesInto, settleMoves, type PendingMove } from './moves';
 import { nextVersion, ProjectState } from './projectState';
 import type { StorageUi } from './ui';
 
@@ -30,6 +31,8 @@ export interface StoreOptions {
   readonly isTrusted?: () => boolean;
   /** Waits before each retry of an unreadable storage file, for every file the store makes. Undefined: the production delays. Tests pass zeros. */
   readonly readRetryDelaysMs?: readonly number[];
+  /** What an unfinished Relocate Project wrote, kept outside the storage files so a retry after a restart continues it. Undefined: no journal, a retry merges from scratch. */
+  readonly relocateJournal?: RelocateJournal;
 }
 
 /** Where the store announces its changes. `FileBookmarkStore` passes a `vscode.EventEmitter`; unit tests pass a recorder. */
@@ -40,6 +43,20 @@ export interface ChangeEmitter {
 /** The storage file of a project root in a mode: `<root>/.vscode/bookmark-hub.json`, or `<folder>/<name>-<hash>.json`. */
 export function storageFilePath(mode: StorageMode, folder: string, root: string): string {
   return mode === 'project' ? join(root, '.vscode', PROJECT_STORAGE_FILE) : join(folder, storageFileName(root));
+}
+
+/** The warning for a save the file refuses on purpose, or undefined for any other failure. */
+function refusalText(name: string, error: unknown): string | undefined {
+  if (error instanceof BackupFailedError) {
+    return `Could not save the bookmarks of ${name}: its file can't be read and no copy of it could be made, so it is left alone. The bookmarks stay in memory.`;
+  }
+  if (error instanceof BoundaryError) {
+    return `Could not save the bookmarks of ${name}: its storage folder leads outside the project and the workspace is in Restricted Mode. Trust the workspace to let it save. The bookmarks stay in memory.`;
+  }
+  if (error instanceof NewerVersionError) {
+    return `Could not save the bookmarks of ${name}: its file was written by a newer version of Bookmark Hub, so it is left alone. The bookmarks stay in memory.`;
+  }
+  return undefined;
 }
 
 /** For promise chains that go on after a failure the caller already logged. */
@@ -376,6 +393,7 @@ export abstract class StoreCore {
           this.onFileCreated();
         }
         state.blockedWarned = false;
+        state.lastSaveError = undefined;
         settleMoves(this, state);
         if (this.parked.includes(state) && !state.dirty) {
           this.retire(state);
@@ -383,27 +401,30 @@ export abstract class StoreCore {
       } catch (error) {
         state.dirty = true;
         state.saveFailed = true;
+        state.lastSaveError = error;
         this.logError(`Could not write ${state.file.path}`, error);
-        this.warnSaveFailed(state, error);
+        if (error instanceof NewerVersionError && revertMovesInto(this, state)) {
+          // Giving the bookmarks back to their sources already told the user about the newer file.
+          state.blockedWarned = true;
+        } else {
+          this.warnSaveFailed(state, error);
+        }
       }
     });
   }
 
   /**
-   * Tells the user a save failed. A save the file refuses on purpose (no recovery copy, or a folder outside the project in Restricted Mode)
+   * Tells the user a save failed. A save the file refuses on purpose (no recovery copy, a folder outside the project in Restricted Mode, or a file of a newer version)
    * says so once per project until a save works, because the same refusal comes back with every edit.
    */
-  private warnSaveFailed(state: ProjectState, error: unknown): void {
+  warnSaveFailed(state: ProjectState, error: unknown): void {
     const { ui } = this.options;
     const name = state.info.name;
-    if (error instanceof BackupFailedError || error instanceof BoundaryError) {
+    const refusal = refusalText(name, error);
+    if (refusal !== undefined) {
       if (!state.blockedWarned) {
         state.blockedWarned = true;
-        ui.warn(
-          error instanceof BackupFailedError
-            ? `Could not save the bookmarks of ${name}: its file can't be read and no copy of it could be made, so it is left alone. The bookmarks stay in memory.`
-            : `Could not save the bookmarks of ${name}: its storage folder leads outside the project and the workspace is in Restricted Mode. Trust the workspace to let it save. The bookmarks stay in memory.`,
-        );
+        ui.warn(refusal);
       }
       return;
     }

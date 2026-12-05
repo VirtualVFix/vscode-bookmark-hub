@@ -22,7 +22,9 @@ export class ProjectState {
   dirty = false;
   /** The last save failed, so `flush` stops retrying it. */
   saveFailed = false;
-  /** The user was told a save was refused on purpose (backup failed, outside the project in Restricted Mode). Cleared when a save works. */
+  /** Why the last save failed. Undefined after a save that worked. */
+  lastSaveError: unknown = undefined;
+  /** The user was told a save was refused on purpose (backup failed, outside the project in Restricted Mode, a file of a newer version). Cleared when a save works. */
   blockedWarned = false;
   /** Set when the store dropped this state: timers and watcher events for it do nothing. */
   retired = false;
