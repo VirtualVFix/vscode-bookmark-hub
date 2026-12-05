@@ -90,9 +90,9 @@ npm run package
 - Marks the bookmarks that coding agents add with their own icon, a bookmark with a star cut out. You can keep one as your own, or clear them all and leave yours.
 - Imports the bookmarks of a `.vscode/bookmarks.json` file and moves the bookmarks of a project that changed folders.
 
-The Bookmark Hub view with an open project and an other project:
+The Bookmark Hub view with two open projects and two other projects. The rows with a star cut out of the ribbon are agent bookmarks:
 
-![The Bookmark Hub side bar with open projects and other projects](docs/images/side-bar.png)
+![The Bookmark Hub side bar with open projects, other projects and agent bookmarks](docs/images/side-bar.png)
 
 Bookmarks in the gutter with their colors, and their labels after the line:
 
