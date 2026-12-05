@@ -1,6 +1,7 @@
 // Checks how the extension is built, tested and packaged: the test scripts start from an empty out/, the test
 // windows get the shared user settings, every integration config runs on the version CI asks for, nothing
-// third-party is bundled, and the lockfile holds no dev tool inside a known advisory range.
+// third-party is bundled, the lockfile holds no dev tool inside a known advisory range, and the .vsix holds only
+// the files it should.
 import * as assert from 'node:assert/strict';
 import { execFileSync, execSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -404,4 +405,73 @@ describe('Advisories: no locked dev tool inside a known advisory range', () => {
       );
     });
   }
+});
+
+// ---------------------------------------------------------------------------------------------
+
+// vsce reads no git ignores, so a file in the checkout ships unless .vscodeignore leaves it out. An allowlist keeps
+// untracked local files, release leftovers and new top-level files out of the .vsix.
+describe('The .vsix file list', () => {
+  /** What the .vsix holds today. vsce always adds package.json and README.md. */
+  const SHIPPED = ['CHANGELOG.md', 'LICENSE', 'README.md', 'dist/extension.js', 'images/icon.png', 'package.json'];
+
+  /** The files the locked vsce would put in the .vsix when run in `dir`. `vsce ls` doesn't bundle, so it needs no build. */
+  function packagedFiles(dir: string): string[] {
+    const vsce = path.join(ROOT, 'node_modules', '@vscode', 'vsce', 'vsce');
+    const output = execFileSync(process.execPath, [vsce, 'ls', '--no-dependencies'], { cwd: dir, encoding: 'utf8', timeout: 60000 });
+    return output
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => line !== '');
+  }
+
+  it('is an allowlist: .vscodeignore leaves out everything, then names each shipped file', () => {
+    const lines = readFileSync(path.join(ROOT, '.vscodeignore'), 'utf8')
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => line !== '' && !line.startsWith('#'));
+    assert.equal(lines[0], '**');
+    assert.deepEqual(lines.slice(1).sort(), SHIPPED.map((file) => `!${file}`).sort());
+  });
+
+  it('leaves out every file .vscodeignore does not name, such as a stray local file or a release leftover', function () {
+    this.timeout(90000);
+    withTempDir('bookmark-hub-vsix-stray-', (dir) => {
+      cpSync(path.join(ROOT, '.vscodeignore'), path.join(dir, '.vscodeignore'));
+      cpSync(path.join(ROOT, 'LICENSE'), path.join(dir, 'LICENSE'));
+      const pkg = { name: 'sample', version: '1.0.0', publisher: 'sample', engines: { vscode: '^1.81.0' }, icon: 'images/icon.png' };
+      writeFileSync(path.join(dir, 'package.json'), JSON.stringify(pkg));
+      const shipped = ['README.md', 'CHANGELOG.md', 'dist/extension.js', 'images/icon.png'];
+      const stray = [
+        'notes.txt',
+        '.env',
+        '.claude/settings.local.json',
+        '.work/status.md',
+        'release-notes.md',
+        'release-asset.json',
+        'dist/extension.js.map',
+        'dist/other.js',
+        'images/icon.svg',
+        'images/side-bar.png',
+        'src/extension.ts',
+        'docs/x.md',
+        'scripts/release-github.mjs',
+      ];
+      for (const file of [...shipped, ...stray]) {
+        mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+        writeFileSync(path.join(dir, file), 'x\n');
+      }
+      assert.deepEqual(packagedFiles(dir).sort(), [...SHIPPED].sort());
+    });
+  });
+
+  it('ships nothing from this checkout outside the list', function () {
+    this.timeout(90000);
+    // dist/extension.js is there only after a bundle, so it isn't required here.
+    const files = packagedFiles(ROOT);
+    const missing = SHIPPED.filter((file) => file !== 'dist/extension.js' && !files.includes(file));
+    assert.deepEqual(missing, [], `packaged: ${files.join(', ')}`);
+    const extra = files.filter((file) => !SHIPPED.includes(file));
+    assert.deepEqual(extra, [], 'the .vsix would ship files outside the list');
+  });
 });

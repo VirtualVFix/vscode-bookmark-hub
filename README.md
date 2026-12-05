@@ -895,6 +895,7 @@ Agents that can't fetch web pages need the text itself: copy the guide's Scenari
 | Extension | What it does |
 |-----------|--------------|
 | [Task Bar](https://github.com/VirtualVFix/vscode-task-bar) | Your tasks.json tasks in the status bar, with buttons for the ones you pin |
+| [History Keeper](https://github.com/VirtualVFix/vscode-history-keeper) | Keeps a local version of each file on every save, with a History view to compare and restore |
 
 ## Limits
 - Bookmarks work only in files saved on disk (`file:` documents). Untitled files, the Search Editor, output and `git:` documents get a message. Bookmarks follow edits only while the file is open in VS Code.
