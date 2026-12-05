@@ -9,7 +9,7 @@ All notable changes to Bookmark Hub are listed here, newest first.
 ## Links
 - [Bookmark Hub repository](https://github.com/VirtualVFix/vscode-bookmark-hub)
 
-## Unreleased
+## 0.2.0
 - Changed the release workflow. The build records the name and SHA-256 of the `.vsix`, the release job checks an earlier attempt's tag against the files the build made, and the GitHub Release is published only once its `.vsix` is verified against the record. The release notes of an existing release are checked too and replaced from `release-notes.md` when they differ.
 - Added short entries in the storage file. An agent can append `{ "path": "src/main.ts", "line": 41, "label": "Retry here", "source": "agent" }`. When the file loads, Bookmark Hub resolves a relative path against `project.root`, makes a deterministic id, reads the line text from the file, sets the column to 0 and the creation time to the load time, then writes the file back once in full form. The Output channel logs `Completed <n> short entries in <file>.`
 - Changed how an unreadable storage file is handled. A file that fails to read or parse is read again after 100, 250 and 500 ms before it is copied to `<file>.bak`, so a file that another program is still writing is not taken for a broken one.
