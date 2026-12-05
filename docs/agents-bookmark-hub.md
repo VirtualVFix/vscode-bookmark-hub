@@ -10,7 +10,7 @@ Instructions for AI coding agents that read or add bookmarks in a project whose 
 - [Theme color IDs](https://code.visualstudio.com/api/references/theme-color)
 
 ## Scenarios
-You can't run VS Code commands. Everything you do with bookmarks goes through the storage file, and the rules below say how to find it and write it. In VS Code, the user sees your bookmarks with a sparkle icon in the gutter, the side bar and the lists, and a tooltip line "Added by an agent". The user can make one their own with Keep as My Bookmark, or remove all of them with Clear Agent Bookmarks. Their own bookmarks stay either way.
+You can't run VS Code commands. Everything you do with bookmarks goes through the storage file, and the rules below say how to find it and write it. In VS Code, the user sees your bookmarks with an icon of a bookmark with a star cut out in the gutter and the side bar (the lists show a sparkle icon for now), and a tooltip line "Added by an agent". The user can make one their own with Keep as My Bookmark, or remove all of them with Clear Agent Bookmarks. Their own bookmarks stay either way.
 
 ### 1. Read the bookmarks before you search
 Use it when the user gives you a task in a project: a bug, a feature, a question about the code. The bookmarks show what the user cares about, so they point you to the code faster than a search. A label written as a request, like "Split this into two functions", is a task for you.

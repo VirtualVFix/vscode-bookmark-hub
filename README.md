@@ -87,7 +87,7 @@ npm run package
 - Keeps each bookmark on its line while you edit. It follows lines added or removed, moved lines, formatters that re-indent or add lines, undo and files changed outside VS Code.
 - Stores bookmarks in `.vscode/bookmark-hub.json` of each project, or in one folder for all projects. Paths are absolute.
 - Shows a Bookmark Hub view in the activity bar with the open projects and the other projects, as a tree or a list, with search, sort, a count badge and missing file handling.
-- Marks the bookmarks that coding agents add with a sparkle icon. You can keep one as your own, or clear them all and leave yours.
+- Marks the bookmarks that coding agents add with their own icon, a bookmark with a star cut out. You can keep one as your own, or clear them all and leave yours.
 - Imports the bookmarks of a `.vscode/bookmarks.json` file and moves the bookmarks of a project that changed folders.
 
 The Bookmark Hub view with an open project and an other project:
@@ -303,7 +303,7 @@ These are VS Code's own `charts.*` colors, so a named color follows the theme in
 Bookmarks show in the editors you can see, for files on disk only. They redraw when you edit, change editor, change a bookmark or change a setting.
 
 - Gutter icon: a bookmark ribbon in the bookmark's color, for light and dark themes.
-- Gutter icon of an agent bookmark: the same ribbon with a sparkle cut into its top right corner, in the bookmark's color.
+- Gutter icon of an agent bookmark: a bookmark with a star cut out, in the bookmark's color, for light and dark themes. The side bar rows show the same icon.
 - Overview ruler mark, in the lane `overviewRulerLane` names. `none` draws no mark. The default color uses the theme color `bookmarkHub.overviewRuler`. A named color uses the matching `charts.*` theme color.
 - Whole line background and border from two theme colors that are transparent by default, so you see nothing until you set them.
 - The label after the end of the line, when `editor.showLabels` is on and the bookmark has a label.
@@ -365,7 +365,7 @@ These commands use the bookmarks of the current file only.
 
 | Part of a row | Content |
 |---------------|---------|
-| Icon | The bookmark ribbon in the bookmark's color. An agent bookmark shows the `sparkle` icon, in its color when the color is a named one |
+| Icon | The bookmark ribbon in the bookmark's color. An agent bookmark shows a bookmark with a star cut out, in the same color |
 | Label | The label, else the text of the line, else "Blank line" for a blank line |
 | Description | `Ln 12, Col 5` |
 | Detail | Not in List. In the other two: the file's path relative to its project, or the absolute path for a file outside it |
@@ -464,8 +464,8 @@ The cases where this reads differently from what you may expect are listed under
 ## Agent bookmarks
 A coding agent can't click in VS Code, so it adds bookmarks by writing short entries into the storage file. Each has `"source": "agent"`. See The file format, and the agents guide under For AI agents. Bookmark Hub marks these bookmarks so you can tell them from your own:
 
-- The gutter icon is the ribbon with a sparkle cut into its corner, in the bookmark's color.
-- Side bar rows and List quick picks show the `sparkle` icon. A named color tints it, and the default color leaves it in the theme's icon color.
+- The gutter icon and the side bar rows show a bookmark with a star cut out, in the bookmark's color, for light and dark themes.
+- The List quick picks show the `sparkle` icon for now. A named color tints it, and the default color leaves it in the theme's icon color.
 - The tooltip of a side bar row has the line "Added by an agent".
 - The side bar search finds them: type `agent`.
 
@@ -493,7 +493,7 @@ Rows are projects, files and bookmarks. A project or file with no bookmarks to s
 
 - Files inside the project come first, then files outside it. Each part is sorted by path, ignoring case and reading numbers by value.
 - A bookmark row shows the bookmark's color icon. Its label is the bookmark's label, else the text of its line, else "Blank line". Its description is `line:column`, both 1-based, like `12:5`. The tooltip has the label, `path:line:column` and the line text.
-- A row of an agent bookmark shows the `sparkle` icon instead of the color icon, tinted for a named color, and its tooltip has the extra line "Added by an agent", after the label. Screen readers add "added by an agent".
+- A row of an agent bookmark shows a bookmark with a star cut out instead of the plain ribbon, in the bookmark's color, and its tooltip has the extra line "Added by an agent", after the label. Screen readers add "added by an agent".
 - A file row shows the file icon of your icon theme, the file name, and the folder as description. The folder is relative to the project, and empty for a file at the project root. For a file outside the project it is the absolute folder, with your home folder shown as `~` on macOS and Linux. The tooltip is the full path.
 - A project row shows the project name, and the root path as tooltip.
 - `bookmarkHub.sideBar.expanded` starts project and file rows expanded. It applies at once, no reload.
@@ -877,7 +877,7 @@ Bookmark Hub writes to the Bookmark Hub channel in the Output panel, a log chann
 - Review hand-over: when it is done, the agent leaves bookmarks on the places you should check and tells you how many.
 - Other projects: in the `folder` mode, the agent reads the bookmarks of other projects for context. It never writes their files unless you ask.
 
-The bookmarks an agent adds are agent bookmarks, with the sparkle icon. Keep as My Bookmark makes one yours, and Clear Agent Bookmarks removes them all. See Agent bookmarks.
+The bookmarks an agent adds are agent bookmarks, with an icon of a bookmark with a star cut out. Keep as My Bookmark makes one yours, and Clear Agent Bookmarks removes them all. See Agent bookmarks.
 
 The guide also gives the rules for the file: where it is, the full and the short form of an entry, ids, 0-based lines, how to write it safely while VS Code is open, which settings an agent may set, and a checklist.
 
