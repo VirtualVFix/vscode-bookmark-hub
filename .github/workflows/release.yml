@@ -3,7 +3,10 @@
 # "## Unreleased" CHANGELOG section into the new version and packages the .vsix, with read access only.
 # release commits the three changed files on top of the tested commit, tags it, pushes both in one
 # atomic push and attaches the .vsix to a GitHub Release. publish can then send the same .vsix to the
-# VS Code Marketplace through Trusted Publishing. Steps and retries: docs/release-bookmark-hub.md
+# VS Code Marketplace through Trusted Publishing. build records the .vsix name and SHA-256 in
+# release-asset.json, and scripts/release-github.mjs (plain node, no npm) uses it in the release job: the tag
+# check of an earlier attempt, and the GitHub Release, which goes public only once its asset is that .vsix.
+# Steps and retries: docs/release-bookmark-hub.md
 name: Release
 
 on:
@@ -85,6 +88,12 @@ jobs:
       - name: Build the .vsix
         run: npm run package
 
+      # The release job checks the .vsix it publishes against this record.
+      - name: Record the .vsix
+        env:
+          VERSION: ${{ steps.bump.outputs.version }}
+        run: node scripts/release-github.mjs record "vscode-bookmark-hub-$VERSION.vsix" release-asset.json
+
       # Its own name: the CI job of this run uploads a `vsix` artifact too.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -101,6 +110,7 @@ jobs:
             package-lock.json
             CHANGELOG.md
             release-notes.md
+            release-asset.json
           if-no-files-found: error
 
       - name: Summary
@@ -113,6 +123,8 @@ jobs:
             echo
             echo "Tested commit: \`$GITHUB_SHA\`"
             echo "Parent of the bump: \`$(git rev-parse HEAD)\`"
+            echo
+            node -e 'const r = JSON.parse(require("fs").readFileSync("release-asset.json", "utf8")); console.log("Asset: `" + r.name + "`, SHA-256 `" + r.sha256 + "`")'
             echo
             cat release-notes.md
           } >> "$GITHUB_STEP_SUMMARY"
@@ -191,16 +203,10 @@ jobs:
               process.exit(1);
             }
           ' "$tested" || fail "package.json and package-lock.json may differ from the tested commit only in the version fields."
-          # A tag already on the remote means an earlier attempt pushed and the GitHub Release failed.
-          # It is ours only if it sits right on top of the tested commit and carries this version.
-          if git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then
-            tag_parent=$(git rev-parse "refs/tags/v$VERSION^{commit}^")
-            [ "$tag_parent" = "$GITHUB_SHA" ] || fail "Tag v$VERSION sits on $tag_parent, not on the tested commit $GITHUB_SHA."
-            tag_version=$(git show "refs/tags/v$VERSION:package.json" | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).version")
-            [ "$tag_version" = "$VERSION" ] || fail "package.json at tag v$VERSION is version $tag_version."
-            echo "Tag v$VERSION is from an earlier attempt: skipping the push, creating the release."
-            echo "tagged=true" >> "$GITHUB_OUTPUT"
-          fi
+          # The .vsix is the recorded one. A tag already on the remote means an earlier attempt pushed and then
+          # failed: it is ours only if it sits right on top of the tested commit and holds the build's files.
+          # Then the push is skipped (tagged=true). No token here.
+          node scripts/release-github.mjs check-tag "$VERSION"
 
       - name: Commit and tag
         if: steps.check.outputs.tagged != 'true'
@@ -229,20 +235,9 @@ jobs:
       - name: Create the GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          # A re-run of the whole workflow finds the release an earlier attempt made. gh uploads the .vsix to a draft
-          # first, so a failed attempt can leave a draft behind: publish it instead of skipping it.
-          if draft=$(gh release view "v$VERSION" --json isDraft --jq .isDraft 2>/dev/null); then
-            if [ "$draft" = "true" ]; then
-              # A cancelled attempt can leave a draft without the .vsix or with part of it: upload it again first.
-              gh release upload "v$VERSION" "vscode-bookmark-hub-$VERSION.vsix" --clobber
-              gh release edit "v$VERSION" --draft=false
-            else
-              echo "The GitHub Release v$VERSION exists: skipping it."
-            fi
-          else
-            gh release create "v$VERSION" "vscode-bookmark-hub-$VERSION.vsix" --title "$VERSION" --notes-file release-notes.md --verify-tag
-          fi
+        # A re-run finds the release an earlier attempt left: a draft, or a release with a wrong .vsix. The script
+        # makes the asset the recorded one before the release goes public.
+        run: node scripts/release-github.mjs github-release "$VERSION"
 
   publish:
     needs: [build, release]

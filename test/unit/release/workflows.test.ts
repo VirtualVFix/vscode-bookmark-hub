@@ -4,9 +4,10 @@
 // covers the plain YAML these files use, no anchors or flow mappings.
 import * as assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
+import { assetBytes, fakeAsset, installFakeGh, RELEASE_SCRIPT, sha256, type FakeAsset, type FakeRelease, type UploadMode } from './fakeGh';
 
 const ROOT = path.resolve(__dirname, '../../../..');
 const WORKFLOWS = path.join(ROOT, '.github', 'workflows');
@@ -343,8 +344,10 @@ function gitAvailable(): boolean {
 
 // ---------------------------------------------------------------------------------------------
 // Runs the release job's shell steps on a throwaway repo, the way the runner would after the checkout of the tested
-// commit and the downloads. `gh` is a fake that logs its calls; the push step is skipped (there is no remote). A step
-// that runs a package manager is not run: it stops the simulation as a failure, so nothing is fetched from a registry.
+// commit and the downloads. The tested commit holds the real scripts/ folder, so the steps run the real
+// release-github.mjs. `gh` is the stateful fake from fakeGh.ts, and the push step pushes for real to a local bare
+// remote, with only the auth header taken out. A step that runs a package manager is not run: it stops the
+// simulation as a failure, so nothing is fetched from a registry.
 
 /** The version the fixture's build job bumped to. */
 const FIXTURE_VERSION = '0.4.0';
@@ -408,20 +411,26 @@ interface ReleaseScenario {
   pkg?: FixturePackage;
   /** package-lock.json as downloaded from the build job. */
   lock?: FixtureLock;
-  /** An earlier attempt already pushed the release commit and its tag. */
+  /** An earlier attempt already pushed the release commit and its tag (to the remote too). */
   tagged?: boolean;
-  /** The GitHub Release of the tag already exists, published or as a draft whose publishing failed. */
-  releaseExists?: boolean | 'draft';
   /** With `tagged`: the tagged commit sits right on top of the tested commit (default), or on a sibling of it. */
   tagParent?: 'tested' | 'sibling';
   /** With `tagged`: the version in package.json at the tag. Defaults to the bumped version. */
   tagVersion?: string;
+  /** With `tagged`: CHANGELOG.md at the tag, when it differs from the build's. */
+  tagChangelog?: string;
   /** The version in extension/package.json inside the downloaded .vsix. Defaults to the artifact's package.json. */
   vsixVersion?: string;
   /**
-   * Runs the push step against a local bare remote: `current` when main there is still the tested commit,
-   * `moved` when someone pushed to main after the tested commit. Without it the push step is not run.
+   * The GitHub Release an earlier attempt left: none (default), published or a draft with the right .vsix, a draft
+   * without it, a draft with a truncated one (an interrupted upload), or a published release with a wrong one.
    */
+  release?: 'none' | 'published' | 'draft' | 'draft-without-asset' | 'draft-truncated' | 'published-wrong';
+  /** How the fake gh treats uploads. Defaults to storing them whole. */
+  uploadMode?: UploadMode;
+  /** The sha256 in release-asset.json, when it should not match the downloaded .vsix. */
+  recordSha256?: string;
+  /** main on the bare remote: still the tested commit (default) or moved past it by someone else's push. */
   remote?: 'current' | 'moved';
 }
 
@@ -431,18 +440,22 @@ interface ReleaseRun {
   failedStep?: Step;
   /** Output of the steps, the failing one's stderr included. */
   output: string;
-  /** The arguments of every `gh` call, in order. */
+  /** The arguments of every `gh` call, in order, joined by spaces. */
   ghCalls: string[];
   /** Index of the first step that runs `git commit`. */
   commitIndex: number;
   /** Index of the first step that runs `git push`. */
   pushIndex: number;
-  /** Steps whose `if:` held, in order, the failing one included. The push step counts even when it was not run. */
+  /** Steps whose `if:` held, in order, the failing one included. */
   ranSteps: number[];
   /** The tested commit. */
   testedSha: string;
-  /** The refs on the bare remote after the run, when the scenario has one. */
-  remote?: RemoteRefs;
+  /** The refs on the bare remote. */
+  remote: RemoteRefs;
+  /** The GitHub Release as the fake gh has it after the run. */
+  release: FakeRelease | null;
+  /** The downloaded .vsix. */
+  vsix: Buffer;
 }
 
 /** Commits on the bare remote of a simulated run. */
@@ -456,34 +469,6 @@ interface RemoteRefs {
   /** The commit of `refs/tags/v$VERSION` after the run, or undefined when the remote has no such tag. */
   tag?: string;
 }
-
-/**
- * Logs every call. `gh release view` succeeds only when the scenario says the release exists, and prints `isDraft`.
- * `gh release upload` fails when a `.vsix` it is given does not exist.
- */
-const FAKE_GH = `#!/bin/sh
-printf '%s\\n' "$*" >> "$GH_LOG"
-if [ "$1" = release ] && [ "$2" = view ]; then
-  if [ "$FAKE_RELEASE_EXISTS" = 1 ]; then
-    echo false
-    exit 0
-  fi
-  if [ "$FAKE_RELEASE_EXISTS" = draft ]; then
-    echo true
-    exit 0
-  fi
-  echo "release not found" >&2
-  exit 1
-fi
-if [ "$1" = release ] && [ "$2" = upload ]; then
-  for arg in "$@"; do
-    case "$arg" in
-      *.vsix) [ -f "$arg" ] || { echo "no such file: $arg" >&2; exit 1; } ;;
-    esac
-  done
-fi
-exit 0
-`;
 
 /** What `${{ }}` expressions see in the simulation. */
 interface ExpressionContext {
@@ -591,6 +576,73 @@ function withoutAuthHeader(run: string): string {
   return run.replace(/\s-c\s+(["'])http\.extraheader=[^"']*\1/g, '');
 }
 
+/** One `node scripts/release-github.mjs <command> <args>` call in a step. */
+interface ScriptCall {
+  command: string;
+  args: string[];
+}
+
+/** The release-github.mjs calls of a step script, comment lines left out. */
+function scriptCalls(run: string): ScriptCall[] {
+  const calls: ScriptCall[] = [];
+  for (const line of logicalLines(run)) {
+    if (line.trimStart().startsWith('#')) {
+      continue;
+    }
+    const match = /\bnode\s+["']?(?:\.\/)?scripts\/release-github\.mjs["']?\s+([\w-]+)(.*)$/.exec(line);
+    if (match) {
+      calls.push({ command: match[1] ?? '', args: shellWords((match[2] ?? '').split(/[;|&]/)[0] ?? '') });
+    }
+  }
+  return calls;
+}
+
+/** True when a step runs release-github.mjs with `command`. */
+function callsScript(step: Step, command: string): boolean {
+  return scriptCalls(step.run).some((call) => call.command === command);
+}
+
+/** An argument that names the release version: `$VERSION`, `${VERSION}` or the build job's output. */
+const VERSION_ARGUMENT = /^(\$\{?VERSION\}?|\$\{\{\s*needs\.build\.outputs\.version\s*\}\})$/;
+
+/**
+ * Copies this repo's scripts/*.mjs into `repo`/scripts. A missing release-github.mjs fails its step the way it would
+ * on a runner; the check-tag stop tests tell that apart from a refusal by the script's message.
+ */
+function copyScripts(repo: string): void {
+  const from = path.dirname(RELEASE_SCRIPT);
+  mkdirSync(path.join(repo, 'scripts'), { recursive: true });
+  for (const name of readdirSync(from).filter((n) => n.endsWith('.mjs'))) {
+    copyFileSync(path.join(from, name), path.join(repo, 'scripts', name));
+  }
+}
+
+/** The fake GitHub Release a scenario starts with. */
+function startingRelease(kind: NonNullable<ReleaseScenario['release']>, vsix: Buffer): FakeRelease | null {
+  const name = `${FIXTURE_NAME}-${FIXTURE_VERSION}.vsix`;
+  const make = (isDraft: boolean, assets: FakeAsset[]): FakeRelease => ({
+    tag: `v${FIXTURE_VERSION}`,
+    isDraft,
+    title: FIXTURE_VERSION,
+    notes: '- A fix.\n',
+    assets,
+  });
+  switch (kind) {
+    case 'none':
+      return null;
+    case 'published':
+      return make(false, [fakeAsset(name, vsix)]);
+    case 'draft':
+      return make(true, [fakeAsset(name, vsix)]);
+    case 'draft-without-asset':
+      return make(true, []);
+    case 'draft-truncated':
+      return make(true, [fakeAsset(name, vsix.subarray(0, Math.floor(vsix.length / 2)))]);
+    case 'published-wrong':
+      return make(false, [fakeAsset(name, Buffer.from('not the release candidate\n'))]);
+  }
+}
+
 /** Runs the release job's `run:` steps in order on a fixture repo, stopping at the first failure. */
 function simulateRelease(scenario: ReleaseScenario = {}): ReleaseRun {
   const releaseJob = job(readWorkflow('release.yml'), 'release');
@@ -599,23 +651,15 @@ function simulateRelease(scenario: ReleaseScenario = {}): ReleaseRun {
   const root = mkdtempSync(path.join(tmpdir(), 'bookmark-hub-release-'));
   try {
     const repo = path.join(root, 'repo');
-    const bin = path.join(root, 'bin');
     const stage = path.join(root, 'stage');
     const remoteDir = path.join(root, 'remote.git');
     mkdirSync(repo);
-    mkdirSync(bin);
     mkdirSync(path.join(stage, 'extension'), { recursive: true });
-    const ghLog = path.join(root, 'gh.log');
-    writeFileSync(ghLog, '');
-    writeFileSync(path.join(bin, 'gh'), FAKE_GH, { mode: 0o755 });
     const baseEnv: Record<string, string> = {
       ...cleanEnvironment(),
-      PATH: `${bin}${path.delimiter}${process.env.PATH ?? ''}`,
       GIT_CONFIG_GLOBAL: '/dev/null',
       GIT_CONFIG_NOSYSTEM: '1',
-      GH_LOG: ghLog,
-      FAKE_RELEASE_EXISTS: scenario.releaseExists === 'draft' ? 'draft' : scenario.releaseExists ? '1' : '0',
-      // mktemp in the steps lands under root, so the finally below removes it too.
+      // mktemp in the steps and the script's own temp files land under root, so the finally below removes them too.
       TMPDIR: path.join(root, 'tmp'),
     };
     mkdirSync(path.join(root, 'tmp'));
@@ -629,8 +673,9 @@ function simulateRelease(scenario: ReleaseScenario = {}): ReleaseRun {
     git('commit', '-q', '-m', 'Base');
     const base = git('rev-parse', 'HEAD');
 
-    // The tested commit.
+    // The tested commit, with this repo's release scripts in it.
     const tested = fixtureFiles('0.3.1');
+    copyScripts(repo);
     writeJson(path.join(repo, 'package.json'), tested.pkg);
     writeJson(path.join(repo, 'package-lock.json'), tested.lock);
     writeFileSync(path.join(repo, 'CHANGELOG.md'), '# Changelog\n\n## Unreleased\n\n- A fix.\n');
@@ -639,36 +684,42 @@ function simulateRelease(scenario: ReleaseScenario = {}): ReleaseRun {
     const sha = git('rev-parse', 'HEAD');
 
     // The remote the push step pushes to, with main on the tested commit or on a commit someone pushed after it.
-    let mainBefore = '';
-    if (scenario.remote) {
-      execFileSync('git', ['init', '-q', '--bare', remoteDir], { env: gitEnv });
-      git('remote', 'add', 'origin', remoteDir);
-      mainBefore = scenario.remote === 'moved' ? git('commit-tree', `${sha}^{tree}`, '-p', sha, '-m', 'Pushed after the tested commit') : sha;
-      git('push', '-q', 'origin', `${mainBefore}:refs/heads/main`);
-    }
+    execFileSync('git', ['init', '-q', '--bare', remoteDir], { env: gitEnv });
+    git('remote', 'add', 'origin', remoteDir);
+    let mainBefore = scenario.remote === 'moved' ? git('commit-tree', `${sha}^{tree}`, '-p', sha, '-m', 'Pushed after the tested commit') : sha;
 
     // What the build job uploaded.
     const bumped = fixtureFiles(FIXTURE_VERSION);
     const pkg = scenario.pkg ?? bumped.pkg;
     const lock = scenario.lock ?? bumped.lock;
-    const writeArtifact = (artifactPkg: FixturePackage): void => {
+    const builtChangelog = `# Changelog\n\n## ${FIXTURE_VERSION}\n\n- A fix.\n`;
+    const writeArtifact = (artifactPkg: FixturePackage, changelog: string): void => {
       writeJson(path.join(repo, 'package.json'), artifactPkg);
       writeJson(path.join(repo, 'package-lock.json'), lock);
-      writeFileSync(path.join(repo, 'CHANGELOG.md'), `# Changelog\n\n## ${FIXTURE_VERSION}\n\n- A fix.\n`);
+      writeFileSync(path.join(repo, 'CHANGELOG.md'), changelog);
     };
     if (scenario.tagged) {
+      // An earlier attempt committed, tagged and pushed both.
       git('checkout', '-q', scenario.tagParent === 'sibling' ? base : sha);
-      writeArtifact(scenario.tagVersion === undefined ? pkg : { ...pkg, version: scenario.tagVersion });
+      writeArtifact(scenario.tagVersion === undefined ? pkg : { ...pkg, version: scenario.tagVersion }, scenario.tagChangelog ?? builtChangelog);
       git('add', 'package.json', 'package-lock.json', 'CHANGELOG.md');
       git('commit', '-q', '-m', `Release ${FIXTURE_VERSION}`);
       git('tag', '-a', `v${FIXTURE_VERSION}`, '-m', `Release ${FIXTURE_VERSION}`);
+      mainBefore = git('rev-parse', 'HEAD');
+      git('push', '-q', 'origin', `${mainBefore}:refs/heads/main`, `refs/tags/v${FIXTURE_VERSION}`);
       git('checkout', '-q', sha);
+    } else {
+      git('push', '-q', 'origin', `${mainBefore}:refs/heads/main`);
     }
-    writeArtifact(pkg);
+    writeArtifact(pkg, builtChangelog);
     writeFileSync(path.join(repo, 'release-notes.md'), '- A fix.\n');
     writeJson(path.join(stage, 'extension', 'package.json'), scenario.vsixVersion === undefined ? pkg : { ...pkg, version: scenario.vsixVersion });
-    execFileSync('zip', ['-q', '-r', path.join(repo, `${FIXTURE_NAME}-${FIXTURE_VERSION}.vsix`), 'extension'], { cwd: stage });
+    const vsixName = `${FIXTURE_NAME}-${FIXTURE_VERSION}.vsix`;
+    execFileSync('zip', ['-q', '-r', path.join(repo, vsixName), 'extension'], { cwd: stage });
+    const vsix = readFileSync(path.join(repo, vsixName));
+    writeJson(path.join(repo, 'release-asset.json'), { name: vsixName, sha256: scenario.recordSha256 ?? sha256(vsix) });
 
+    const gh = installFakeGh(root, { release: startingRelease(scenario.release ?? 'none', vsix), uploadMode: scenario.uploadMode ?? 'ok' });
     const context: ExpressionContext = { sha, outputs: new Map() };
     const resolveEnv = (env: Map<string, string>): Record<string, string> =>
       Object.fromEntries([...env].map(([key, value]) => [key, resolveExpressions(value, context)]));
@@ -683,21 +734,19 @@ function simulateRelease(scenario: ReleaseScenario = {}): ReleaseRun {
     const finish = (output: string, failedStep?: Step): ReleaseRun => ({
       failedStep,
       output,
-      ghCalls: readFileSync(ghLog, 'utf8')
-        .split('\n')
-        .filter((line) => line !== ''),
+      ghCalls: gh.calls().map((call) => call.join(' ')),
       commitIndex,
       pushIndex,
       ranSteps,
       testedSha: sha,
-      remote: scenario.remote
-        ? {
-            mainBefore,
-            main: remoteCommit('refs/heads/main'),
-            mainParent: remoteCommit('refs/heads/main^'),
-            tag: remoteCommit(`refs/tags/v${FIXTURE_VERSION}^{commit}`),
-          }
-        : undefined,
+      remote: {
+        mainBefore,
+        main: remoteCommit('refs/heads/main'),
+        mainParent: remoteCommit('refs/heads/main^'),
+        tag: remoteCommit(`refs/tags/v${FIXTURE_VERSION}^{commit}`),
+      },
+      release: gh.state().release,
+      vsix,
     });
     let output = '';
     for (const step of releaseJob.steps) {
@@ -705,9 +754,6 @@ function simulateRelease(scenario: ReleaseScenario = {}): ReleaseRun {
         continue;
       }
       ranSteps.push(step.index);
-      if (isPushStep(step) && !scenario.remote) {
-        continue;
-      }
       if (PACKAGE_MANAGER.test(step.run)) {
         output += `step ${step.index} runs a package manager, which the release job must not do; not simulated:\n${step.run}\n`;
         return finish(output, step);
@@ -720,6 +766,8 @@ function simulateRelease(scenario: ReleaseScenario = {}): ReleaseRun {
         ...baseEnv,
         ...resolveEnv(releaseJob.env),
         ...resolveEnv(step.env),
+        ...gh.env,
+        PATH: `${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
         GITHUB_SHA: sha,
         GITHUB_REPOSITORY: `owner/${FIXTURE_NAME}`,
         GITHUB_OUTPUT: outputFile,
@@ -735,6 +783,96 @@ function simulateRelease(scenario: ReleaseScenario = {}): ReleaseRun {
       const id = scalar(step.fields.get('id'));
       if (id !== '') {
         context.outputs.set(id, parseOutputs(readFileSync(outputFile, 'utf8')));
+      }
+    }
+    return finish(output);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+/** What the build job's steps after packaging did. */
+interface BuildTailRun {
+  failedStep?: Step;
+  output: string;
+  /** The job summary they wrote. */
+  summary: string;
+  /** release-asset.json as written, or undefined when there is none. */
+  record?: unknown;
+  /** The .vsix they found. */
+  vsixName: string;
+  vsixSha256: string;
+}
+
+/**
+ * Runs the build job's `run:` steps after `npm run package` on a fixture repo that holds this repo's scripts, a
+ * packaged .vsix and the release notes, the way the runner would on a real run.
+ */
+function simulateBuildTail(): BuildTailRun {
+  const build = job(readWorkflow('release.yml'), 'build');
+  const packageIndex = firstIndex(build.steps, (s) => /npm run package\b|vsce package\b/.test(s.run));
+  assert.ok(packageIndex >= 0, 'build has no packaging step');
+  const root = mkdtempSync(path.join(tmpdir(), 'bookmark-hub-build-'));
+  try {
+    const repo = path.join(root, 'repo');
+    mkdirSync(repo);
+    mkdirSync(path.join(root, 'tmp'));
+    const baseEnv: Record<string, string> = {
+      ...cleanEnvironment(),
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_CONFIG_NOSYSTEM: '1',
+      TMPDIR: path.join(root, 'tmp'),
+    };
+    const gitEnv = { ...baseEnv, GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: '', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: '' };
+    const git = (...args: string[]): string => execFileSync('git', args, { cwd: repo, encoding: 'utf8', env: gitEnv }).trim();
+    git('init', '-q');
+    copyScripts(repo);
+    writeJson(path.join(repo, 'package.json'), fixtureFiles('0.3.1').pkg);
+    git('add', '.');
+    git('commit', '-q', '-m', 'Tested commit');
+    const sha = git('rev-parse', 'HEAD');
+    writeJson(path.join(repo, 'package.json'), fixtureFiles(FIXTURE_VERSION).pkg);
+    writeFileSync(path.join(repo, 'release-notes.md'), '- A fix.\n');
+    const vsixName = `${FIXTURE_NAME}-${FIXTURE_VERSION}.vsix`;
+    const vsix = Buffer.concat([Buffer.from('PK\x03\x04', 'latin1'), Buffer.from('a packaged extension ✓\n')]);
+    writeFileSync(path.join(repo, vsixName), vsix);
+
+    const context: ExpressionContext = { sha, outputs: new Map([['bump', new Map([['version', FIXTURE_VERSION]])]]) };
+    const resolveEnv = (env: Map<string, string>): Record<string, string> =>
+      Object.fromEntries([...env].map(([key, value]) => [key, resolveExpressions(value, context)]));
+    const summaryFile = path.join(root, 'summary.md');
+    writeFileSync(summaryFile, '');
+    const recordFile = path.join(repo, 'release-asset.json');
+    const finish = (output: string, failedStep?: Step): BuildTailRun => ({
+      failedStep,
+      output,
+      summary: readFileSync(summaryFile, 'utf8'),
+      record: existsSync(recordFile) ? (JSON.parse(readFileSync(recordFile, 'utf8')) as unknown) : undefined,
+      vsixName,
+      vsixSha256: sha256(vsix),
+    });
+    let output = '';
+    for (const step of build.steps.filter((s) => s.index > packageIndex)) {
+      if (step.run === '' || !conditionHolds(scalar(step.fields.get('if')), context)) {
+        continue;
+      }
+      const outputFile = path.join(root, `output-${step.index}`);
+      const script = path.join(root, `step-${step.index}.sh`);
+      writeFileSync(outputFile, '');
+      writeFileSync(script, resolveExpressions(step.run, context));
+      const env = {
+        ...baseEnv,
+        ...resolveEnv(build.env),
+        ...resolveEnv(step.env),
+        GITHUB_SHA: sha,
+        GITHUB_OUTPUT: outputFile,
+        GITHUB_STEP_SUMMARY: summaryFile,
+        RUNNER_TEMP: path.join(root, 'tmp'),
+      };
+      try {
+        output += execFileSync('bash', ['-e', script], { cwd: repo, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+      } catch (error) {
+        return finish(output + failureText(error), step);
       }
     }
     return finish(output);
@@ -873,7 +1011,7 @@ describe('release.yml', () => {
         ['git commit', (s) => /\bgit commit\b/.test(s.run)],
         ['git tag', (s) => /\bgit tag\b/.test(s.run)],
         ['git push', (s) => /\bgit\b.*\bpush\b/.test(s.run)],
-        ['gh release create', (s) => /\bgh release create\b/.test(s.run)],
+        ['the GitHub Release (release-github.mjs github-release)', (s) => callsScript(s, 'github-release')],
       ]);
     });
 
@@ -935,13 +1073,15 @@ describe('release.yml', () => {
       }
     });
 
-    it('BH-23: the GitHub Release attaches a .vsix from the downloaded release-vsix', () => {
+    // BH-26 moved the GitHub Release into release-github.mjs, which attaches the .vsix that release-asset.json names.
+    it('BH-23: the GitHub Release step runs after the downloads of release-vsix and release-files', () => {
       const releaseJob = job(release(), 'release');
-      const create = releaseJob.steps.find((s) => /\bgh release create\b/.test(s.run));
-      assert.ok(create, 'release has no gh release create step');
-      assert.match(create.run, /\.vsix\b/, 'gh release create attaches no .vsix');
-      const download = firstIndex(releaseJob.steps, (s) => isDownload(s) && s.with.get('name') === 'release-vsix');
-      assert.ok(download >= 0 && download < create.index, 'release-vsix is not downloaded before the GitHub Release');
+      const github = releaseJob.steps.find((s) => callsScript(s, 'github-release'));
+      assert.ok(github, 'release has no step that runs release-github.mjs github-release');
+      for (const name of ['release-vsix', 'release-files']) {
+        const download = firstIndex(releaseJob.steps, (s) => isDownload(s) && s.with.get('name') === name);
+        assert.ok(download >= 0 && download < github.index, `${name} is not downloaded before the GitHub Release`);
+      }
     });
   });
 
@@ -975,36 +1115,19 @@ describe('release.yml', () => {
       }
     });
 
-    it('BH-26: before the push, release checks the .vsix version, the package.json version and the tag agree', () => {
+    // The tag check lives in release-github.mjs check-tag; the version checks may stay in the step.
+    it('BH-26: before the push, one step checks the .vsix version, the package.json version and runs check-tag', () => {
       const releaseJob = job(release(), 'release');
-      const push = firstIndex(releaseJob.steps, (s) => /\bgit\b.*\bpush\b/.test(s.run));
+      const push = firstIndex(releaseJob.steps, isPushStep);
       assert.ok(push >= 0, 'release has no push step');
       const check = releaseJob.steps.find(
         (s) =>
           s.index <= push &&
           /extension\/package\.json/.test(s.run) &&
           /(^|[^/])package\.json/m.test(s.run.replace(/extension\/package\.json/g, '')) &&
-          /\bv\$\{?[A-Za-z_]+\}?|refs\/tags\//.test(s.run),
+          callsScript(s, 'check-tag'),
       );
-      assert.ok(check, 'no step before the push compares extension/package.json in the .vsix, package.json and the tag');
-    });
-
-    it('BH-26: a re-run that finds the tag checks that its parent is the tested SHA', () => {
-      const releaseJob = job(release(), 'release');
-      const check = releaseJob.steps.find((s) => readsParent(s.run) && TESTED_SHA.test(s.text));
-      assert.ok(check, "no release step compares the tag commit's parent with the tested SHA");
-    });
-
-    it('BH-26: a re-run that finds the tag checks package.json at the tag and the .vsix version', () => {
-      const releaseJob = job(release(), 'release');
-      assert.ok(
-        releaseJob.steps.some((s) => /git (show|cat-file -p)[^\n]*:package\.json/.test(s.run)),
-        'no release step reads package.json at the tag (git show <tag>:package.json)',
-      );
-      assert.ok(
-        releaseJob.steps.some((s) => /extension\/package\.json/.test(s.run)),
-        'no release step reads extension/package.json from the .vsix',
-      );
+      assert.ok(check, 'no step before the push compares extension/package.json in the .vsix and package.json, and runs check-tag');
     });
 
     it('BH-26: an existing-tag guard that fails the run also checks the tag against the tested SHA', () => {
@@ -1053,120 +1176,252 @@ describe('release.yml', () => {
         }
       });
 
-      it('BH-26: the GitHub Release notes come from an artifact the build job uploaded', () => {
-        const workflow = release();
-        const releaseJob = job(workflow, 'release');
-        const create = releaseJob.steps.find((s) => /\bgh release create\b/.test(s.run));
-        assert.ok(create, 'release has no gh release create step');
-        const line = logicalLines(create.run).find((l) => /\bgh release create\b/.test(l)) ?? '';
-        const words = shellWords(line);
-        const notesAt = words.findIndex((w) => w === '--notes-file' || w === '-F');
-        const notes = notesAt >= 0 ? words[notesAt + 1] : words.find((w) => w.startsWith('--notes-file='))?.slice('--notes-file='.length);
-        assert.ok(notes, `gh release create passes no --notes-file: ${line.trim()}`);
-        assert.ok(!/RUNNER_TEMP/.test(notes), `the notes file is in this job's temp dir, which a re-run or another job lacks: ${notes}`);
-        const downloaded = new Set(releaseJob.steps.filter(isDownload).map((s) => s.with.get('name')));
-        const carrier = job(workflow, 'build')
-          .steps.filter(isUpload)
-          .find((s) => downloaded.has(s.with.get('name')) && artifactPaths(s).includes(notes));
-        assert.ok(carrier, `no artifact that build uploads and release downloads holds ${notes}`);
+      // github-release reads release-notes.md and release-asset.json from the working directory. A re-run of the
+      // failed job has only what it downloads, so both must come in an artifact the build job uploaded.
+      for (const file of ['release-notes.md', 'release-asset.json']) {
+        it(`BH-26: ${file}, which github-release reads, comes from an artifact the build job uploaded and release downloads first`, () => {
+          const workflow = release();
+          const releaseJob = job(workflow, 'release');
+          const github = releaseJob.steps.find((s) => callsScript(s, 'github-release'));
+          assert.ok(github, 'release has no step that runs release-github.mjs github-release');
+          assert.equal(scalar(github.fields.get('working-directory')), '', 'github-release runs outside the folder the artifacts land in');
+          const downloaded = new Set(releaseJob.steps.filter((s) => isDownload(s) && s.index < github.index).map((s) => s.with.get('name')));
+          const carrier = job(workflow, 'build')
+            .steps.filter(isUpload)
+            .find((s) => downloaded.has(s.with.get('name')) && artifactPaths(s).includes(file));
+          assert.ok(carrier, `no artifact that build uploads and release downloads before github-release holds ${file}`);
+        });
+      }
+    });
+
+    describe('BH-26: release-github.mjs in the workflow', () => {
+      it('BH-26: the build job records the .vsix with release-github.mjs record after packaging and before uploading release-files', () => {
+        assertOrder(job(release(), 'build'), [
+          ['package the .vsix', (s) => /npm run package\b|vsce package\b/.test(s.run)],
+          ['release-github.mjs record', (s) => callsScript(s, 'record')],
+          ['upload release-files', (s) => isUpload(s) && s.with.get('name') === 'release-files'],
+        ]);
+      });
+
+      it('BH-26: the build job records the .vsix into release-asset.json', () => {
+        const calls = job(release(), 'build')
+          .steps.flatMap((s) => scriptCalls(s.run))
+          .filter((c) => c.command === 'record');
+        assert.equal(calls.length, 1, `record calls: ${JSON.stringify(calls)}`);
+        const [vsix, record] = calls[0]?.args ?? [];
+        assert.match(vsix ?? '', /\.vsix$/, `record is not given the .vsix: ${JSON.stringify(calls[0])}`);
+        assert.equal(record, 'release-asset.json', `record writes elsewhere: ${JSON.stringify(calls[0])}`);
+      });
+
+      it('BH-26: the build job uploads release-asset.json in release-files', () => {
+        const upload = job(release(), 'build').steps.find((s) => isUpload(s) && s.with.get('name') === 'release-files');
+        assert.ok(upload, 'build uploads no release-files artifact');
+        assert.ok(artifactPaths(upload).includes('release-asset.json'), `release-files paths: ${artifactPaths(upload).join(', ')}`);
+      });
+
+      describe('BH-26: the build job run after packaging', function () {
+        // Each run makes a git repo and runs the build job's last steps with node.
+        this.timeout(20_000);
+
+        it("BH-26: the build job's record step writes the .vsix name and SHA-256 into release-asset.json", () => {
+          const run = simulateBuildTail();
+          assert.equal(run.failedStep?.index, undefined, `step ${run.failedStep?.index} failed:\n${run.output}`);
+          assert.deepEqual(run.record, { name: run.vsixName, sha256: run.vsixSha256 });
+        });
+
+        it('BH-26: the build job summary prints the .vsix name and its SHA-256 digest', () => {
+          const run = simulateBuildTail();
+          assert.equal(run.failedStep?.index, undefined, `step ${run.failedStep?.index} failed:\n${run.output}`);
+          assert.ok(run.summary.includes(run.vsixName), `the summary does not name ${run.vsixName}:\n${run.summary}`);
+          assert.ok(run.summary.includes(run.vsixSha256), `the summary does not print the SHA-256 ${run.vsixSha256}:\n${run.summary}`);
+        });
+      });
+
+      it('BH-26: the check step runs release-github.mjs check-tag with the version before the commit step', () => {
+        const releaseJob = job(release(), 'release');
+        const calls = releaseJob.steps.flatMap((s) =>
+          scriptCalls(s.run)
+            .filter((c) => c.command === 'check-tag')
+            .map((c) => ({ step: s, call: c })),
+        );
+        assert.equal(calls.length, 1, `check-tag calls: ${JSON.stringify(calls.map((c) => c.call))}`);
+        const [only] = calls;
+        assert.ok(only);
+        assert.match(only.call.args[0] ?? '', VERSION_ARGUMENT, `check-tag is not given the version: ${JSON.stringify(only.call)}`);
+        const commit = firstIndex(releaseJob.steps, (s) => /\bgit commit\b/.test(s.run));
+        assert.ok(commit >= 0 && only.step.index < commit, `check-tag (step ${only.step.index}) does not run before the commit (step ${commit})`);
+      });
+
+      it('BH-26: the check-tag step sets the output that skips the commit and the push', () => {
+        const releaseJob = job(release(), 'release');
+        const check = releaseJob.steps.find((s) => callsScript(s, 'check-tag'));
+        assert.ok(check, 'release has no check-tag step');
+        const id = scalar(check.fields.get('id'));
+        assert.notEqual(id, '', 'the check-tag step has no id');
+        const withTagged = (tagged: string): ExpressionContext => ({ sha: 'tested', outputs: new Map([[id, new Map([['tagged', tagged]])]]) });
+        for (const [name, test] of [
+          ['commit', (s: Step) => /\bgit commit\b/.test(s.run)],
+          ['push', isPushStep],
+        ] as const) {
+          const step = releaseJob.steps.find(test);
+          assert.ok(step, `release has no ${name} step`);
+          const condition = scalar(step.fields.get('if'));
+          assert.ok(!conditionHolds(condition, withTagged('true')), `the ${name} step runs when check-tag found the tag: if: ${condition}`);
+          assert.ok(conditionHolds(condition, withTagged('')), `the ${name} step is skipped without a tag: if: ${condition}`);
+        }
+      });
+
+      it('BH-26: the GitHub Release step runs release-github.mjs github-release with the version after the push', () => {
+        const releaseJob = job(release(), 'release');
+        const calls = releaseJob.steps.flatMap((s) =>
+          scriptCalls(s.run)
+            .filter((c) => c.command === 'github-release')
+            .map((c) => ({ step: s, call: c })),
+        );
+        assert.equal(calls.length, 1, `github-release calls: ${JSON.stringify(calls.map((c) => c.call))}`);
+        const [only] = calls;
+        assert.ok(only);
+        assert.match(only.call.args[0] ?? '', VERSION_ARGUMENT, `github-release is not given the version: ${JSON.stringify(only.call)}`);
+        const push = firstIndex(releaseJob.steps, isPushStep);
+        assert.ok(push >= 0 && only.step.index > push, `github-release (step ${only.step.index}) does not run after the push (step ${push})`);
+      });
+
+      it('BH-26: the GitHub Release step runs also when the check found the tag', () => {
+        const releaseJob = job(release(), 'release');
+        const github = releaseJob.steps.find((s) => callsScript(s, 'github-release'));
+        assert.ok(github, 'release has no github-release step');
+        const check = releaseJob.steps.find((s) => callsScript(s, 'check-tag'));
+        const id = check === undefined ? 'check' : scalar(check.fields.get('id'));
+        const context: ExpressionContext = { sha: 'tested', outputs: new Map([[id, new Map([['tagged', 'true']])]]) };
+        assert.ok(
+          conditionHolds(scalar(github.fields.get('if')), context),
+          `the GitHub Release step is skipped on a re-run: if: ${scalar(github.fields.get('if'))}`,
+        );
+      });
+
+      it('BH-26: the step that runs github-release gets the token', () => {
+        const github = job(release(), 'release').steps.find((s) => callsScript(s, 'github-release'));
+        assert.ok(github, 'release has no github-release step');
+        assert.ok(TOKEN.test(github.text), `github-release runs without the token:\n${github.text}`);
+      });
+
+      it('BH-26: the check-tag step gets no token', () => {
+        const check = job(release(), 'release').steps.find((s) => callsScript(s, 'check-tag'));
+        assert.ok(check, 'release has no check-tag step');
+        assert.ok(!TOKEN.test(check.text), `check-tag runs with the token:\n${check.text}`);
+      });
+
+      it('BH-26: no release step runs gh release itself; release-github.mjs does', () => {
+        for (const step of job(release(), 'release').steps) {
+          const code = step.run
+            .split('\n')
+            .filter((line) => !line.trimStart().startsWith('#'))
+            .join('\n');
+          assert.ok(!/\bgh\s+release\b/.test(code), `release step ${step.index} runs gh release in the shell:\n${step.run}`);
+          assert.ok(!/isDraft/.test(code), `release step ${step.index} reads isDraft in the shell:\n${step.run}`);
+        }
+      });
+
+      it('BH-26: no release step checks the tag in the shell; check-tag does', () => {
+        for (const step of job(release(), 'release').steps.filter((s) => !isPushStep(s))) {
+          const code = step.run
+            .split('\n')
+            .filter((line) => !line.trimStart().startsWith('#'))
+            .join('\n');
+          assert.ok(!/refs\/tags\//.test(code), `release step ${step.index} reads the tag in the shell:\n${step.run}`);
+        }
       });
     });
 
-    // An earlier attempt created the GitHub Release, then publish failed and the whole run was re-run.
-    describe('BH-26: a re-run finds the GitHub Release already made', function () {
-      // Each simulated run makes a git repo and a .vsix and runs several bash steps.
-      this.timeout(20_000);
+    // The release job runs for real on a fixture repo: the real release-github.mjs, a fake gh that keeps a GitHub
+    // Release, and the push step against a local bare remote.
+    describe('BH-26: simulated GitHub Release runs', function () {
+      // Each simulated run makes a git repo, a bare remote and a .vsix and runs several bash steps and the fake gh.
+      this.timeout(30_000);
 
-      /** The tag argument of the first `gh release <command>` in a step, quotes removed. */
-      function releaseTag(step: Step, command: string): string | undefined {
-        for (const line of logicalLines(step.run)) {
-          const match = new RegExp(`\\bgh release ${command}\\b(.*)$`).exec(line);
-          if (match) {
-            return shellWords(match[1] ?? '').find((word) => !word.startsWith('-'));
-          }
-        }
-        return undefined;
+      /** The asset of the fake release named like the .vsix. */
+      function releasedVsix(run: ReleaseRun): Buffer | undefined {
+        const asset = run.release?.assets.find((a) => a.name === `${FIXTURE_NAME}-${FIXTURE_VERSION}.vsix`);
+        return asset === undefined ? undefined : assetBytes(asset);
       }
 
-      it('BH-26: a step at or before gh release create runs gh release view on the same tag', () => {
-        const steps = job(release(), 'release').steps;
-        const create = steps.find((s) => /\bgh release create\b/.test(s.run));
-        assert.ok(create, 'release has no gh release create step');
-        const tag = releaseTag(create, 'create');
-        assert.ok(tag, `gh release create names no tag:\n${create.run}`);
-        const view = steps.find((s) => s.index <= create.index && releaseTag(s, 'view') === tag);
-        assert.ok(view, `no release step runs gh release view ${tag} before creating the release`);
-      });
-
-      it('BH-26: the step that runs gh release view gets the token', () => {
-        const view = job(release(), 'release').steps.find((s) => /\bgh release view\b/.test(s.run));
-        assert.ok(view, 'release has no gh release view step');
-        assert.ok(TOKEN.test(view.text), `gh release view runs without the token:\n${view.text}`);
-      });
-
-      it('BH-26: a re-run skips gh release create when the GitHub Release of the tag exists', () => {
-        const run = simulateRelease({ tagged: true, releaseExists: true });
+      /** Fails unless the run passed and left a published release whose asset is the downloaded .vsix. */
+      function assertPublishedWithVsix(run: ReleaseRun): void {
         assert.equal(run.failedStep?.index, undefined, `step ${run.failedStep?.index} failed:\n${run.output}`);
-        assert.deepEqual(releaseCreates(run), [], `gh calls: ${run.ghCalls.join(' | ')}`);
+        assert.ok(run.release, `no GitHub Release after the run: ${run.ghCalls.join(' | ')}`);
+        assert.equal(run.release.isDraft, false, `the GitHub Release is still a draft: ${run.ghCalls.join(' | ')}`);
+        assert.ok(releasedVsix(run)?.equals(run.vsix), `the release asset is not the .vsix: ${run.ghCalls.join(' | ')}`);
+      }
+
+      /** Index of the first gh call matching `pattern`, or -1. */
+      function ghIndex(run: ReleaseRun, pattern: RegExp): number {
+        return run.ghCalls.findIndex((call) => pattern.test(call));
+      }
+
+      it('BH-26: a full run ends with a published GitHub Release whose asset is the .vsix', () => {
+        assertPublishedWithVsix(simulateRelease());
       });
 
-      it('BH-26: a re-run publishes a draft GitHub Release left by a failed earlier attempt instead of skipping it', () => {
-        const run = simulateRelease({ tagged: true, releaseExists: 'draft' });
+      it('BH-26: a re-run after an interrupted upload (a draft with a truncated .vsix) ends with the full .vsix, published', () => {
+        assertPublishedWithVsix(simulateRelease({ tagged: true, release: 'draft-truncated' }));
+      });
+
+      it('BH-26: a re-run after an interrupted upload uploads the .vsix again and downloads it back before publishing the draft', () => {
+        const run = simulateRelease({ tagged: true, release: 'draft-truncated' });
         assert.equal(run.failedStep?.index, undefined, `step ${run.failedStep?.index} failed:\n${run.output}`);
-        assert.deepEqual(releaseCreates(run), [], `gh calls: ${run.ghCalls.join(' | ')}`);
+        const upload = ghIndex(run, /^release upload v\S+ .*--clobber/);
+        const publish = ghIndex(run, /^release edit v\S+ .*--draft=false/);
+        assert.ok(upload >= 0, `no upload with --clobber: ${run.ghCalls.join(' | ')}`);
+        assert.ok(publish > upload, `the draft was not published after the upload: ${run.ghCalls.join(' | ')}`);
         assert.ok(
-          run.ghCalls.some((call) => /^release edit v\S+ .*--draft=false/.test(call)),
-          `the draft should be published: ${run.ghCalls.join(' | ')}`,
+          run.ghCalls.slice(upload + 1, publish).some((call) => /^release download\b/.test(call)),
+          `the upload was not downloaded back before publishing: ${run.ghCalls.join(' | ')}`,
         );
       });
 
-      // gh creates a release as a draft, uploads the assets, then publishes it. A run cancelled in between leaves a
-      // draft without the .vsix, so publishing the draft as found could release no asset at all.
-      /** The `gh release upload` calls of a run that send the downloaded .vsix to v$VERSION with --clobber. */
-      function vsixUploads(run: ReleaseRun): number[] {
-        const vsix = `${FIXTURE_NAME}-${FIXTURE_VERSION}.vsix`;
-        return run.ghCalls.flatMap((call, at) => {
-          const words = call.split(' ');
-          const uploads =
-            words[0] === 'release' &&
-            words[1] === 'upload' &&
-            words.includes(`v${FIXTURE_VERSION}`) &&
-            words.some((w) => w === vsix || w.endsWith(`/${vsix}`)) &&
-            words.includes('--clobber');
-          return uploads ? [at] : [];
+      it('BH-26: a re-run whose draft has no .vsix (stopped before the upload) uploads it and publishes the release', () => {
+        assertPublishedWithVsix(simulateRelease({ tagged: true, release: 'draft-without-asset' }));
+      });
+
+      it('BH-26: a re-run whose published release has a wrong .vsix replaces it and leaves the release published', () => {
+        const run = simulateRelease({ tagged: true, release: 'published-wrong' });
+        assertPublishedWithVsix(run);
+        assert.equal(ghIndex(run, /^release edit\b/), -1, `the published release was edited: ${run.ghCalls.join(' | ')}`);
+      });
+
+      it('BH-26: a re-run whose upload stays truncated fails and leaves the draft unpublished', () => {
+        const run = simulateRelease({ tagged: true, release: 'draft-without-asset', uploadMode: 'truncate' });
+        assert.ok(run.failedStep, `the run passed with a truncated asset: ${run.ghCalls.join(' | ')}`);
+        assert.ok(callsScript(run.failedStep, 'github-release'), `the run failed at step ${run.failedStep.index}, not the GitHub Release:\n${run.output}`);
+        assert.equal(run.release?.isDraft, true, 'the draft was published');
+      });
+
+      // An earlier attempt created the GitHub Release, then publish failed and the whole run was re-run.
+      describe('BH-26: a re-run finds the GitHub Release already made', () => {
+        it('BH-26: a re-run whose published release has the right .vsix creates, uploads and edits nothing', () => {
+          const run = simulateRelease({ tagged: true, release: 'published' });
+          assertPublishedWithVsix(run);
+          assert.equal(ghIndex(run, /^release (create|upload|edit)\b/), -1, `gh calls: ${run.ghCalls.join(' | ')}`);
         });
-      }
 
-      it('BH-26: a re-run that finds a draft GitHub Release uploads the .vsix to it again with --clobber', () => {
-        const run = simulateRelease({ tagged: true, releaseExists: 'draft' });
-        assert.equal(run.failedStep?.index, undefined, `step ${run.failedStep?.index} failed:\n${run.output}`);
-        assert.equal(
-          vsixUploads(run).length,
-          1,
-          `expected one gh release upload v${FIXTURE_VERSION} ${FIXTURE_NAME}-${FIXTURE_VERSION}.vsix --clobber; gh calls: ${run.ghCalls.join(' | ')}`,
-        );
-      });
+        it('BH-26: a re-run publishes a draft with the right .vsix left by a failed earlier attempt instead of skipping it', () => {
+          const run = simulateRelease({ tagged: true, release: 'draft' });
+          assertPublishedWithVsix(run);
+          assert.deepEqual(releaseCreates(run), [], `gh calls: ${run.ghCalls.join(' | ')}`);
+          assert.ok(ghIndex(run, /^release edit v\S+ .*--draft=false/) >= 0, `the draft should be published: ${run.ghCalls.join(' | ')}`);
+        });
 
-      it('BH-26: a re-run that finds a draft GitHub Release uploads the .vsix before it publishes the draft', () => {
-        const run = simulateRelease({ tagged: true, releaseExists: 'draft' });
-        assert.equal(run.failedStep?.index, undefined, `step ${run.failedStep?.index} failed:\n${run.output}`);
-        const upload = vsixUploads(run)[0];
-        const publish = run.ghCalls.findIndex((call) => /^release edit v\S+ .*--draft=false/.test(call));
-        assert.ok(upload !== undefined, `the .vsix is not uploaded to the draft: ${run.ghCalls.join(' | ')}`);
-        assert.ok(publish >= 0, `the draft is not published: ${run.ghCalls.join(' | ')}`);
-        assert.ok(upload < publish, `the draft is published before the .vsix is uploaded: ${run.ghCalls.join(' | ')}`);
-      });
+        it('BH-26: a re-run creates the GitHub Release when the tag exists but the release does not, instead of failing', () => {
+          const run = simulateRelease({ tagged: true, release: 'none' });
+          assert.equal(run.failedStep?.index, undefined, `step ${run.failedStep?.index} failed:\n${run.output}`);
+          assert.equal(releaseCreates(run).length, 1, `gh calls: ${run.ghCalls.join(' | ')}`);
+        });
 
-      it('BH-26: a re-run creates the GitHub Release when the tag exists but the release does not, instead of failing', () => {
-        const run = simulateRelease({ tagged: true, releaseExists: false });
-        assert.equal(run.failedStep?.index, undefined, `step ${run.failedStep?.index} failed:\n${run.output}`);
-        assert.equal(releaseCreates(run).length, 1, `gh calls: ${run.ghCalls.join(' | ')}`);
-      });
-
-      it('BH-26: a first run creates the GitHub Release once', () => {
-        const run = simulateRelease();
-        assert.equal(run.failedStep?.index, undefined, `step ${run.failedStep?.index} failed:\n${run.output}`);
-        assert.equal(releaseCreates(run).length, 1, `gh calls: ${run.ghCalls.join(' | ')}`);
+        it('BH-26: a first run creates the GitHub Release once', () => {
+          const run = simulateRelease();
+          assert.equal(run.failedStep?.index, undefined, `step ${run.failedStep?.index} failed:\n${run.output}`);
+          assert.equal(releaseCreates(run).length, 1, `gh calls: ${run.ghCalls.join(' | ')}`);
+        });
       });
     });
 
@@ -1176,8 +1431,14 @@ describe('release.yml', () => {
       // Each simulated run makes a git repo and a .vsix and runs several bash steps.
       this.timeout(20_000);
 
-      /** Fails unless the run stopped at a step before the commit that does `reads`, with no gh call and no git error. */
-      function assertStoppedAtCheck(run: ReleaseRun, reads: RegExp): void {
+      /** The release-github.mjs check-tag call in a step script. */
+      const CHECK_TAG = /\bnode\s+["']?(?:\.\/)?scripts\/release-github\.mjs["']?\s+check-tag\b/;
+
+      /**
+       * Fails unless the run stopped at a step before the commit that does `reads`, with no gh call and no git error.
+       * With `says`, the output must also hold that reason, so a missing script can't pass for a refusal.
+       */
+      function assertStoppedAtCheck(run: ReleaseRun, reads: RegExp, says?: RegExp): void {
         assert.ok(run.commitIndex >= 0, 'release has no git commit step');
         assert.ok(run.failedStep, `the release job went on past the check:\n${run.output}`);
         assert.ok(
@@ -1189,6 +1450,9 @@ describe('release.yml', () => {
         assert.ok(!run.ranSteps.includes(run.commitIndex), `the commit step ran: steps ${run.ranSteps.join(', ')}`);
         assert.ok(!run.ranSteps.includes(run.pushIndex), `the push step ran: steps ${run.ranSteps.join(', ')}`);
         assert.deepEqual(run.ghCalls, [], `gh was called after a failed check: ${run.ghCalls.join(' | ')}`);
+        if (says) {
+          assert.match(run.output, says, `the check stopped for another reason than expected:\n${run.output}`);
+        }
       }
 
       it('BH-26: a first run with matching versions commits and reaches the push step', () => {
@@ -1207,14 +1471,43 @@ describe('release.yml', () => {
         assert.equal(releaseCreates(run).length, 1, `gh calls: ${run.ghCalls.join(' | ')}`);
       });
 
-      it('BH-26: a re-run stops at the check when tag v$VERSION sits on a sibling of the tested commit', () => {
-        assertStoppedAtCheck(simulateRelease({ tagged: true, tagParent: 'sibling' }), /refs\/tags\//);
+      it('BH-26: a re-run with a good tag leaves main on the remote as it was', () => {
+        const run = simulateRelease({ tagged: true });
+        assert.equal(run.failedStep?.index, undefined, `step ${run.failedStep?.index} failed:\n${run.output}`);
+        assert.equal(run.remote.main, run.remote.mainBefore, 'main on the remote changed');
       });
 
-      it('BH-26: a re-run stops at the check when package.json at tag v$VERSION has another version', () => {
-        const run = simulateRelease({ tagged: true, tagParent: 'tested', tagVersion: '0.4.1' });
-        assertStoppedAtCheck(run, /refs\/tags\//);
-        assert.match(run.output, /0\.4\.1/, `the failure does not name the version at the tag:\n${run.output}`);
+      it('BH-26: a re-run stops at check-tag when tag v$VERSION sits on a sibling of the tested commit', () => {
+        assertStoppedAtCheck(
+          simulateRelease({ tagged: true, tagParent: 'sibling' }),
+          CHECK_TAG,
+          /^release-github: Tag v0\.4\.0 sits on [0-9a-f]+, not on the tested commit/m,
+        );
+      });
+
+      it('BH-26: a re-run stops at check-tag when package.json at tag v$VERSION has another version', () => {
+        assertStoppedAtCheck(
+          simulateRelease({ tagged: true, tagParent: 'tested', tagVersion: '0.4.1' }),
+          CHECK_TAG,
+          /^release-github: package\.json at tag v0\.4\.0 is not the file the build made\./m,
+        );
+      });
+
+      it("BH-26: a re-run stops at check-tag when CHANGELOG.md at the tag has another section than the build's", () => {
+        const tagChangelog = `# Changelog\n\n## ${FIXTURE_VERSION}\n\n- Another fix.\n`;
+        assertStoppedAtCheck(
+          simulateRelease({ tagged: true, tagChangelog }),
+          CHECK_TAG,
+          /^release-github: CHANGELOG\.md at tag v0\.4\.0 is not the file the build made\./m,
+        );
+      });
+
+      it('BH-26: a run whose .vsix does not match release-asset.json stops at check-tag', () => {
+        assertStoppedAtCheck(
+          simulateRelease({ recordSha256: '0'.repeat(64) }),
+          CHECK_TAG,
+          /^release-github: vscode-bookmark-hub-0\.4\.0\.vsix is not the \.vsix recorded in release-asset\.json\./m,
+        );
       });
 
       it('BH-26: a first run stops at the check when the .vsix holds another version than $VERSION', () => {
@@ -1265,7 +1558,6 @@ describe('release.yml', () => {
       it('BH-26: when main on the remote is still the tested commit, the push lands the release commit on main and the tag on it', () => {
         const run = simulateRelease({ remote: 'current' });
         assert.equal(run.failedStep?.index, undefined, `step ${run.failedStep?.index} failed:\n${run.output}`);
-        assert.ok(run.remote, 'the scenario has no remote');
         assert.notEqual(run.remote.main, run.remote.mainBefore, 'main on the remote did not move');
         assert.equal(run.remote.mainParent, run.testedSha, 'main on the remote is not a commit on top of the tested commit');
         assert.equal(run.remote.tag, run.remote.main, `tag v${FIXTURE_VERSION} on the remote is not on the new main`);
@@ -1278,13 +1570,11 @@ describe('release.yml', () => {
 
       it('BH-26: when main on the remote moved past the tested commit, the remote keeps its main', () => {
         const run = simulateRelease({ remote: 'moved' });
-        assert.ok(run.remote, 'the scenario has no remote');
         assert.equal(run.remote.main, run.remote.mainBefore, 'main on the remote changed');
       });
 
       it('BH-26: when main on the remote moved past the tested commit, the remote gets no tag v$VERSION', () => {
         const run = simulateRelease({ remote: 'moved' });
-        assert.ok(run.remote, 'the scenario has no remote');
         assert.equal(run.remote.tag, undefined, `the remote has tag v${FIXTURE_VERSION} although main was rejected`);
       });
 
@@ -1516,8 +1806,9 @@ describe('release.yml', () => {
         }
         for (const { job: j, step } of allSteps(workflow)) {
           if (TOKEN.test(step.text)) {
+            // BH-26: the GitHub Release step runs release-github.mjs github-release, which calls gh.
             assert.ok(
-              /\bgit\b.*\bpush\b/.test(step.run) || /\bgh release\b/.test(step.run),
+              isPushStep(step) || callsScript(step, 'github-release'),
               `${file}: ${j.name} step ${step.index} holds the token but neither pushes nor creates the release:\n${step.text}`,
             );
           }
@@ -1528,9 +1819,9 @@ describe('release.yml', () => {
     it('BH-24: the push step and the GitHub Release step get the token they need', () => {
       const steps = job(release(), 'release').steps;
       const push = steps.find((s) => /\bgit\b.*\bpush\b/.test(s.run));
-      const create = steps.find((s) => /\bgh release create\b/.test(s.run));
+      const github = steps.find((s) => callsScript(s, 'github-release'));
       assert.ok(push && TOKEN.test(push.text), 'the push step has no token (checkouts keep no credentials)');
-      assert.ok(create && TOKEN.test(create.text), 'the GitHub Release step has no token');
+      assert.ok(github && TOKEN.test(github.text), 'the GitHub Release step has no token');
     });
   });
 });
