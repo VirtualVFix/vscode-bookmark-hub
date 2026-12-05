@@ -12,8 +12,10 @@
 //     ($GITHUB_SHA), changing only package.json, package-lock.json and CHANGELOG.md, and holding exactly the
 //     bytes the build made. Then it appends tagged=true to $GITHUB_OUTPUT, so the push is skipped.
 //   node scripts/release-github.mjs github-release <version>
-//     Release job, after the push. Makes sure GitHub Release v<version> holds the recorded .vsix, then
-//     publishes it. Needs GH_TOKEN, release-notes.md and release-asset.json in the working directory.
+//     Release job, after the push. Makes sure GitHub Release v<version> holds the recorded .vsix and the notes
+//     of release-notes.md (an existing release with other notes gets them replaced; one trailing newline more or
+//     less doesn't count), then publishes it. Needs GH_TOKEN, release-notes.md and release-asset.json in the
+//     working directory.
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -21,6 +23,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 const RECORD_FILE = 'release-asset.json';
+const NOTES_FILE = 'release-notes.md';
 // The files the release commit changes, and the only ones a tag of ours may differ in.
 const RELEASE_FILES = ['package.json', 'package-lock.json', 'CHANGELOG.md'];
 
@@ -166,10 +169,10 @@ function checkTag(version) {
   appendFileSync(process.env.GITHUB_OUTPUT, 'tagged=true\n');
 }
 
-/** The release of a tag as { isDraft, assets }, or null when there is none. */
+/** The release of a tag as { isDraft, assets, body }, or null when there is none. */
 function viewRelease(tag) {
   try {
-    return JSON.parse(gh('release', 'view', tag, '--json', 'isDraft,assets'));
+    return JSON.parse(gh('release', 'view', tag, '--json', 'isDraft,assets,body'));
   } catch (error) {
     if (error instanceof CommandFailure && /release not found/i.test(error.stderr)) {
       return null;
@@ -215,6 +218,27 @@ function ensureAsset(tag, entry, release) {
   }
 }
 
+/** Reads release-notes.md as text. */
+function readNotes() {
+  if (!existsSync(NOTES_FILE)) {
+    fail(`${NOTES_FILE} is missing.`);
+  }
+  return readFileSync(NOTES_FILE, 'utf8');
+}
+
+/** Drops one trailing newline: GitHub may store the notes with or without it. Nothing else is normalized. */
+function withoutFinalNewline(text) {
+  return text.endsWith('\n') ? text.slice(0, -1) : text;
+}
+
+/** Makes the notes of an existing release the text of release-notes.md, editing only when they differ. */
+function ensureNotes(tag, release) {
+  const notes = readNotes();
+  if (withoutFinalNewline(String(release.body ?? '')) !== withoutFinalNewline(notes)) {
+    gh('release', 'edit', tag, '--notes-file', NOTES_FILE);
+  }
+}
+
 function githubRelease(version) {
   if (!version) {
     fail('usage: github-release <version>');
@@ -226,8 +250,11 @@ function githubRelease(version) {
   let release = viewRelease(tag);
   if (release === null) {
     // A draft without files: the .vsix is uploaded and checked below, and only a verified release goes public.
-    gh('release', 'create', tag, '--draft', '--verify-tag', '--title', version, '--notes-file', 'release-notes.md');
+    // Its notes come from the file here, so they need no check.
+    gh('release', 'create', tag, '--draft', '--verify-tag', '--title', version, '--notes-file', NOTES_FILE);
     release = { isDraft: true, assets: [] };
+  } else {
+    ensureNotes(tag, release);
   }
   ensureAsset(tag, entry, release);
   if (release.isDraft) {

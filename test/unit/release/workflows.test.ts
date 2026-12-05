@@ -423,9 +423,10 @@ interface ReleaseScenario {
   vsixVersion?: string;
   /**
    * The GitHub Release an earlier attempt left: none (default), published or a draft with the right .vsix, a draft
-   * without it, a draft with a truncated one (an interrupted upload), or a published release with a wrong one.
+   * without it, a draft with a truncated one (an interrupted upload), a published release with a wrong one, or a draft
+   * with the right one whose notes are not release-notes.md.
    */
-  release?: 'none' | 'published' | 'draft' | 'draft-without-asset' | 'draft-truncated' | 'published-wrong';
+  release?: 'none' | 'published' | 'draft' | 'draft-without-asset' | 'draft-truncated' | 'published-wrong' | 'draft-wrong-notes';
   /** How the fake gh treats uploads. Defaults to storing them whole. */
   uploadMode?: UploadMode;
   /** The sha256 in release-asset.json, when it should not match the downloaded .vsix. */
@@ -620,11 +621,12 @@ function copyScripts(repo: string): void {
 /** The fake GitHub Release a scenario starts with. */
 function startingRelease(kind: NonNullable<ReleaseScenario['release']>, vsix: Buffer): FakeRelease | null {
   const name = `${FIXTURE_NAME}-${FIXTURE_VERSION}.vsix`;
-  const make = (isDraft: boolean, assets: FakeAsset[]): FakeRelease => ({
+  // The notes default to the run's release-notes.md, so only 'draft-wrong-notes' needs a notes edit.
+  const make = (isDraft: boolean, assets: FakeAsset[], notes = '- A fix.\n'): FakeRelease => ({
     tag: `v${FIXTURE_VERSION}`,
     isDraft,
     title: FIXTURE_VERSION,
-    notes: '- A fix.\n',
+    notes,
     assets,
   });
   switch (kind) {
@@ -640,6 +642,8 @@ function startingRelease(kind: NonNullable<ReleaseScenario['release']>, vsix: Bu
       return make(true, [fakeAsset(name, vsix.subarray(0, Math.floor(vsix.length / 2)))]);
     case 'published-wrong':
       return make(false, [fakeAsset(name, Buffer.from('not the release candidate\n'))]);
+    case 'draft-wrong-notes':
+      return make(true, [fakeAsset(name, vsix)], '- Notes from an earlier attempt.\n');
   }
 }
 
@@ -1409,6 +1413,15 @@ describe('release.yml', () => {
           assertPublishedWithVsix(run);
           assert.deepEqual(releaseCreates(run), [], `gh calls: ${run.ghCalls.join(' | ')}`);
           assert.ok(ghIndex(run, /^release edit v\S+ .*--draft=false/) >= 0, `the draft should be published: ${run.ghCalls.join(' | ')}`);
+        });
+
+        it('BH-26: a re-run sets the notes of a draft with wrong notes from release-notes.md before publishing it', () => {
+          const run = simulateRelease({ tagged: true, release: 'draft-wrong-notes' });
+          assertPublishedWithVsix(run);
+          assert.equal(run.release?.notes, '- A fix.\n', `gh calls: ${run.ghCalls.join(' | ')}`);
+          const notesEdit = ghIndex(run, /^release edit v\S+ .*--notes-file\b/);
+          const publish = ghIndex(run, /^release edit v\S+ .*--draft=false/);
+          assert.ok(notesEdit >= 0 && notesEdit < publish, `no notes edit before the publish: ${run.ghCalls.join(' | ')}`);
         });
 
         it('BH-26: a re-run creates the GitHub Release when the tag exists but the release does not, instead of failing', () => {

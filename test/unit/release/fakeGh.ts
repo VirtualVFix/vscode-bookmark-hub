@@ -29,10 +29,15 @@ export interface FakeRelease {
 /** How `gh release upload` behaves: store the file, store half of it and succeed, or store half and fail. */
 export type UploadMode = 'ok' | 'truncate' | 'interrupt';
 
+/** How `gh release edit` treats a notes change (`--notes-file` or `--notes`): apply it, or fail and change nothing. */
+export type NotesEditMode = 'ok' | 'fail';
+
 /** Everything the fake keeps between calls. */
 export interface FakeGhState {
   release: FakeRelease | null;
   uploadMode: UploadMode;
+  /** How a notes edit behaves. Defaults to `ok`. */
+  notesEditMode?: NotesEditMode;
 }
 
 /** A fake gh installed in a folder. */
@@ -193,6 +198,15 @@ switch (command) {
   }
   case 'edit': {
     if (!found) fail('release not found');
+    // Every check comes before any change, so a failed edit leaves the release as it was.
+    let notes = text('--notes');
+    const notesFile = text('--notes-file');
+    if (notesFile !== undefined) {
+      if (!fs.existsSync(notesFile)) fail('no such file: ' + notesFile);
+      notes = fs.readFileSync(notesFile, 'utf8');
+    }
+    if (notes !== undefined && state.notesEditMode === 'fail') fail('HTTP 502: the notes of ' + tag + ' could not be updated');
+    if (notes !== undefined) found.notes = notes;
     if (flags.has('--draft')) found.isDraft = bool('--draft');
     if (text('--title') !== undefined) found.title = text('--title');
     save();

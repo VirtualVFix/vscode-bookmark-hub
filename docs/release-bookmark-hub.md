@@ -86,9 +86,10 @@ When all of that holds, the push is skipped. Anything else stops the run with a 
 Then `scripts/release-github.mjs github-release` finishes the GitHub Release, step by step:
 
 1. When there is no release, it creates a draft release with the notes and no files.
-2. It downloads the recorded asset from the release and compares its SHA-256 with the record.
-3. When the asset is missing, incomplete or not the recorded file, it uploads the `.vsix` again with `--clobber` and checks the download again. A second mismatch fails the job.
-4. Only then is a draft published, or an existing published release accepted. A published release whose `.vsix` was wrong gets the right one.
+2. When the release exists, it compares the release's notes with `release-notes.md`, ignoring one trailing newline. When they differ, it replaces them from the file. A failed replacement fails the job and leaves a draft unpublished.
+3. It downloads the recorded asset from the release and compares its SHA-256 with the record.
+4. When the asset is missing, incomplete or not the recorded file, it uploads the `.vsix` again with `--clobber` and checks the download again. A second mismatch fails the job.
+5. Only then is a draft published, or an existing published release accepted. A published release whose `.vsix` was wrong gets the right one.
 
 So a run that stopped between the upload and the publish leaves a draft that the next re-run completes, and a re-run of the whole workflow also gets to the publish job.
 

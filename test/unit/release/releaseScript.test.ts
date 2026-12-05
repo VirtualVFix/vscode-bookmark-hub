@@ -5,7 +5,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
-import { assetBytes, fakeAsset, installFakeGh, RELEASE_SCRIPT, sha256, type FakeAsset, type FakeGhState, type FakeRelease, type UploadMode } from './fakeGh';
+import { assetBytes, fakeAsset, installFakeGh, RELEASE_SCRIPT, sha256, type FakeAsset, type FakeGhState, type FakeRelease, type NotesEditMode, type UploadMode } from './fakeGh';
 
 const ROOT = path.resolve(__dirname, '../../../..');
 
@@ -418,10 +418,19 @@ describe('scripts/release-github.mjs', function () {
       vsixName?: string;
       /** release-asset.json, or null for none. */
       record?: unknown;
+      /** The contents of release-notes.md. Defaults to NOTES. */
+      notesFile?: string;
+      /** How the fake gh treats a notes edit. Defaults to applying it. */
+      notesEditMode?: NotesEditMode;
     }
 
     function release(isDraft: boolean, assets: FakeAsset[]): FakeRelease {
       return { tag: TAG, isDraft, title: VERSION, notes: NOTES, assets };
+    }
+
+    /** A release like `release()` whose notes are `notes` instead of NOTES. */
+    function releaseWithNotes(isDraft: boolean, assets: FakeAsset[], notes: string): FakeRelease {
+      return { ...release(isDraft, assets), notes };
     }
 
     function filesOf(dir: string): Map<string, Buffer> {
@@ -436,12 +445,16 @@ describe('scripts/release-github.mjs', function () {
         mkdirSync(tmp);
         const vsixName = scenario.vsixName ?? VSIX;
         writeFileSync(path.join(cwd, vsixName), scenario.localVsix ?? VSIX_BYTES);
-        writeFileSync(path.join(cwd, 'release-notes.md'), NOTES);
+        writeFileSync(path.join(cwd, 'release-notes.md'), scenario.notesFile ?? NOTES);
         const record = scenario.record === undefined ? { ...RECORD, name: vsixName } : scenario.record;
         if (record !== null) {
           writeJson(path.join(cwd, 'release-asset.json'), record);
         }
-        const gh = installFakeGh(root, { release: scenario.release ?? null, uploadMode: scenario.uploadMode ?? 'ok' });
+        const gh = installFakeGh(root, {
+          release: scenario.release ?? null,
+          uploadMode: scenario.uploadMode ?? 'ok',
+          notesEditMode: scenario.notesEditMode ?? 'ok',
+        });
         const filesBefore = filesOf(cwd);
         const env: Record<string, string> = {
           ...cleanEnvironment(),
@@ -486,6 +499,14 @@ describe('scripts/release-github.mjs', function () {
         }
       }
       return undefined;
+    }
+
+    /** Indexes of the `gh release edit` calls that change the notes, from a file or from text. */
+    function notesEdits(run: GithubRun): number[] {
+      return indexesOf(run, 'edit').filter((at) => {
+        const call = run.calls[at] ?? [];
+        return flagValue(call, '--notes-file', '-F') !== undefined || flagValue(call, '--notes', '-n') !== undefined;
+      });
     }
 
     /** The asset named like the .vsix in the final state. */
@@ -649,6 +670,106 @@ describe('scripts/release-github.mjs', function () {
 
       it('BH-26: github-release on a published release without the .vsix uploads it', () => {
         assertPublishedWithVsix(runGithubRelease({ release: release(false, []) }));
+      });
+    });
+
+    // An earlier attempt, or a person, left a release whose notes are not release-notes.md. The script reads the
+    // release body and sets the notes from the file when they differ in more than a trailing newline.
+    describe('BH-26: a re-run finds the wrong release notes', () => {
+      const OLD_NOTES = '- Notes from an earlier attempt.\n';
+
+      it('BH-26: github-release on a draft with wrong notes ends published with the notes from release-notes.md', () => {
+        const run = runGithubRelease({ release: releaseWithNotes(true, [fakeAsset(VSIX, VSIX_BYTES)], OLD_NOTES) });
+        assertPublishedWithVsix(run);
+        assert.equal(run.state.release?.notes, NOTES, `gh calls: ${JSON.stringify(run.calls)}`);
+      });
+
+      it('BH-26: github-release edits the notes of a draft with --notes-file release-notes.md before it publishes the draft', () => {
+        const run = runGithubRelease({ release: releaseWithNotes(true, [fakeAsset(VSIX, VSIX_BYTES)], OLD_NOTES) });
+        assertPassed(run);
+        const fromFile = notesEdits(run).filter((at) => path.basename(flagValue(run.calls[at] ?? [], '--notes-file', '-F') ?? '') === 'release-notes.md');
+        assert.ok(fromFile.length >= 1, `no gh release edit --notes-file release-notes.md: ${JSON.stringify(run.calls)}`);
+        const publish = publishes(run)[0];
+        assert.ok(publish !== undefined, `the draft was not published: ${JSON.stringify(run.calls)}`);
+        assert.ok(Math.min(...fromFile) < publish, `the notes were edited after the draft was published: ${JSON.stringify(run.calls)}`);
+      });
+
+      it('BH-26: github-release on a draft with empty notes ends published with the notes from release-notes.md', () => {
+        const run = runGithubRelease({ release: releaseWithNotes(true, [], '') });
+        assertPublishedWithVsix(run);
+        assert.equal(run.state.release?.notes, NOTES, `gh calls: ${JSON.stringify(run.calls)}`);
+      });
+
+      it('BH-26: github-release on a draft with wrong notes and a truncated .vsix fixes both and publishes it', () => {
+        const run = runGithubRelease({ release: releaseWithNotes(true, [fakeAsset(VSIX, TRUNCATED)], OLD_NOTES) });
+        assertPublishedWithVsix(run);
+        assert.equal(run.state.release?.notes, NOTES, `gh calls: ${JSON.stringify(run.calls)}`);
+      });
+
+      it('BH-26: github-release on a published release with wrong notes and the right .vsix fixes the notes without creating or uploading', () => {
+        const run = runGithubRelease({ release: releaseWithNotes(false, [fakeAsset(VSIX, VSIX_BYTES)], OLD_NOTES) });
+        assertPublishedWithVsix(run);
+        assert.equal(run.state.release?.notes, NOTES, `gh calls: ${JSON.stringify(run.calls)}`);
+        for (const command of ['create', 'upload']) {
+          assert.deepEqual(indexesOf(run, command), [], `gh release ${command} was called: ${JSON.stringify(run.calls)}`);
+        }
+      });
+
+      it('BH-26: github-release fixes notes that differ from release-notes.md in one unicode character', () => {
+        const run = runGithubRelease({ release: releaseWithNotes(false, [fakeAsset(VSIX, VSIX_BYTES)], NOTES.replace('✓', '✗')) });
+        assertPassed(run);
+        assert.equal(run.state.release?.notes, NOTES, `gh calls: ${JSON.stringify(run.calls)}`);
+      });
+
+      it('BH-26: github-release on a draft with the right notes publishes it without editing the notes', () => {
+        const run = runGithubRelease({ release: release(true, [fakeAsset(VSIX, VSIX_BYTES)]) });
+        assertPublishedWithVsix(run);
+        assert.deepEqual(notesEdits(run), [], `the notes were edited: ${JSON.stringify(run.calls)}`);
+      });
+
+      it('BH-26: github-release on a published release with the right notes does not edit the notes', () => {
+        const run = runGithubRelease({ release: release(false, [fakeAsset(VSIX, VSIX_BYTES)]) });
+        assertPublishedWithVsix(run);
+        assert.deepEqual(notesEdits(run), [], `the notes were edited: ${JSON.stringify(run.calls)}`);
+      });
+
+      it('BH-26: github-release takes notes that lack the trailing newline of release-notes.md as right', () => {
+        const run = runGithubRelease({ release: releaseWithNotes(true, [fakeAsset(VSIX, VSIX_BYTES)], NOTES.replace(/\n$/, '')) });
+        assertPublishedWithVsix(run);
+        assert.deepEqual(notesEdits(run), [], `the notes were edited: ${JSON.stringify(run.calls)}`);
+      });
+
+      it('BH-26: github-release takes notes with a trailing newline that release-notes.md lacks as right', () => {
+        const run = runGithubRelease({ release: release(false, [fakeAsset(VSIX, VSIX_BYTES)]), notesFile: NOTES.replace(/\n$/, '') });
+        assertPublishedWithVsix(run);
+        assert.deepEqual(notesEdits(run), [], `the notes were edited: ${JSON.stringify(run.calls)}`);
+      });
+
+      it('BH-26: github-release does not edit the notes of a release it has just created', () => {
+        const run = runGithubRelease();
+        assertPublishedWithVsix(run);
+        assert.deepEqual(notesEdits(run), [], `the notes were edited: ${JSON.stringify(run.calls)}`);
+      });
+
+      it('BH-26: github-release fails and leaves a draft unpublished when the notes edit fails', () => {
+        const run = runGithubRelease({ release: releaseWithNotes(true, [fakeAsset(VSIX, VSIX_BYTES)], OLD_NOTES), notesEditMode: 'fail' });
+        assertFailed(run);
+        assert.deepEqual(publishes(run), [], `the draft was published: ${JSON.stringify(run.calls)}`);
+        assert.equal(run.state.release?.isDraft, true, 'the release is no longer a draft');
+      });
+
+      it('BH-26: github-release fails when the notes edit of a published release fails', () => {
+        const run = runGithubRelease({ release: releaseWithNotes(false, [fakeAsset(VSIX, VSIX_BYTES)], OLD_NOTES), notesEditMode: 'fail' });
+        assertFailed(run);
+        assert.equal(run.state.release?.notes, OLD_NOTES, 'the notes changed although the edit failed');
+      });
+
+      it('BH-26: github-release leaves wrong notes alone when the local .vsix differs from the record', () => {
+        const before = releaseWithNotes(true, [], OLD_NOTES);
+        const run = runGithubRelease({ release: before, localVsix: OTHER_BYTES });
+        assertFailed(run, VSIX);
+        assert.deepEqual(notesEdits(run), [], `the notes were edited: ${JSON.stringify(run.calls)}`);
+        assert.deepEqual(run.state.release, before, 'the release changed');
       });
     });
 
