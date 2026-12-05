@@ -1,18 +1,8 @@
-.vscode/**
-.vscode-test/**
-.vscode-test.mjs
-.work/**
-src/**
-test/**
-out/**
-node_modules/**
-esbuild.js
-eslint.config.mjs
-tsconfig.json
-**/*.map
-**/*.ts
-.gitignore
-images/icon.svg
-docs/**
-.github/**
-scripts/**
+# An allowlist: everything is left out, then only the files below ship. vsce always adds package.json and README.md.
+**
+!dist/extension.js
+!package.json
+!README.md
+!CHANGELOG.md
+!LICENSE
+!images/icon.png
