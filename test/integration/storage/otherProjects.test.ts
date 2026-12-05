@@ -9,9 +9,9 @@ import {
   cleanupStorage,
   folderStorageFile,
   idsOnDisk,
+  nextChange,
   plain,
   readStorageFile,
-  recordChanges,
   setSetting,
   storageEnv,
   storageFileText,
@@ -22,6 +22,7 @@ import {
   waitFor,
   writeOutside,
   type StorageEnv,
+  untilQuiet,
   untilWatched,
 } from './helpers';
 
@@ -63,7 +64,9 @@ function zetaKey(others: OtherProjects, stored: StoredBookmark): BookmarkKey {
 describe('storage: other projects', () => {
   afterEach(cleanupStorage);
 
-  it('announces the first other project without a Refresh', async () => {
+  it('announces the first other project without a Refresh', async function () {
+    // The setup alone can take several seconds on a slow runner; the wait for the change has no limit of its own.
+    this.timeout(30000);
     const env = await storageEnv();
     const folder = tempDir('first-other');
     await useFolderMode(env, folder, undefined);
@@ -72,12 +75,15 @@ describe('storage: other projects', () => {
     assert.equal(await env.store.hasOtherProjects(), false);
     // The folder watcher is live once it reports alpha's own file; the changes that brings are not counted.
     await untilWatched(env.store, folderStorageFile(folder, env.alpha.root));
-    await env.hooks.settled();
-    const changes = recordChanges(env.store);
+    // The canary's reload is a change without paths, so the side bar asks `hasOtherProjects()` on its next refresh. Run late,
+    // after zeta's file is written, that call records zeta as already announced and the watcher event then fires nothing.
+    // Waiting for the side bar too closes that gap.
+    await untilQuiet(env);
+    const announced = nextChange(env.store, (change) => change.paths === undefined);
     const roots = tempDir('first-other-roots');
     const zeta: ProjectInfo = { name: 'zeta', root: join(roots, 'zeta') };
     writeOutside(folderStorageFile(folder, zeta.root), storageFileText(zeta, [storedBookmark('dddd0001', join(zeta.root, 'a.ts'), 1)]));
-    await waitFor(() => changes.some((change) => change.paths === undefined), 5000, 'a change without paths after the first other project appeared');
+    await announced;
     assert.equal(await env.store.hasOtherProjects(), true);
   });
 

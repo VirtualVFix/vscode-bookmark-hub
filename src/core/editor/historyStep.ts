@@ -3,7 +3,7 @@
 import type { LineRange } from './nearest';
 import type { Span } from './ranges';
 import type { RemovedHistory } from './removedHistory';
-import { textStateOf } from './textState';
+import { exceedsPathLimits } from './undoPath';
 
 /** How an event came about, as far as the history cares. */
 export type EditKind = 'edit' | 'undo' | 'redo';
@@ -29,33 +29,46 @@ export interface HistoryEvent<T> {
 }
 
 /**
- * Settles `history` after `event` and returns the entries it brings back, with the line each lands on. An undo or a redo
- * brings back only the entries recorded for the text it lands on, so it has to revert the very edit that removed them.
- * Entries are recorded with the text before the event, and hashing it only happens when something was removed.
+ * Settles `history` after `event` and returns the entries it brings back, with the line each lands on. The history's
+ * undo path follows the document through the event: an undo or redo brings back only the entries removed from the node
+ * it lands on, so it has to revert the very event that removed them, however the text came about. Nothing is hashed
+ * while no entry waits and the event removes none. A document too large for the path keeps no entries.
  */
 export function settleHistory<T extends { id: string; line: number; lineText: string }>(
   history: RemovedHistory<T>,
   event: HistoryEvent<T>,
 ): { item: T; line: number }[] {
+  if (exceedsPathLimits(event.before) || exceedsPathLimits(event.after)) {
+    history.clear();
+    return [];
+  }
   if (event.rewrite) {
     // The new text has no lines to carry the entries to: they keep the lines of the old text, and an undo of the rewrite finds them there.
     history.freeze();
   } else {
     history.shift(event.spans);
   }
+  const step = history.size > 0 || event.removed.length > 0 ? history.path.step(event.kind, event.before, event.after) : undefined;
   let restored: { item: T; line: number }[] = [];
-  if (event.kind !== 'edit') {
+  if (event.kind !== 'edit' && step?.landed !== undefined) {
     restored = event.rewrite
-      ? history.takeNear(event.after, event.occupied)
-      : history.takeMatches(event.after, event.changedLines, event.occupied);
+      ? history.takeNear(event.after, event.occupied, step.landed)
+      : history.takeMatches(event.after, event.changedLines, event.occupied, step.landed);
   }
-  if (event.removed.length > 0) {
-    const stateBefore = textStateOf(event.before);
+  if (step !== undefined && event.removed.length > 0) {
     if (event.rewrite) {
-      history.recordLoose(event.removed, stateBefore);
+      history.recordLoose(event.removed, step.origin);
     } else {
-      history.record(event.removed, event.spans, stateBefore);
+      history.record(event.removed, event.spans, step.origin);
     }
+  }
+  // Entries whose node an edit dropped or the cap pushed off can't come back. After a restart the older ones can't either,
+  // but they stay until the next event, so an undo that jumps over a removal doesn't change what the history holds.
+  if (step !== undefined && !step.restarted) {
+    history.retain((mark) => history.path.isLive(mark));
+  }
+  if (history.size === 0) {
+    history.path.clear();
   }
   return restored;
 }

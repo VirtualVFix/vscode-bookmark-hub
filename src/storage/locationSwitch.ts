@@ -5,7 +5,7 @@ import { errorMessage } from '../core/storage/messages';
 import type { Bookmark, StorageMode } from '../model';
 import { nextVersion, type ProjectState } from './projectState';
 import type { PendingMove } from './moves';
-import { noop, storageFilePath, type StoreCore } from './storeCore';
+import { storageFilePath, type StoreCore } from './storeCore';
 import type { MoveAnswer } from './ui';
 
 /** One open project on its way to the new location: its new state, written, and what the old state held when the copy began. */
@@ -142,7 +142,8 @@ async function writeDestinations(
 
 /**
  * The project's state for the new location. Move and Keep Both write the bookmarks there, merged with what's there; Escape reads what's there.
- * A file at the new location that can't be read counts as a failed write: it is left alone and the move stops.
+ * A file at the new location that can't be read counts as a failed write: it is left alone and the move stops. So does a file of a newer
+ * version that doesn't already hold the bookmarks: nothing is written to it, so it can't take them.
  */
 async function writeDestination(core: StoreCore, old: ProjectState, mode: StorageMode, folder: string, answer: MoveAnswer): Promise<Destination> {
   const state = core.newState(old.info, true, mode, folder);
@@ -161,8 +162,27 @@ async function writeDestination(core: StoreCore, old: ProjectState, mode: Storag
     if (merged.needsSave) {
       state.replaceAll(await state.file.save(merged.bookmarks));
     }
+    if (state.file.writable) {
+      return;
+    }
+    // The old project's own file under another name is no new location: nothing moves, so the edit the file refused (or any pending edit)
+    // stays pending in the new state, which keeps trying that file, and the warning the refused save gave is not repeated.
+    if (await sameStorageFile(core.fs, old.file.path, state.file.path)) {
+      state.dirty = old.dirty || old.blockedWarned;
+      state.blockedWarned = old.blockedWarned;
+      return;
+    }
+    // A newer file isn't written. It counts as done only when it already holds every bookmark that is coming.
+    if (!holdsAll(state.file.synced, snapshot)) {
+      throw new Error(`${state.file.path} was written by a newer version and does not hold the bookmarks of ${old.info.name}, so they were not moved to it.`);
+    }
   });
   return { old, state, snapshot, version };
+}
+
+/** Whether `held` has every bookmark of `wanted` with the same id, path and line. A different bookmark with the same id doesn't count. */
+function holdsAll(held: readonly Bookmark[], wanted: readonly Bookmark[]): boolean {
+  return wanted.every((bookmark) => held.some((other) => other.id === bookmark.id && other.path === bookmark.path && other.line === bookmark.line));
 }
 
 /**
@@ -205,7 +225,8 @@ async function deleteSources(core: StoreCore, destinations: readonly Destination
         if (old.file.held.length > 0) {
           await releaseHeldIfDurable(core, old, state);
         }
-        await core.enqueue(old, () => (old.file.held.length > 0 ? old.file.save([]).then(noop) : old.file.deleteFile()));
+        // The file is read again first: one that changed or turned newer since the last read stays as it is.
+        await core.enqueue(old, () => old.file.removeAfterMove());
       }
     }),
   );

@@ -49,18 +49,11 @@ function finish(core: StoreCore, move: PendingMove): void {
 
 /**
  * Looks at the moves into `target` after one of its saves worked. A move ends when the target's file holds the bookmark, or when the
- * user removed it from the target meanwhile. A target that turned out to be of a newer version can't take it: the bookmark goes back
- * into the source, with its new path, and the user gets one warning.
+ * user removed it from the target meanwhile. A save that worked left a file this build wrote, so a target of a newer version never gets
+ * here: its refused save goes through `revertMovesInto`.
  */
 export function settleMoves(core: StoreCore, target: ProjectState): void {
   const mine = core.moves.filter((move) => move.target === target);
-  if (mine.length === 0) {
-    return;
-  }
-  if (!target.file.writable) {
-    revertMoves(core, target, mine);
-    return;
-  }
   const inFile = new Set(target.file.synced.map((bookmark) => bookmark.id));
   for (const move of mine) {
     if (inFile.has(move.targetId) || !target.has(move.targetId)) {
@@ -69,11 +62,18 @@ export function settleMoves(core: StoreCore, target: ProjectState): void {
   }
 }
 
-/** Puts the bookmarks of `moves` back into their sources and takes them out of `target`. */
-function revertMoves(core: StoreCore, target: ProjectState, moves: readonly PendingMove[]): void {
+/**
+ * `target`'s file turned out to be of a newer version: the bookmarks that moved into it go back into their sources, with one warning.
+ * Returns whether there were any, so the caller knows the warning was given.
+ */
+export function revertMovesInto(core: StoreCore, target: ProjectState): boolean {
+  const mine = core.moves.filter((move) => move.target === target);
+  if (mine.length === 0) {
+    return false;
+  }
   const roots = new Set<string>([target.root]);
   const paths = new Set<string>();
-  for (const move of moves) {
+  for (const move of mine) {
     target.delete(move.targetId);
     if (!move.source.retired) {
       move.source.set(move.bookmark);
@@ -84,6 +84,7 @@ function revertMoves(core: StoreCore, target: ProjectState, moves: readonly Pend
   }
   core.options.ui.warn(newerVersionWarning(target.info.name));
   core.emitter.fire({ projectRoots: [...roots], paths: [...paths] });
+  return true;
 }
 
 /**

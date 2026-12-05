@@ -313,6 +313,45 @@ describe('editor: following edits', () => {
     assert.deepEqual(linesOf(env.store, FILES.lines), [3]);
   });
 
+  it('BH-11 residual: undo of an edit to a retyped line does not bring back the bookmark of the deleted line', async () => {
+    await setSetting('keepOnLineDelete', false);
+    const document = (await openFixture(FILES.lines)).document;
+    const original = document.getText();
+    const [bookmark] = await addBookmarks(env.store, FILES.lines, [{ line: 5, label: 'fig', color: 'purple' }]);
+    assert.ok(bookmark);
+
+    await pressKey(document, 'editor.action.deleteLines', { cursors: [[5, 0]] });
+    await eventually(() => assert.equal(env.store.get(bookmark), undefined));
+    assert.equal(document.lineAt(5).text, '06 grape vine');
+    // Retype the line, then change it: each edit is its own undo step, with undo stops on both sides.
+    const retyping = await focusEditor(document);
+    assert.ok(await retyping.edit((builder) => builder.insert(new Position(5, 0), '05 fig leaf\n'), { undoStopBefore: true, undoStopAfter: true }));
+    assert.equal(document.getText(), original);
+    const changing = await focusEditor(document);
+    assert.ok(await changing.edit((builder) => builder.insert(new Position(5, 11), '!'), { undoStopBefore: true, undoStopAfter: true }));
+    assert.equal(document.lineAt(5).text, '05 fig leaf!');
+
+    // Undo only the change: the text is the one before the deletion again, but the deletion is still in effect.
+    await pressKey(document, 'undo');
+    assert.equal(document.getText(), original);
+    await sleep(300);
+    assert.equal(env.store.get(bookmark), undefined, 'the bookmark did not come back on the retyped line');
+    assert.equal(env.hooks.removedHistorySize(fixturePath(FILES.lines)), 1);
+
+    // Undoing the retype and then the deletion brings it back on its line, with its id.
+    await pressKey(document, 'undo');
+    assert.equal(document.lineAt(5).text, '06 grape vine');
+    await pressKey(document, 'undo');
+    assert.equal(document.getText(), original);
+    await eventually(() => assert.equal(current(env.store, bookmark).line, 5));
+    const back = current(env.store, bookmark);
+    assert.equal(back.id, bookmark.id);
+    assert.equal(back.label, 'fig');
+    assert.equal(back.color, 'purple');
+    assert.equal(back.created, bookmark.created);
+    assert.deepEqual(linesOf(env.store, FILES.lines), [5]);
+  });
+
   it('BH-14: redo of an inserted line brings back the bookmark its undo removed, with id, label, color and creation time', async () => {
     await setSetting('keepOnLineDelete', false);
     const document = (await openFixture(FILES.lines)).document;

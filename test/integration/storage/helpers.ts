@@ -180,6 +180,39 @@ export function recordChanges(store: BookmarkStore): BookmarkStoreChange[] {
 }
 
 /**
+ * Resolves with the first store change from now on that `matches` accepts. It sets no time limit of its own, so the test's
+ * mocha timeout bounds it. The listener goes at `cleanupStorage`, also when the change never came.
+ */
+export function nextChange(store: BookmarkStore, matches: (change: BookmarkStoreChange) => boolean): Promise<BookmarkStoreChange> {
+  return new Promise((resolve) => {
+    let done = false;
+    listeners.push(
+      store.onDidChange((change) => {
+        if (!done && matches(change)) {
+          done = true;
+          resolve(change);
+        }
+      }),
+    );
+  });
+}
+
+/**
+ * Waits until neither storage nor the side bar has work pending. Storage's `settled()` alone isn't enough when a test counts
+ * changes: a change without paths makes the side bar refresh up to 100 ms later and ask `hasOtherProjects()`, which updates
+ * what the store last announced. Without the side bar in this window (another fixture), only storage is waited for.
+ */
+export async function untilQuiet(env: StorageEnv): Promise<void> {
+  await env.hooks.settled();
+  const sideBar = env.api.test?.sideBar;
+  if (typeof sideBar === 'object' && sideBar !== null && 'settled' in sideBar && typeof sideBar.settled === 'function') {
+    await (sideBar.settled as () => Promise<void>)();
+  }
+  // A side bar refresh reads the folder through the store: let anything it started finish too.
+  await env.hooks.settled();
+}
+
+/**
  * Adds one bookmark and returns it. Without a `lineText` it takes the line's trimmed text from disk, as the editor would:
  * a bookmark whose text doesn't match its line is moved when the file is open and the store changes without paths, and
  * an earlier test may have left the file open. Pass `lineText: ''` for a bookmark that needs the empty text on purpose.

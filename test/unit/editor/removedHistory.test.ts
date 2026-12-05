@@ -2,7 +2,6 @@
 import * as assert from 'node:assert/strict';
 import { applyChanges, type LineChange, type TrackedBookmark } from '../../../src/core/editor/lineMap';
 import { RemovedHistory } from '../../../src/core/editor/removedHistory';
-import { textStateOf } from '../../../src/core/editor/textState';
 
 interface Entry {
   id: string;
@@ -471,79 +470,81 @@ describe('undo and redo of an edit that removed a bookmark', () => {
   });
 });
 
-describe('RemovedHistory: the text state before the removing edit', () => {
+describe('RemovedHistory: the undo path mark of the removing edit', () => {
   const BEFORE = ['a', '}', 'b', '}', 'c'];
   // The upper brace was deleted, then the lower one edited and that edit undone: same text near the entry, other document.
   const ELSEWHERE = ['a', 'b', '}', 'c'];
+  // Marks of two undo path nodes: the one the removal started from (text `BEFORE`), and another an undo lands on (text `ELSEWHERE`).
+  const BEFORE_MARK = '1/undo';
+  const ELSEWHERE_MARK = '2/undo';
 
-  it('BH-11: takeMatches takes an entry when the lines have the state recorded with it', () => {
+  it('BH-11: takeMatches takes an entry when the landing has the mark recorded with it', () => {
     const history = new RemovedHistory<Entry>();
-    history.record([entry('up', 1, '}')], [], textStateOf(BEFORE));
-    assert.deepEqual(ids(history.takeMatches(BEFORE, [[1, 1]], new Set())), [['up', 1]]);
+    history.record([entry('up', 1, '}')], [], BEFORE_MARK);
+    assert.deepEqual(ids(history.takeMatches(BEFORE, [[1, 1]], new Set(), BEFORE_MARK)), [['up', 1]]);
     assert.equal(history.size, 0);
   });
 
-  it('BH-11: takeMatches leaves an entry whose recorded state differs from the lines, though its text is in range', () => {
+  it('BH-11: takeMatches leaves an entry whose recorded mark differs from the landing, though its text is in range', () => {
     const history = new RemovedHistory<Entry>();
-    history.record([entry('up', 1, '}')], [], textStateOf(BEFORE));
-    assert.deepEqual(history.takeMatches(ELSEWHERE, [[2, 2]], new Set()), []);
+    history.record([entry('up', 1, '}')], [], BEFORE_MARK);
+    assert.deepEqual(history.takeMatches(ELSEWHERE, [[2, 2]], new Set(), ELSEWHERE_MARK), []);
     assert.equal(history.size, 1);
   });
 
-  it('BH-11: an entry left for another state still comes back when the lines reach its state', () => {
+  it('BH-11: an entry left for another landing still comes back when a landing has its mark', () => {
     const history = new RemovedHistory<Entry>();
-    history.record([entry('up', 1, '}')], [], textStateOf(BEFORE));
-    history.takeMatches(ELSEWHERE, [[2, 2]], new Set());
-    assert.deepEqual(ids(history.takeMatches(BEFORE, [[1, 1]], new Set())), [['up', 1]]);
+    history.record([entry('up', 1, '}')], [], BEFORE_MARK);
+    history.takeMatches(ELSEWHERE, [[2, 2]], new Set(), ELSEWHERE_MARK);
+    assert.deepEqual(ids(history.takeMatches(BEFORE, [[1, 1]], new Set(), BEFORE_MARK)), [['up', 1]]);
   });
 
-  it('BH-11: takeNear leaves an entry whose recorded state differs from the lines', () => {
+  it('BH-11: takeNear leaves an entry whose recorded mark differs from the landing', () => {
     const history = new RemovedHistory<Entry>();
-    history.record([entry('up', 1, '}')], [], textStateOf(BEFORE));
-    assert.deepEqual(history.takeNear(ELSEWHERE, new Set()), []);
+    history.record([entry('up', 1, '}')], [], BEFORE_MARK);
+    assert.deepEqual(history.takeNear(ELSEWHERE, new Set(), ELSEWHERE_MARK), []);
     assert.equal(history.size, 1);
   });
 
-  it('BH-11: takeNear takes an entry when the lines have its state', () => {
+  it('BH-11: takeNear takes an entry when the landing has its mark', () => {
     const history = new RemovedHistory<Entry>();
-    history.record([entry('up', 1, '}')], [], textStateOf(BEFORE));
-    assert.deepEqual(ids(history.takeNear(BEFORE, new Set())), [['up', 1]]);
+    history.record([entry('up', 1, '}')], [], BEFORE_MARK);
+    assert.deepEqual(ids(history.takeNear(BEFORE, new Set(), BEFORE_MARK)), [['up', 1]]);
   });
 
-  it('BH-11: a loose entry is left when the lines have another state', () => {
+  it('BH-11: a loose entry is left when the landing has another mark', () => {
     const history = new RemovedHistory<Entry>();
-    history.recordLoose([entry('up', 1, '}')], textStateOf(BEFORE));
-    assert.deepEqual(history.takeNear(ELSEWHERE, new Set()), []);
-    assert.deepEqual(history.takeMatches(ELSEWHERE, [[0, 3]], new Set()), []);
+    history.recordLoose([entry('up', 1, '}')], BEFORE_MARK);
+    assert.deepEqual(history.takeNear(ELSEWHERE, new Set(), ELSEWHERE_MARK), []);
+    assert.deepEqual(history.takeMatches(ELSEWHERE, [[0, 3]], new Set(), ELSEWHERE_MARK), []);
     assert.equal(history.size, 1);
   });
 
-  it('BH-11: a loose entry comes back when the lines have its state', () => {
+  it('BH-11: a loose entry comes back when the landing has its mark', () => {
     const history = new RemovedHistory<Entry>();
-    history.recordLoose([entry('up', 1, '}')], textStateOf(BEFORE));
-    assert.deepEqual(ids(history.takeNear(BEFORE, new Set())), [['up', 1]]);
+    history.recordLoose([entry('up', 1, '}')], BEFORE_MARK);
+    assert.deepEqual(ids(history.takeNear(BEFORE, new Set(), BEFORE_MARK)), [['up', 1]]);
   });
 
-  it('BH-11: of two entries with the same text, only the one recorded for these lines comes back, though the other is newer', () => {
+  it('BH-11: of two entries with the same text, only the one recorded for this landing comes back, though the other is newer', () => {
     const history = new RemovedHistory<Entry>();
-    const linesOfOld = ['x', 'r'];
-    history.record([entry('old', 0, 'x')], [], textStateOf(linesOfOld));
-    history.record([entry('new', 0, 'x')], [], textStateOf(['x', 'q']));
-    assert.deepEqual(ids(history.takeMatches(linesOfOld, [[0, 1]], new Set())), [['old', 0]]);
+    history.record([entry('old', 0, 'x')], [], '1/undo');
+    history.record([entry('new', 0, 'x')], [], '2/undo');
+    assert.deepEqual(ids(history.takeMatches(['x', 'r'], [[0, 1]], new Set(), '1/undo')), [['old', 0]]);
     assert.equal(history.size, 1);
   });
 
-  it('keeps today\'s match by place and text for an entry recorded without a state', () => {
+  it('keeps today\'s match by place and text for an entry recorded without a mark', () => {
     const history = new RemovedHistory<Entry>();
     history.record([entry('up', 1, '}')]);
-    assert.deepEqual(ids(history.takeMatches(ELSEWHERE, [[2, 2]], new Set())), [['up', 2]]);
+    assert.deepEqual(ids(history.takeMatches(ELSEWHERE, [[2, 2]], new Set(), ELSEWHERE_MARK)), [['up', 2]]);
   });
 
-  it('BH-11: an entry shifted by a later edit is still left when the lines have another state', () => {
+  it('BH-11: an entry shifted by a later edit is still left when the landing has another mark', () => {
     const history = new RemovedHistory<Entry>();
-    history.record([entry('up', 1, '}')], [], textStateOf(BEFORE));
+    history.record([entry('up', 1, '}')], [], BEFORE_MARK);
     history.shift([{ first: 0, last: 0, count: 2 }]);
-    assert.deepEqual(history.takeMatches(['new', ...ELSEWHERE], [[3, 3]], new Set()), []);
+    assert.deepEqual(history.takeMatches(['new', ...ELSEWHERE], [[3, 3]], new Set(), ELSEWHERE_MARK), []);
     assert.equal(history.size, 1);
   });
 });

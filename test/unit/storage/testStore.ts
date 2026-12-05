@@ -1,6 +1,7 @@
 // A `StoreCore` for the storage unit tests: no watchers, a recording emitter and ui, and settings and trust a test can change.
 // Call `disposeTestStores` in an `afterEach` of every suite that makes stores, so no write timer outlives its test.
 import type { BookmarkStoreChange } from '../../../src/contracts';
+import { RelocateJournalBook, type RelocateJournal } from '../../../src/core/storage/relocateJournal';
 import { DEFAULT_SETTINGS, type Bookmark, type ProjectInfo, type StorageMode } from '../../../src/model';
 import type { ProjectState } from '../../../src/storage/projectState';
 import { StoreCore, type ChangeEmitter } from '../../../src/storage/storeCore';
@@ -11,6 +12,32 @@ import { FakeFileSystem, RecordingLog } from './fakeFileSystem';
 export const TEST_DEFAULT_FOLDER = '/global/projects';
 /** `home` of every test store, for `~` in `storage.folder`. */
 export const TEST_HOME = '/home/tester';
+
+const journals = new WeakMap<FakeFileSystem, RelocateJournal>();
+
+/**
+ * The relocation journal of a fake disk, made on first use. Every store on the disk shares it and `dispose` leaves it alone, so a
+ * restarted store finds what the one before it wrote, the way `globalState` outlives a window.
+ */
+export function journalOf(fs: FakeFileSystem): RelocateJournal {
+  let journal = journals.get(fs);
+  if (journal === undefined) {
+    let stored: unknown;
+    journal = new RelocateJournalBook({
+      read: () => stored,
+      write: (value) => {
+        stored = value;
+      },
+    });
+    journals.set(fs, journal);
+  }
+  return journal;
+}
+
+/** Makes `journal` the relocation journal of every store made on `fs` from now on, in place of the one `journalOf` would make. For a journal that fails. */
+export function useJournal(fs: FakeFileSystem, journal: RelocateJournal): void {
+  journals.set(fs, journal);
+}
 
 /** A `StorageUi` that records what it shows and answers each question with what the test set. */
 export class RecordingUi implements StorageUi {
@@ -105,6 +132,7 @@ export class TestStore extends StoreCore {
         home: TEST_HOME,
         settings: () => ({ ...DEFAULT_SETTINGS, ...parts.settings }),
         isTrusted: () => parts.trust.trusted,
+        relocateJournal: journalOf(parts.fs),
       },
       parts.projects,
       parts.emitter,
