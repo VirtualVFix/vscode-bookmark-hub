@@ -1,6 +1,6 @@
 // Keeps package.json, src/constants.ts and the settings types in step.
 import * as assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { COMMANDS, CONTEXT_KEYS, THEME_COLORS, TREE_ITEM_CONTEXT, VIEW_CONTAINER_ID, VIEW_ID } from '../../src/constants';
 import { parseSettings, SETTING_KEYS } from '../../src/core/settings';
@@ -18,7 +18,7 @@ interface Manifest {
     commands: { command: string; title: string; category?: string }[];
     menus: Record<string, MenuItem[]>;
     submenus: { id: string }[];
-    viewsContainers: { activitybar: { id: string }[] };
+    viewsContainers: { activitybar: { id: string; icon?: string }[] };
     views: Record<string, { id: string }[]>;
     colors: { id: string }[];
     viewsWelcome: { when?: string }[];
@@ -26,7 +26,9 @@ interface Manifest {
   };
 }
 
-const manifest = JSON.parse(readFileSync(join(__dirname, '../../../package.json'), 'utf8')) as Manifest;
+/** The repository root, from `out/test/unit`. */
+const REPO_ROOT = join(__dirname, '../../..');
+const manifest = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as Manifest;
 const contributes = manifest.contributes;
 const contributed = contributes.commands.map((entry) => entry.command);
 
@@ -154,6 +156,44 @@ describe('package.json', () => {
         assert.equal(settings[field], value, `${key}: ${String(value)}`);
       }
     }
+  });
+});
+
+// A codicon in the activity bar is drawn from a 16-unit grid and looks smaller than the other icons there, so the
+// view container uses an SVG file drawn on the full 24 x 24 box.
+describe('package.json: activity bar icon', () => {
+  const ACTIVITY_BAR_ICON = 'images/activitybar.svg';
+
+  /** The `icon` of the one activity bar view container. */
+  function containerIcon(): string | undefined {
+    return contributes.viewsContainers.activitybar[0]?.icon;
+  }
+
+  it('gives the view container the icon file images/activitybar.svg, not a codicon', () => {
+    assert.equal(containerIcon(), ACTIVITY_BAR_ICON);
+  });
+
+  it('points the view container icon to a file in the repo', () => {
+    const icon = containerIcon() ?? '';
+    assert.ok(existsSync(join(REPO_ROOT, icon)) && statSync(join(REPO_ROOT, icon)).isFile(), `no file ${icon} in the repo`);
+  });
+
+  it('ships the view container icon: .vscodeignore names it with a ! line', () => {
+    const icon = containerIcon() ?? '';
+    const allowed = readFileSync(join(REPO_ROOT, '.vscodeignore'), 'utf8')
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => line.startsWith('!'))
+      .map((line) => line.slice(1));
+    assert.ok(allowed.includes(icon), `.vscodeignore has no !${icon} line: ${allowed.join(', ')}`);
+  });
+
+  it('draws the activity bar icon on a 24 x 24 viewBox', () => {
+    const file = join(REPO_ROOT, ACTIVITY_BAR_ICON);
+    assert.ok(existsSync(file), `no file ${ACTIVITY_BAR_ICON}`);
+    const root = /<svg\b[^>]*>/.exec(readFileSync(file, 'utf8'))?.[0] ?? '';
+    const viewBox = /\bviewBox\s*=\s*["']([^"']*)["']/.exec(root)?.[1] ?? '';
+    assert.deepEqual(viewBox.trim().split(/[\s,]+/).map(Number), [0, 0, 24, 24], `viewBox "${viewBox}"`);
   });
 });
 
