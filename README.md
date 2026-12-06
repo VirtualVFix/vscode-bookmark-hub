@@ -12,6 +12,12 @@ Bookmark Hub marks lines in your files and jumps between them. A bookmark keeps 
 - [Theme color IDs](https://code.visualstudio.com/api/references/theme-color)
 - [Bookmark Hub repository](https://github.com/VirtualVFix/vscode-bookmark-hub)
 
+## More extensions
+| Extension | What it does |
+|-----------|--------------|
+| [Task Bar](https://github.com/VirtualVFix/vscode-task-bar) | Your tasks.json tasks in the status bar, with buttons for the ones you pin |
+| [History Keeper](https://github.com/VirtualVFix/vscode-history-keeper) | Keeps a local version of each file on every save, with a History view to compare and restore |
+
 ## Contents
 - [Install](#install)
 - [What it does](#what-it-does)
@@ -61,7 +67,6 @@ Bookmark Hub marks lines in your files and jumps between them. A bookmark keeps 
   - [Menus](#menus)
 - [Output channel](#output-channel)
 - [For AI agents](#for-ai-agents)
-- [More extensions](#more-extensions)
 - [Limits](#limits)
 
 ## Install
@@ -890,12 +895,6 @@ https://github.com/VirtualVFix/vscode-bookmark-hub/blob/main/docs/agents-bookmar
 ```
 
 Agents that can't fetch web pages need the text itself: copy the guide's Scenarios, Rules and Checklist sections into the same file instead.
-
-## More extensions
-| Extension | What it does |
-|-----------|--------------|
-| [Task Bar](https://github.com/VirtualVFix/vscode-task-bar) | Your tasks.json tasks in the status bar, with buttons for the ones you pin |
-| [History Keeper](https://github.com/VirtualVFix/vscode-history-keeper) | Keeps a local version of each file on every save, with a History view to compare and restore |
 
 ## Limits
 - Bookmarks work only in files saved on disk (`file:` documents). Untitled files, the Search Editor, output and `git:` documents get a message. Bookmarks follow edits only while the file is open in VS Code.
