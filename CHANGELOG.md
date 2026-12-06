@@ -9,7 +9,7 @@ All notable changes to Bookmark Hub are listed here, newest first.
 ## Links
 - [Bookmark Hub repository](https://github.com/VirtualVFix/vscode-bookmark-hub)
 
-## Unreleased
+## 0.2.1
 - Changed the activity bar icon: it is drawn to fill its space, like other icons.
 
 ## 0.2.0
