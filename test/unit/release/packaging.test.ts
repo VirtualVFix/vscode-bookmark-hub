@@ -413,7 +413,7 @@ describe('Advisories: no locked dev tool inside a known advisory range', () => {
 // untracked local files, release leftovers and new top-level files out of the .vsix.
 describe('The .vsix file list', () => {
   /** What the .vsix holds today. vsce always adds package.json and README.md. */
-  const SHIPPED = ['CHANGELOG.md', 'LICENSE', 'README.md', 'dist/extension.js', 'images/icon.png', 'package.json'];
+  const SHIPPED = ['CHANGELOG.md', 'LICENSE', 'README.md', 'dist/extension.js', 'images/activitybar.svg', 'images/icon.png', 'package.json'];
 
   /** The files the locked vsce would put in the .vsix when run in `dir`. `vsce ls` doesn't bundle, so it needs no build. */
   function packagedFiles(dir: string): string[] {
@@ -441,7 +441,7 @@ describe('The .vsix file list', () => {
       cpSync(path.join(ROOT, 'LICENSE'), path.join(dir, 'LICENSE'));
       const pkg = { name: 'sample', version: '1.0.0', publisher: 'sample', engines: { vscode: '^1.81.0' }, icon: 'images/icon.png' };
       writeFileSync(path.join(dir, 'package.json'), JSON.stringify(pkg));
-      const shipped = ['README.md', 'CHANGELOG.md', 'dist/extension.js', 'images/icon.png'];
+      const shipped = ['README.md', 'CHANGELOG.md', 'dist/extension.js', 'images/activitybar.svg', 'images/icon.png'];
       const stray = [
         'notes.txt',
         '.env',

@@ -631,7 +631,7 @@
         {
           "id": "bookmarkHub",
           "title": "Bookmark Hub",
-          "icon": "$(bookmark)"
+          "icon": "images/activitybar.svg"
         }
       ]
     },
