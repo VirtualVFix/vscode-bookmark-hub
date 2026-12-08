@@ -7,7 +7,7 @@ import { rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { Position, Range, Uri, window, workspace, WorkspaceEdit, type TextDocument } from 'vscode';
 import type { Bookmark } from '../../../src/model';
-import { current, eventually, projectRoot, useEditorEnv, waitFor } from './helpers';
+import { current, eventually, projectRoot, useEditorEnv } from './helpers';
 import { useScratchFiles } from './scratchFiles';
 
 /** Text of the bookmarked line. Unique in the file, so the bookmark finds it on open. */
@@ -18,19 +18,13 @@ const EDITED_NEEDLE = 'needle big text';
 const LINES = ['first line', 'second line', NEEDLE, 'fourth line', 'fifth line'];
 const NEEDLE_LINE = 2;
 
-/** What a one-line file holds after it is rewritten on disk: no needle anywhere. */
-const REWRITTEN_ON_DISK = 'other text';
-
 /** The whole text after a rewrite in the editor: five lines that share no character with the old ones, so no line stays. */
 const REWRITTEN_LINES = ['111', '222', '333', '444', '555'];
-
-/** How long a file changed on disk may take to reach its open document. */
-const RELOAD_TIMEOUT_MS = 10000;
 
 let made = 0;
 
 /** Files the suite writes into the fixtures' `outside/` folder, which no folder of the window contains. Removed after each test. */
-function useOutsideFiles(): { write(lines: readonly string[]): Promise<string>; writeText(text: string): Promise<string> } {
+function useOutsideFiles(): { write(lines: readonly string[]): Promise<string> } {
   const paths: string[] = [];
   afterEach(async () => {
     while (paths.length > 0) {
@@ -40,16 +34,14 @@ function useOutsideFiles(): { write(lines: readonly string[]): Promise<string>; 
       }
     }
   });
-  const writeText = async (text: string): Promise<string> => {
-    made += 1;
-    const path = join(dirname(projectRoot('alpha')), 'outside', `capture-${Date.now()}-${made}.txt`);
-    paths.push(path);
-    await writeFile(path, text);
-    return path;
-  };
   return {
-    write: (lines) => writeText(`${lines.join('\n')}\n`),
-    writeText,
+    async write(lines) {
+      made += 1;
+      const path = join(dirname(projectRoot('alpha')), 'outside', `capture-${Date.now()}-${made}.txt`);
+      paths.push(path);
+      await writeFile(path, `${lines.join('\n')}\n`);
+      return path;
+    },
   };
 }
 
@@ -105,17 +97,6 @@ describe('editor: following edits in Restricted Mode (BH-07)', () => {
   }
 
   /**
-   * Rewrites the one-line file at `path` on disk and waits for its open document to reload. The document holds one line
-   * and no line break, so the reload is one change inside that line, and the editor gives the bookmark there the new
-   * text of its line, as for typing. (With a line break at the end, the reload would replace the whole document instead,
-   * and a bookmark whose text is gone keeps its stored text anyway.)
-   */
-  async function rewriteOnDisk(document: TextDocument, path: string): Promise<void> {
-    await writeFile(path, REWRITTEN_ON_DISK);
-    await waitFor(() => document.getText() === REWRITTEN_ON_DISK, `the open document of ${path} to reload from disk`, RELOAD_TIMEOUT_MS);
-  }
-
-  /**
    * Replaces the whole text of `document` in the editor by `REWRITTEN_LINES`. VS Code applies that as many small
    * changes, a rewrite: every bookmark looks for its text, and one whose text is gone keeps its line, clamped, and is
    * offered the new text of that line.
@@ -151,33 +132,7 @@ describe('editor: following edits in Restricted Mode (BH-07)', () => {
     await eventually(() => assert.equal(current(env.store, bookmarked).line, NEEDLE_LINE));
   });
 
-  it('restricted: a bookmark of a file outside every project keeps its stored lineText when the open file is rewritten on disk', async () => {
-    env.hooks.setTrustedForTests(false);
-    const path = await outside.writeText(NEEDLE);
-    assertOutsideEveryFolder(path);
-    const bookmarked = bookmark(path, 0, NEEDLE);
-    const document = await open(path);
-
-    await rewriteOnDisk(document, path);
-    // The editor handles a change in the same step that gives the document its new text, so the store is final here.
-    const after = current(env.store, bookmarked);
-    assert.equal(after.line, 0, 'the bookmark stayed on its line');
-    assert.equal(after.lineText, NEEDLE, 'the stored text stayed, the text read from disk was not taken');
-  });
-
-  it('trusted: a bookmark of a file outside every project takes the new text of its line when the open file is rewritten on disk (control)', async () => {
-    env.hooks.setTrustedForTests(undefined);
-    assert.equal(workspace.isTrusted, true, 'precondition: the test window is trusted');
-    const path = await outside.writeText(NEEDLE);
-    assertOutsideEveryFolder(path);
-    const bookmarked = bookmark(path, 0, NEEDLE);
-    const document = await open(path);
-
-    await rewriteOnDisk(document, path);
-    await eventually(() => assert.equal(current(env.store, bookmarked).lineText, REWRITTEN_ON_DISK));
-    assert.equal(current(env.store, bookmarked).line, 0);
-  });
-
+  // No on-disk version of this pair: no folder watches an outside file, so a change on disk never reaches its open document.
   it('restricted: a bookmark of a file outside every project keeps its stored lineText when a rewrite clamps it to its line', async () => {
     env.hooks.setTrustedForTests(false);
     const path = await outside.write(LINES);
