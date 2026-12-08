@@ -110,6 +110,13 @@ interface HarnessConfig {
 function loadHarness(dir: string): HarnessConfig[] {
   cpSync(path.join(ROOT, '.vscode-test.mjs'), path.join(dir, '.vscode-test.mjs'));
   cpSync(path.join(ROOT, 'test', 'fixtures', 'workspace'), path.join(dir, 'test', 'fixtures', 'workspace'), { recursive: true });
+  // BH-44: the stub development extension and the canary the restricted config names.
+  for (const fixture of ['restricted-host', 'restricted-canary']) {
+    const from = path.join(ROOT, 'test', 'fixtures', fixture);
+    if (existsSync(from)) {
+      cpSync(from, path.join(dir, 'test', 'fixtures', fixture), { recursive: true });
+    }
+  }
   symlinkSync(path.join(ROOT, 'node_modules'), path.join(dir, 'node_modules'), 'dir');
   const script = [
     'const { pathToFileURL } = await import("node:url");',
@@ -118,7 +125,9 @@ function loadHarness(dir: string): HarnessConfig[] {
     'const tests = configs.flatMap((c) => (Array.isArray(c.tests) ? c.tests : [c]));',
     'console.log(JSON.stringify(tests.map((c) => ({ label: c.label, version: c.version, launchArgs: c.launchArgs, useInstallation: c.useInstallation }))));',
   ].join('\n');
-  const output = execFileSync(process.execPath, ['--input-type=module', '-e', script, path.join(dir, '.vscode-test.mjs')], {
+  // --label multi: a run that names only other configs skips packaging the restricted config's .vsix, which the
+  // temp copy (no package.json, no sources) couldn't do. Every config is still defined and returned.
+  const output = execFileSync(process.execPath, ['--input-type=module', '-e', script, path.join(dir, '.vscode-test.mjs'), '--label', 'multi'], {
     cwd: dir,
     encoding: 'utf8',
     timeout: 30000,
@@ -181,10 +190,10 @@ describe('Harness: test windows disable AI features', () => {
 });
 
 describe('BH-27: every integration config runs on the version CI asks for', () => {
-  it('BH-27: .vscode-test.mjs has the multi, single and empty configs', function () {
+  it('BH-44: .vscode-test.mjs has the multi, single, empty and restricted configs', function () {
     this.timeout(40000);
     withHarness((configs) => {
-      assert.deepEqual(configs.map((c) => c.label).sort(), ['empty', 'multi', 'single']);
+      assert.deepEqual(configs.map((c) => c.label).sort(), ['empty', 'multi', 'restricted', 'single']);
     });
   });
 
