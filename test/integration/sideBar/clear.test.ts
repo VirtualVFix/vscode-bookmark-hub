@@ -187,6 +187,100 @@ describe('side bar Delete and Clear on the real store', () => {
   });
 });
 
+describe('side bar Clear on a file row with bookmarks changed while the question is open', () => {
+  const cleanup = new Cleanup();
+
+  afterEach(() => cleanup.run());
+
+  /** Where the moved bookmark goes: follow.ts line 2, `const steps = 10;`. */
+  const MOVED_LINE = 2;
+  const MOVED_TEXT = 'const steps = 10;';
+
+  /** What the question saw and what changed while it was open. */
+  interface Changed {
+    readonly store: BookmarkStore;
+    /** Bookmark of sample.ts the question counted, still there when it answers. */
+    readonly kept: Bookmark;
+    /** Bookmark of sample.ts the question counted, moved to follow.ts (same project and id) before the answer. */
+    readonly moved: Bookmark;
+    /** Bookmark added to sample.ts before the answer. */
+    readonly added: Bookmark;
+  }
+
+  /**
+   * sample.ts with bookmarks on lines 1 and 3. While the Clear question of its file row is open, line 1's bookmark moves
+   * to follow.ts and a new one is added on line 7; then the question is answered Clear.
+   */
+  async function clearRowWhileChanging(): Promise<Changed> {
+    await setSetting(cleanup, 'confirmClear', 'sideBar');
+    const { store, hooks } = await sideBarFixture();
+    const moved = addBookmark(store, cleanup, { path: fixtures.sample(), line: 1, column: 0, lineText: 'export const firstValue = 1;' });
+    const kept = addBookmark(store, cleanup, { path: fixtures.sample(), line: 3, column: 0, lineText: 'export function greet(name: string): string {' });
+    await hooks.settled();
+    const meanwhile: Bookmark[] = [];
+    const ask = recorder<[string], Promise<boolean>>(async () => {
+      store.update([{ key: keyOf(moved), patch: { path: fixtures.follow(), line: MOVED_LINE, lineText: MOVED_TEXT } }]);
+      meanwhile.push(addBookmark(store, cleanup, { path: fixtures.sample(), line: 7, column: 0, lineText: 'export function farewell(name: string): string {' }));
+      return true;
+    });
+    stubUi(cleanup, hooks.ui, { askToClear: ask.fn });
+    const count = store.bookmarksIn(fixtures.sample()).length;
+
+    await commands.executeCommand(COMMANDS.sideBarClearFile, requireFileRow(await hooks.rows(), folderRoot('alpha'), fixtures.sample()).node);
+    await hooks.settled();
+
+    assert.deepEqual(ask.calls, [[question(count, 'sample.ts')]], 'precondition: Clear asked once');
+    const [added] = meanwhile;
+    assert.ok(added, 'precondition: a bookmark was added while the question was open');
+    return { store, kept, moved, added };
+  }
+
+  /** Saves the store and reads it back from disk. */
+  async function saveAndReload(store: BookmarkStore): Promise<void> {
+    await store.flush();
+    await store.reload();
+  }
+
+  /** Where a bookmark is now, as `path:line`, or `gone`. */
+  function placeOf(store: BookmarkStore, bookmark: Bookmark): string {
+    const found = store.get(keyOf(bookmark));
+    return found ? `${found.path}:${found.line}` : 'gone';
+  }
+
+  it('BH-51: removes a confirmed bookmark that is still in the file when the answer comes', async () => {
+    const { store, kept } = await clearRowWhileChanging();
+    assert.equal(placeOf(store, kept), 'gone');
+  });
+
+  it('BH-51: keeps a confirmed bookmark that moved to another file before the answer', async () => {
+    const { store, moved } = await clearRowWhileChanging();
+    assert.equal(placeOf(store, moved), `${fixtures.follow()}:${MOVED_LINE}`);
+  });
+
+  it('BH-51: keeps a bookmark added to the file before the answer', async () => {
+    const { store, added } = await clearRowWhileChanging();
+    assert.equal(placeOf(store, added), `${fixtures.sample()}:7`);
+  });
+
+  it('BH-51: after saving and reloading, the bookmark that moved to another file before the answer is still there', async () => {
+    const { store, moved } = await clearRowWhileChanging();
+    await saveAndReload(store);
+    assert.equal(placeOf(store, moved), `${fixtures.follow()}:${MOVED_LINE}`);
+  });
+
+  it('BH-51: after saving and reloading, the bookmark added to the file before the answer is still there', async () => {
+    const { store, added } = await clearRowWhileChanging();
+    await saveAndReload(store);
+    assert.equal(placeOf(store, added), `${fixtures.sample()}:7`);
+  });
+
+  it('BH-51: after saving and reloading, the confirmed bookmark that stayed in the file is gone', async () => {
+    const { store, kept } = await clearRowWhileChanging();
+    await saveAndReload(store);
+    assert.equal(placeOf(store, kept), 'gone');
+  });
+});
+
 describe('side bar Clear on a fake store', () => {
   const cleanup = new Cleanup();
 

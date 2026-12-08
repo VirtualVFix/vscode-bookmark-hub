@@ -1,11 +1,13 @@
 // Late renames: the store may move a renamed file's bookmarks a moment after the document opens under its new path.
 // Edits made in between must not be lost, and the editor must not keep anything about a rename once it is done with it:
-// the editor hooks' `pendingRenames()` counts the renamed paths it still waits on.
+// the editor hooks' `pendingRenames()` counts the renamed paths it still waits on. The edit tests hold the store's
+// structural work (the storage hooks' `holdStructuralWork()`) so the edit always lands before the store moves the bookmark.
 import * as assert from 'node:assert/strict';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Position, Uri, window, workspace, WorkspaceEdit, type Disposable } from 'vscode';
 import type { Bookmark } from '../../../src/model';
+import type { StorageTestHooks } from '../../../src/storage/testHooks';
 import { eventually, useEditorEnv, waitFor } from './helpers';
 import { useScratchFiles } from './scratchFiles';
 
@@ -67,6 +69,17 @@ describe('editor: following edits through a rename', () => {
     return env.store.bookmarksIn(path).map((bookmark) => [bookmark.id, bookmark.line, bookmark.lineText]);
   }
 
+  /**
+   * Holds the store's structural work, which moves the bookmarks of renamed files, until the returned function is
+   * called. Callers release it in a `finally`, so a failing test never leaves the store held.
+   */
+  function holdStructuralWork(): () => void {
+    const hooks = env.api.test?.storage as StorageTestHooks | undefined;
+    const hold = hooks?.holdStructuralWork;
+    assert.ok(typeof hold === 'function', 'api.test.storage.holdStructuralWork is missing');
+    return hold();
+  }
+
   it('a bookmark of a file renamed while open follows an edit made right after the rename, under the new path', async () => {
     const from = scratch.path('alpha', 'rename-from');
     const to = scratch.path('alpha', 'rename-to');
@@ -74,9 +87,15 @@ describe('editor: following edits through a rename', () => {
     const bookmark = bookmarkNeedle(from);
     await show(from);
 
-    await rename(from, to);
-    // Right away: the store may not have moved the bookmark to the new path yet.
-    await insertAbove(to);
+    // Held, so the store moves the bookmark only after the edit, the late case the editor must catch up on.
+    const release = holdStructuralWork();
+    try {
+      await rename(from, to);
+      await insertAbove(to);
+      assert.deepEqual(marksIn(to), [], 'precondition: the store has not moved the bookmark before the edit');
+    } finally {
+      release();
+    }
 
     await eventually(() => assert.deepEqual(marksIn(to), [[bookmark.id, NEEDLE_LINE + 1, NEEDLE]]));
     assert.deepEqual(marksIn(from), []);
@@ -91,8 +110,15 @@ describe('editor: following edits through a rename', () => {
     const bookmark = bookmarkNeedle(from);
     await show(from);
 
-    await rename(folderFrom, folderTo);
-    await insertAbove(to);
+    // Held, so the store moves the bookmark only after the edit, the late case the editor must catch up on.
+    const release = holdStructuralWork();
+    try {
+      await rename(folderFrom, folderTo);
+      await insertAbove(to);
+      assert.deepEqual(marksIn(to), [], 'precondition: the store has not moved the bookmark before the edit');
+    } finally {
+      release();
+    }
 
     await eventually(() => assert.deepEqual(marksIn(to), [[bookmark.id, NEEDLE_LINE + 1, NEEDLE]]));
     assert.deepEqual(marksIn(from), []);

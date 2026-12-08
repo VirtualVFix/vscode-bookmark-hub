@@ -31,4 +31,48 @@ export interface StorageTestHooks {
   dropWatcherEvents(drop: boolean): void;
   /** Every line logged since activation, oldest first. */
   logged(): readonly LoggedLine[];
+  /** For tests: holds the store's structural queue until the returned function is called. Test mode only. */
+  readonly holdStructuralWork?: () => () => void;
+}
+
+/** What `storageTestHooks` builds the hooks from: the seams of the store, and its structural queue. */
+interface StorageHookParts {
+  readonly ui: StorageUi;
+  readonly storageFolder: () => string;
+  readonly storageFile: (root: string) => string;
+  readonly settled: () => Promise<void>;
+  readonly dropWatcherEvents: (drop: boolean) => void;
+  readonly logged: () => readonly LoggedLine[];
+  readonly exclusive: <T>(task: () => Promise<T>) => Promise<T>;
+}
+
+/**
+ * Builds the storage test hooks. `holdStructuralWork` can stall every folder change, reload and rename of a window, so
+ * it exists only in Test mode: in any other mode the key is absent, not `undefined`.
+ */
+export function storageTestHooks(mode: 'test' | 'other', parts: StorageHookParts): StorageTestHooks {
+  const hooks: StorageTestHooks = {
+    ui: parts.ui,
+    storageFolder: () => parts.storageFolder(),
+    storageFile: (root) => parts.storageFile(root),
+    settled: () => parts.settled(),
+    dropWatcherEvents: (drop) => parts.dropWatcherEvents(drop),
+    logged: () => parts.logged(),
+  };
+  if (mode !== 'test') {
+    return hooks;
+  }
+  return {
+    ...hooks,
+    holdStructuralWork: () => {
+      let release: () => void = () => undefined;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      // The queue swallows a failed task, but the returned promise must not reject unhandled either.
+      parts.exclusive(() => gate).catch(() => undefined);
+      // Resolving a promise twice does nothing, so calling the release again is harmless.
+      return release;
+    },
+  };
 }

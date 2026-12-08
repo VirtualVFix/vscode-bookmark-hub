@@ -8,7 +8,7 @@ import { registerImportCommand } from './importCommand';
 import { openRelocateJournal } from './journalMemento';
 import { registerRelocateCommand } from './relocateCommand';
 import { FileBookmarkStore } from './store';
-import { recordingLog, type LoggedLine, type StorageTestHooks } from './testHooks';
+import { recordingLog, storageTestHooks, type LoggedLine } from './testHooks';
 import { createVscodeUi, type StorageUi } from './ui';
 import { createVscodeFileSystem } from './vscodeFileSystem';
 
@@ -39,13 +39,14 @@ export const activateStorage: ActivateStorage = (context, outputLog) => {
       store.flush().catch((error: unknown) => store.logError('Could not save after the workspace was trusted', error));
     }),
   );
-  const testHooks: StorageTestHooks = {
+  const testHooks = storageTestHooks(context.extensionMode === ExtensionMode.Test ? 'test' : 'other', {
     ui,
     storageFolder: () => store.storageFolder,
     storageFile: (root) => store.storageFileOf(root),
     settled: () => store.settled(),
     dropWatcherEvents: (drop) => store.dropWatcherEvents(drop),
     logged: () => logged,
-  };
+    exclusive: (task) => store.exclusive(task),
+  });
   return { store, testHooks };
 };

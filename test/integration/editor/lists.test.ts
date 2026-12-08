@@ -1,9 +1,22 @@
 // List, List from All Files and List from All Projects: items, preview while moving, Escape and accept.
 import * as assert from 'node:assert/strict';
 import { basename } from 'node:path';
-import { commands, QuickPickItemKind, Range, Selection, TextEditorRevealType, window, type QuickPick, type QuickPickItem } from 'vscode';
+import {
+  commands,
+  QuickPickItemKind,
+  Range,
+  Selection,
+  TabInputText,
+  TextEditorRevealType,
+  window,
+  type QuickPick,
+  type QuickPickItem,
+  type Tab,
+  type Uri,
+} from 'vscode';
 import { COMMANDS } from '../../../src/constants';
-import { NOTHING_TO_LIST } from '../../../src/editor/messages';
+import { BOOKMARK_GONE, NOTHING_TO_LIST } from '../../../src/editor/messages';
+import { keyOf, type Bookmark } from '../../../src/model';
 import {
   activeTextTab,
   addBookmarks,
@@ -12,6 +25,7 @@ import {
   cursorOf,
   eventually,
   FILES,
+  fixtureDocument,
   fixturePath,
   fixtureUri,
   hasTab,
@@ -23,6 +37,7 @@ import {
   startCommand,
   textsSince,
   useEditorEnv,
+  type FixtureFile,
   type RunningCommand,
 } from './helpers';
 import {
@@ -301,6 +316,109 @@ for (const command of [COMMANDS.listFromAllFiles, COMMANDS.listFromAllProjects])
         assert.deepEqual(textsSince(env.hooks, mark), [NOTHING_TO_LIST]);
       });
       assert.equal(env.hooks.lastQuickPick(), before, 'no list opened');
+    });
+  });
+}
+
+for (const command of [COMMANDS.listFromAllFiles, COMMANDS.listFromAllProjects]) {
+  describe(`editor: ${command} with a bookmark changed while the list is open`, () => {
+    const env = useEditorEnv();
+
+    /** Where the moved bookmark goes: second.txt, line 7, column 2. Both files exist the whole time. */
+    const MOVED_LINE = 7;
+    const MOVED_COLUMN = 2;
+
+    /** The list item of `file`'s bookmark on `line`, as the list showed it when it opened. */
+    const itemAt =
+      (file: FixtureFile, line: number) =>
+      (item: QuickPickItem): boolean =>
+        item.detail === file.path && positionOf(item).line === line;
+
+    /**
+     * A bookmark on lines.txt line 0 (the first item, highlighted when the list opens) and the bookmark under test on
+     * `file` at `line`. Opens lines.txt, then the list.
+     */
+    async function openListWith(file: FixtureFile, line: number): Promise<{ pick: QuickPick<QuickPickItem>; run: RunningCommand; bookmark: Bookmark }> {
+      assertStoreEmpty(env.store);
+      await addBookmarks(env.store, FILES.lines, [{ line: 0 }]);
+      const [bookmark] = await addBookmarks(env.store, file, [{ line, column: 1 }]);
+      assert.ok(bookmark);
+      await openFixture(FILES.lines);
+      const { pick, run } = await openQuickPick(env.hooks, command);
+      return { pick, run, bookmark };
+    }
+
+    /** Moves `bookmark` to second.txt through the store, keeping its project and id. */
+    async function moveToSecond(bookmark: Bookmark): Promise<void> {
+      const second = await fixtureDocument(FILES.second);
+      env.store.update([
+        {
+          key: keyOf(bookmark),
+          patch: { path: fixturePath(FILES.second), line: MOVED_LINE, column: MOVED_COLUMN, lineText: second.lineAt(MOVED_LINE).text.trim() },
+        },
+      ]);
+      assert.equal(env.store.get(keyOf(bookmark))?.path, fixturePath(FILES.second), 'precondition: the store moved the bookmark');
+    }
+
+    /** Counts the tabs that open or change to show `uri`, until `stop` is called. */
+    function watchTabsOf(uri: Uri): { seen: () => number; stop: () => void } {
+      let seen = 0;
+      const shows = (tab: Tab): boolean => tab.input instanceof TabInputText && tab.input.uri.toString() === uri.toString();
+      const listener = window.tabGroups.onDidChangeTabs((event) => {
+        seen += [...event.opened, ...event.changed].filter(shows).length;
+      });
+      return { seen: () => seen, stop: () => listener.dispose() };
+    }
+
+    it('BH-09: the preview of a bookmark moved to another file while the list is open shows the new file at the new place', async () => {
+      const { pick, bookmark } = await openListWith(FILES.lines, 3);
+      await moveToSecond(bookmark);
+      await highlight(pick, itemAt(FILES.lines, 3));
+      await eventually(() => assert.equal(cursorOf(window.activeTextEditor), at(fixturePath(FILES.second), MOVED_LINE, MOVED_COLUMN)));
+    });
+
+    it('BH-09: accept on a bookmark moved to another file while the list is open opens the new file at the new place', async () => {
+      const { pick, run, bookmark } = await openListWith(FILES.lines, 3);
+      await moveToSecond(bookmark);
+      await highlight(pick, itemAt(FILES.lines, 3));
+      await accept(run);
+      await eventually(() => {
+        assert.equal(cursorOf(window.activeTextEditor), at(fixturePath(FILES.second), MOVED_LINE, MOVED_COLUMN));
+        assert.equal(activeTextTab()?.isPreview, false);
+      });
+    });
+
+    it('BH-09: the preview of a bookmark removed while the list is open opens nothing', async () => {
+      const { pick, run, bookmark } = await openListWith(FILES.second, 5);
+      assert.equal(hasTab(fixtureUri(FILES.second)), false, 'precondition: second.txt is not open');
+      env.store.remove([keyOf(bookmark)]);
+      const tabs = watchTabsOf(fixtureUri(FILES.second));
+      try {
+        await highlight(pick, itemAt(FILES.second, 5));
+        // Escape waits for every preview asked for so far before the list's command returns.
+        await escape(run);
+        assert.equal(tabs.seen(), 0, 'a tab of the removed bookmark\'s file was opened');
+      } finally {
+        tabs.stop();
+      }
+    });
+
+    it('BH-09: accept on a bookmark removed while the list is open says it no longer exists and opens nothing', async () => {
+      const { pick, run, bookmark } = await openListWith(FILES.second, 5);
+      assert.equal(hasTab(fixtureUri(FILES.second)), false, 'precondition: second.txt is not open');
+      env.store.remove([keyOf(bookmark)]);
+      const tabs = watchTabsOf(fixtureUri(FILES.second));
+      // Taken before the highlight: the preview on the way says nothing, the accept says it once.
+      const mark = messageMark(env.hooks);
+      try {
+        await highlight(pick, itemAt(FILES.second, 5));
+        await accept(run);
+        await eventually(() => assert.deepEqual(textsSince(env.hooks, mark), [BOOKMARK_GONE]));
+        assert.equal(tabs.seen(), 0, 'a tab of the removed bookmark\'s file was opened');
+        assert.equal(hasTab(fixtureUri(FILES.second)), false, 'the removed bookmark\'s file is open');
+      } finally {
+        tabs.stop();
+      }
     });
   });
 }

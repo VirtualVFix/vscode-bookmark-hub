@@ -31,6 +31,27 @@ function rows(output: string): string[] {
   return output.split('\n').filter((line) => line !== '' && !line.startsWith('#'));
 }
 
+/**
+ * The cells of a Markdown table row, the way a Markdown reader counts them: the outer pipes are dropped, and only a `|`
+ * after an even number of backslashes (zero included) separates cells. `\|` is a literal pipe inside a cell.
+ */
+function cellCount(row: string): number {
+  const inner = row.trim().slice(1, -1);
+  let cells = 1;
+  let backslashes = 0;
+  for (const char of inner) {
+    if (char === '\\') {
+      backslashes += 1;
+      continue;
+    }
+    if (char === '|' && backslashes % 2 === 0) {
+      cells += 1;
+    }
+    backslashes = 0;
+  }
+  return cells;
+}
+
 describe('formatExport', () => {
   it('writes the heading, a section per project and the default table', () => {
     const output = formatExport(
@@ -162,6 +183,26 @@ describe('formatExport', () => {
       const output = formatExport([project('alpha', ROOT_A, [bookmark(ROOT_A, ['a.ts'], 0, 0, 'x', 'a|b')])], '  | $label |  ');
       assert.ok(output.includes('| --- |'));
       assert.ok(output.includes('a\\|b'));
+    });
+
+    it('BH-52: an escaped pipe in a literal cell is not a column, so header, separator and row each have 2 cells', () => {
+      const output = formatExport([project('alpha', ROOT_A, [bookmark(ROOT_A, ['a.ts'], 0, 0, 'x')])], '| $file a\\|b | $line |');
+      assert.deepEqual(rows(output).map(cellCount), [2, 2, 2], JSON.stringify(rows(output)));
+    });
+
+    it('BH-52: an escaped pipe in a literal cell stays literal in the header and the row', () => {
+      const output = formatExport([project('alpha', ROOT_A, [bookmark(ROOT_A, ['a.ts'], 0, 0, 'x')])], '| $file a\\|b | $line |');
+      assert.deepEqual(rows(output), ['| File a\\|b | Line |', '| --- | --- |', '| a.ts a\\|b | 1 |']);
+    });
+
+    it('BH-52 control: a two-column pattern without an escaped pipe gives 2 cells in header, separator and row', () => {
+      const output = formatExport([project('alpha', ROOT_A, [bookmark(ROOT_A, ['a.ts'], 0, 0, 'x')])], '| $file ab | $line |');
+      assert.deepEqual(rows(output).map(cellCount), [2, 2, 2], JSON.stringify(rows(output)));
+    });
+
+    it('BH-52 control: a pipe after an escaped backslash still separates columns', () => {
+      const output = formatExport([project('alpha', ROOT_A, [bookmark(ROOT_A, ['a.ts'], 0, 0, 'x')])], '| $file a\\\\| $line |');
+      assert.deepEqual(rows(output).map(cellCount), [2, 2, 2], JSON.stringify(rows(output)));
     });
 
     it('is off for a pattern that starts with | but does not end with one', () => {
