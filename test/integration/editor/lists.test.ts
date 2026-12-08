@@ -38,6 +38,7 @@ import {
   startCommand,
   textsSince,
   useEditorEnv,
+  waitFor,
   type FixtureFile,
   type RunningCommand,
 } from './helpers';
@@ -67,17 +68,70 @@ function positionOf(item: QuickPickItem): { line: number; column: number } {
   return { line: Number(match[1]) - 1, column: Number(match[2]) - 1 };
 }
 
-/** Moves the highlight down the way the Down key does, until `wanted` matches the active item. */
-async function highlight(pick: QuickPick<QuickPickItem>, wanted: (item: QuickPickItem) => boolean): Promise<QuickPickItem> {
-  for (let step = 0; step <= pick.items.length; step += 1) {
-    const active = pick.activeItems[0];
-    if (active && wanted(active)) {
-      return active;
-    }
-    await commands.executeCommand('workbench.action.quickOpenSelectNext');
-    await eventually(() => assert.notEqual(pick.activeItems[0], active));
+/**
+ * How long the picker may take to settle when it opens: its first item active, that item's preview landed. A slow
+ * machine has needed more than the 5 s `eventually` gives by default. Mocha gives a test 20 s, so this leaves room for
+ * the steps and the test's own waits after it.
+ */
+const PICKER_SETUP_MS = 7000;
+
+/** How long one Down may take to move the highlight before it is sent once more. Each step waits this at most twice. */
+const PICKER_STEP_MS = 3000;
+
+/** An item as a failure message names it. */
+function describeItem(item: QuickPickItem | undefined): string {
+  return item ? JSON.stringify([item.detail, item.label, item.description].filter(Boolean).join(' | ')) : 'no item';
+}
+
+/** Whether `item` becomes the active item within `timeoutMs`. */
+async function becomesActive(pick: QuickPick<QuickPickItem>, item: QuickPickItem, timeoutMs: number): Promise<boolean> {
+  try {
+    await waitFor(() => pick.activeItems[0] === item, `${describeItem(item)} to be active`, timeoutMs);
+    return true;
+  } catch {
+    return false;
   }
-  assert.fail('no item matched while moving through the list');
+}
+
+/**
+ * Moves the highlight down the way the Down key does, one item at a time, until the item `wanted` matches is active.
+ * Each Down waits for the very next item. A Down sent while the picker is still settling can be lost, so a step that
+ * doesn't move is sent once more, and only then fails. Never goes past the wanted item: anything else fails with
+ * "setup not reached:" before the test acts.
+ */
+async function highlight(pick: QuickPick<QuickPickItem>, wanted: (item: QuickPickItem) => boolean): Promise<QuickPickItem> {
+  const selectable = entries(pick);
+  const target = selectable.findIndex(wanted);
+  const targetItem = selectable[target];
+  assert.ok(targetItem, `setup not reached: no item in the list matches, items ${selectable.map(describeItem).join(', ')}`);
+  await eventually(() => assert.ok(pick.activeItems[0], 'setup not reached: no item of the list is active'), PICKER_SETUP_MS);
+  const start = pick.activeItems[0];
+  let current = start ? selectable.indexOf(start) : -1;
+  assert.ok(
+    current >= 0 && current <= target,
+    `setup not reached: the list starts on ${describeItem(start)}, not on or above ${describeItem(targetItem)}`,
+  );
+  while (current < target) {
+    const from = selectable[current];
+    const next = selectable[current + 1];
+    assert.ok(from && next, 'setup not reached: the step runs past the end of the list');
+    await commands.executeCommand('workbench.action.quickOpenSelectNext');
+    const stuck = (await becomesActive(pick, next, PICKER_STEP_MS)) ? next : pick.activeItems[0];
+    if (stuck !== next) {
+      // Only a Down that moved nothing is sent again: one more after a move would go past the wanted item.
+      assert.equal(stuck, from, `setup not reached: Down moved the list to ${describeItem(stuck)}, not to ${describeItem(next)}`);
+      await commands.executeCommand('workbench.action.quickOpenSelectNext');
+      const moved = await becomesActive(pick, next, PICKER_STEP_MS);
+      assert.ok(
+        moved,
+        `setup not reached: two Downs left the list on ${describeItem(pick.activeItems[0])}, not on ${describeItem(next)}`,
+      );
+    }
+    current += 1;
+  }
+  const active = pick.activeItems[0];
+  assert.equal(active, targetItem, `setup not reached: the list is on ${describeItem(active)}, not on ${describeItem(targetItem)}`);
+  return targetItem;
 }
 
 /** Accepts the active item the way Enter does and waits for the command to finish. */
@@ -343,7 +397,8 @@ for (const command of [COMMANDS.listFromAllFiles, COMMANDS.listFromAllProjects])
 
     /**
      * A bookmark on lines.txt line 0 (the first item, highlighted when the list opens) and the bookmark under test on
-     * `file` at `line`. Opens `origin` (lines.txt by default), then the list.
+     * `file` at `line`. Opens `origin` (lines.txt by default), then the list, and returns once the list has settled:
+     * the first item active and its preview landed, so the test's own steps don't race the list's opening.
      */
     async function openListWith(
       file: FixtureFile,
@@ -361,6 +416,15 @@ for (const command of [COMMANDS.listFromAllFiles, COMMANDS.listFromAllProjects])
         await eventually(() => assert.ok(editor.selection.isEqual(selection), 'precondition: the origin selection is set'));
       }
       const { pick, run } = await openQuickPick(env.hooks, command);
+      const [first] = entries(pick);
+      assert.ok(first && itemAt(FILES.lines, 0)(first), `setup not reached: the list starts with ${describeItem(first)}, not lines.txt line 0`);
+      const firstPreview = at(fixturePath(FILES.lines), 0, 0);
+      await eventually(() => {
+        const active = pick.activeItems[0];
+        assert.equal(active, first, `setup not reached: the list is on ${describeItem(active)}, not on its first item`);
+        const cursor = cursorOf(window.activeTextEditor);
+        assert.equal(cursor, firstPreview, `setup not reached: the first item's preview did not land, the editor is at ${cursor}`);
+      }, PICKER_SETUP_MS);
       return { pick, run, bookmark };
     }
 
@@ -463,9 +527,9 @@ for (const command of [COMMANDS.listFromAllFiles, COMMANDS.listFromAllProjects])
 
     it('BH-09: accept on a bookmark removed while the list is open puts the editor back where it was before the list opened', async () => {
       // The origin is long.txt, so the preview of the first item (lines.txt line 0) moves the editor away from it.
+      // openListWith waits for that preview before it returns.
       const originSelection = new Selection(100, 2, 100, 6);
       const { pick, run, bookmark } = await openListWith(FILES.second, 5, { file: FILES.long, selection: originSelection });
-      await eventually(() => assert.equal(cursorOf(window.activeTextEditor), at(fixturePath(FILES.lines), 0, 0)));
       env.store.remove([keyOf(bookmark)]);
       await highlight(pick, itemAt(FILES.second, 5));
       await accept(run);
