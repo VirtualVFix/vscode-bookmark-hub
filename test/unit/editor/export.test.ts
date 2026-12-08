@@ -205,6 +205,51 @@ describe('formatExport', () => {
       assert.deepEqual(rows(output).map(cellCount), [2, 2, 2], JSON.stringify(rows(output)));
     });
 
+    // The template text is `| a\$label| $line |`: one literal backslash right before `$label`, and the cell's `|`
+    // right after it, so neither an empty value nor a value's own escaping can pair with that backslash.
+    const BACKSLASH_BEFORE_LABEL = '| a\\$label| $line |';
+
+    it('BH-52 follow-up: a backslash before $label with an empty label leaves the row with as many cells as the header (2)', () => {
+      const output = formatExport([project('alpha', ROOT_A, [bookmark(ROOT_A, ['a.ts'], 0, 0, 'x')])], BACKSLASH_BEFORE_LABEL);
+      assert.deepEqual(rows(output).map(cellCount), [2, 2, 2], JSON.stringify(rows(output)));
+    });
+
+    it('BH-52 follow-up: a backslash before $label with a label starting with | leaves the row with as many cells as the header (2)', () => {
+      const output = formatExport([project('alpha', ROOT_A, [bookmark(ROOT_A, ['a.ts'], 0, 0, 'x', '|x')])], BACKSLASH_BEFORE_LABEL);
+      assert.deepEqual(rows(output).map(cellCount), [2, 2, 2], JSON.stringify(rows(output)));
+    });
+
+    it('BH-52 follow-up: a backslash before $label with a label starting with \\ leaves the row with as many cells as the header (2)', () => {
+      const output = formatExport([project('alpha', ROOT_A, [bookmark(ROOT_A, ['a.ts'], 0, 0, 'x', '\\|x')])], BACKSLASH_BEFORE_LABEL);
+      assert.deepEqual(rows(output).map(cellCount), [2, 2, 2], JSON.stringify(rows(output)));
+    });
+
+    it('BH-52 follow-up control: a backslash before $label leaves the header and separator with 2 cells each', () => {
+      const output = formatExport([project('alpha', ROOT_A, [bookmark(ROOT_A, ['a.ts'], 0, 0, 'x')])], BACKSLASH_BEFORE_LABEL);
+      assert.deepEqual(rows(output).slice(0, 2).map(cellCount), [2, 2], JSON.stringify(rows(output)));
+    });
+
+    it('BH-52 follow-up control: an even run of backslashes before $label keeps its meaning, 2 cells in header, separator and rows', () => {
+      // `| a\\$label| $line |`: an escaped backslash, so the `|` after the value still separates.
+      const output = formatExport(
+        [
+          project('alpha', ROOT_A, [
+            bookmark(ROOT_A, ['a.ts'], 0, 0, 'x'),
+            bookmark(ROOT_A, ['a.ts'], 1, 0, 'x', '|x'),
+            bookmark(ROOT_A, ['a.ts'], 2, 0, 'x', '\\|x'),
+          ]),
+        ],
+        '| a\\\\$label| $line |',
+      );
+      assert.deepEqual(rows(output).map(cellCount), [2, 2, 2, 2, 2], JSON.stringify(rows(output)));
+    });
+
+    it('BH-52 follow-up: a backslash before $label stays literal text, so an empty label gives the raw row | a\\\\| 1 | (cell text a\\)', () => {
+      // Read as Markdown, the escaped `\\` is one backslash: the first cell is `a\`, the second `1`.
+      const output = formatExport([project('alpha', ROOT_A, [bookmark(ROOT_A, ['a.ts'], 0, 0, 'x')])], BACKSLASH_BEFORE_LABEL);
+      assert.equal(rows(output)[2], '| a\\\\| 1 |');
+    });
+
     it('is off for a pattern that starts with | but does not end with one', () => {
       const output = formatExport([project('alpha', ROOT_A, [bookmark(ROOT_A, ['a.ts'], 0, 0, 'x', 'a|b')])], '| $label');
       assert.deepEqual(rows(output), ['| a|b']);
