@@ -29,8 +29,8 @@ export interface RelocateOutcome {
  * Edits made to the old project while the target was being written go along. If the target can't be written, the copies are taken out again
  * and the error is thrown: nothing moved and no change is fired. If only a later write of those edits fails, the move is not finished:
  * the outcome says `incomplete`, the old project keeps its bookmarks and its file (its latest edits save there), and the target keeps what
- * it has for its own retry. The old project is emptied and its file removed only when the target's file holds a row for each of its bookmarks;
- * else the outcome says `incomplete` too. A run that continues an unfinished one looks at each copy: one the target changed stays as the
+ * it has for its own retry. The old project is emptied and its file removed only when the target's file, read from disk after the journal
+ * was cleared, holds a row for each of its bookmarks (a file that can't be read then counts as lacking them); else the outcome says `incomplete` too. A run that continues an unfinished one looks at each copy: one the target changed stays as the
  * target has it, even when the old project removed or edited that bookmark, and one gone from the target that the old project still has is put back.
  * Nothing moves when old and new root have the same storage file (two names of one folder): `moved` is 0 and `sameFolder` is true.
  * An old file that still holds bookmarks which moved into another project is not deleted: it is written with those entries only, until that project's file has them.
@@ -117,9 +117,11 @@ export async function relocateBookmarks(core: StoreCore, oldRoot: string, newRoo
   // What the journal holds, for the case that clearing it is followed by a failed write: the target's file then holds these copies.
   let recorded = { copied, idsInTarget: new Map(idsInTarget) };
   let dropped = false;
+  // The ids the target's file holds on disk, read after the journal was cleared. Undefined: missing, unreadable or newer.
+  let onDisk: ReadonlySet<string> | undefined;
   // Edits made to the old project while the target was written reach the target too. The journal is cleared while the old file is still on
-  // disk, and an edit made during that wait is caught up like the others: the last version check and the emptying of the old project
-  // have no await between them.
+  // disk, and an edit made during that wait, or during the read of the target's file that follows, is caught up like the others: the last
+  // version check and the emptying of the old project have no await between them.
   do {
     while (source.version !== copiedVersion) {
       const latest = rebaseBookmarks(source.list(), oldRoot, newRoot, newRoot);
@@ -147,13 +149,20 @@ export async function relocateBookmarks(core: StoreCore, oldRoot: string, newRoo
     // The target has everything: a later Relocate of this project starts from scratch, even if emptying the source fails below.
     await dropAttempts(core, pair.source);
     dropped = true;
+    // The wait above is a window for another program: what the target's file holds is looked at on disk now, not taken from what this
+    // window last wrote, so a row removed meanwhile (even under the same size and stamp) is seen.
+    onDisk = await core.enqueue(target, () => target.file.durableIds());
   } while (source.version !== copiedVersion);
-  if (!targetFileHoldsAll(source, target, idsInTarget)) {
-    // The target's memory has every row but its file doesn't (a write another program undid, a copy removed at the target meanwhile): the
-    // old project is the only place that still has them, so it stays. The loop above always ends by dropping the record: it is put back
-    // so a retry restores the missing rows.
+  if (!fileHoldsAll(source, onDisk, idsInTarget)) {
+    // The target's file, read from disk after the journal was cleared, lacks a row (a write another program undid, a copy removed at the
+    // target meanwhile): the old project is the only place that still has it, so it stays. The loop above always ends by dropping the
+    // record: it is put back so a retry restores the missing rows.
     await recordAttempt(core, pair, recorded.copied, recorded.idsInTarget);
-    core.log.warn(`The file ${target.file.path} lacks some of the bookmarks moved from ${source.file.path}, so the old project is kept. Run Relocate Project again.`);
+    const problem =
+      onDisk === undefined
+        ? `could not be read to check the bookmarks moved from ${source.file.path}`
+        : `lacks some of the bookmarks moved from ${source.file.path}`;
+    core.log.warn(`The file ${target.file.path} ${problem}, so the old project is kept. Run Relocate Project again.`);
     core.emitter.fire({ projectRoots: [oldRoot, newRoot] });
     return { moved: copied.length, targetName, incomplete: true, reason: 'rows' };
   }
@@ -352,9 +361,11 @@ function removedCopies(
   return gone;
 }
 
-/** Whether the target's file, as this window last read or wrote it, holds a row for every bookmark the old project has now, under the id its copy has there. */
-function targetFileHoldsAll(source: ProjectState, target: ProjectState, idsInTarget: ReadonlyMap<string, string>): boolean {
-  const inFile = new Set(target.file.synced.map((bookmark) => bookmark.id));
+/** Whether the target's file, as just read from disk (`inFile`, undefined when it couldn't be), holds a row for every bookmark the old project has now, under the id its copy has there. */
+function fileHoldsAll(source: ProjectState, inFile: ReadonlySet<string> | undefined, idsInTarget: ReadonlyMap<string, string>): boolean {
+  if (inFile === undefined) {
+    return false;
+  }
   return source.list().every((bookmark) => {
     const targetId = idsInTarget.get(bookmark.id);
     return targetId !== undefined && inFile.has(targetId);
