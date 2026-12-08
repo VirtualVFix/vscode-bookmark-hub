@@ -384,7 +384,7 @@ These commands use the bookmarks of the current file only.
 - The placeholder reads "Type a line number or some text to find a bookmark". The search matches the label, the description and, in the two all-files lists, the path, so you can type `12` for line 12.
 - Moving through the list previews the bookmark in a preview tab. The focus stays in the list, so you keep typing.
 - Enter opens the file for real, in a normal tab, with the cursor on the bookmark.
-- Preview and Enter show a bookmark where it is now, not where it was when the list opened. A bookmark that moved to another file meanwhile opens in that file, at its place. One that was removed meanwhile shows nothing in the preview, and Enter opens nothing and says "This bookmark no longer exists."
+- Preview and Enter show a bookmark where it is now, not where it was when the list opened. A bookmark that moved to another file meanwhile opens in that file, at its place. One that was removed meanwhile shows nothing in the preview, and Enter opens nothing and says "This bookmark no longer exists." If its file no longer exists, for example because the bookmark moved to a path that is missing, Enter opens nothing and says "File not found: <path>". In both cases the editor goes back to where it was before the list opened, as Escape does.
 - Escape puts the window back: it closes the tabs the list opened, shows the original editor again, and restores its selections and scroll position.
 - Nothing to list: "This file has no bookmarks." for List, "There are no bookmarks to list." for the other two.
 
@@ -658,7 +658,7 @@ Texts you can search for. Messages in `<angle brackets>` change with the case.
 | "No bookmarks to clear." | Info | Clear from All Files with no bookmarks in the open projects, from the palette or the side bar |
 | "The open projects have no bookmarks to export." | Info | Export with no bookmark in an existing file of the open projects |
 | "Type a label to add a labeled bookmark." | Info | Toggle Labeled or Add Labeled Bookmark... with empty text, when a bookmark would be added |
-| "File not found: <path>" | Warning | Open Bookmark on a file that no longer exists and that the side bar hasn't marked missing yet |
+| "File not found: <path>" | Warning | Open Bookmark on a file that no longer exists and that the side bar hasn't marked missing yet. Enter in List, List from All Files or List from All Projects on a bookmark whose file no longer exists |
 | "There is no bookmark on this line." | Info | Edit Label or Set Color with no bookmark on the cursor lines |
 | "This bookmark no longer exists." | Info | Edit Label or Set Color on a side bar row whose bookmark was removed in the meantime. Enter in List, List from All Files or List from All Projects on a bookmark removed while the list was open |
 | "There are no bookmarks to list." | Info | List from All Files or List from All Projects with nothing to list |
