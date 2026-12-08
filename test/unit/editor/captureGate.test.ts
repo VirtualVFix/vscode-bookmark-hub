@@ -303,4 +303,70 @@ describe('BH-07: CaptureGate', () => {
       assert.deepEqual(state.checks, []);
     });
   });
+
+  // The host forgets a path when its last tab closes: the file at that path may be another one when it opens again, like
+  // a link retargeted outside the roots.
+  describe('forget', () => {
+    it("BH-07: forget drops a path's grant, so the next ask checks again and says no until that check is done", async () => {
+      const { state, gate } = host();
+      assert.equal(await settledAnswer(gate, INSIDE), true, 'precondition: the path was granted');
+      const again = deferred<boolean>();
+      state.answer = () => again.promise;
+      gate.forget(INSIDE);
+      assert.equal(gate.allows(INSIDE), false, 'the old grant was kept');
+      assert.deepEqual(
+        state.checks.map((check) => check.path),
+        [INSIDE, INSIDE],
+        'no new check started',
+      );
+      again.resolve(true);
+      await gate.whenChecked(INSIDE);
+      assert.equal(gate.allows(INSIDE), true, 'the answer of the new check was not taken');
+    });
+
+    it('BH-07: a check that was running when its path was forgotten does not grant the path afterwards', async () => {
+      const { state, gate } = host();
+      const stale = deferred<boolean>();
+      state.answer = () => stale.promise;
+      gate.allows(INSIDE);
+      gate.forget(INSIDE);
+      const fresh = deferred<boolean>();
+      state.answer = () => fresh.promise;
+      assert.equal(gate.allows(INSIDE), false, 'a new check is pending');
+      stale.resolve(true);
+      // A full turn, so every handler of the stale check has run before the gate is asked again.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(gate.allows(INSIDE), false, 'the stale answer was taken while the new check runs');
+      fresh.resolve(false);
+      await gate.whenChecked(INSIDE);
+      assert.equal(gate.allows(INSIDE), false, 'the stale answer was taken over the new one');
+      assert.equal(state.checks.length, 2);
+    });
+
+    it("BH-07: forget leaves other paths' answers alone", async () => {
+      const { state, gate } = host();
+      assert.equal(await settledAnswer(gate, INSIDE), true);
+      assert.equal(await settledAnswer(gate, OTHER_INSIDE), true);
+      assert.equal(await settledAnswer(gate, OUTSIDE), false);
+      gate.forget(INSIDE);
+      assert.equal(gate.allows(OTHER_INSIDE), true, 'the grant of another path was dropped');
+      assert.equal(gate.allows(OUTSIDE), false);
+      assert.deepEqual(
+        state.checks.map((check) => check.path),
+        [INSIDE, OTHER_INSIDE, OUTSIDE],
+        'another path was checked again',
+      );
+    });
+
+    it('BH-07: forget of a path the gate never checked changes nothing', async () => {
+      const { state, gate } = host();
+      assert.equal(await settledAnswer(gate, INSIDE), true);
+      gate.forget(OUTSIDE);
+      assert.equal(gate.allows(INSIDE), true);
+      assert.deepEqual(
+        state.checks.map((check) => check.path),
+        [INSIDE],
+      );
+    });
+  });
 });

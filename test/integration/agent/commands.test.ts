@@ -275,6 +275,37 @@ describe('agent: Clear Agent Bookmarks from an open project row', () => {
     });
   }
 
+  /**
+   * Runs Clear Agent Bookmarks with `args` while a question would be asked and answered yes, then saves and reloads the
+   * store from disk. Fails when a question was asked, the store changed, or either open project lost a bookmark.
+   */
+  async function assertRefusedKeepingBothProjects(args: readonly unknown[]): Promise<void> {
+    await setSetting('confirmClear', 'always');
+    const asked = answerClear(env.api, true);
+    const { inAlpha, userInAlpha, inBeta } = await setUp();
+    const recording = recordChanges(env.store);
+    try {
+      await commands.executeCommand(COMMANDS.clearAgentBookmarks, ...args);
+    } finally {
+      recording.stop();
+    }
+    assert.deepEqual(asked, [], 'a question was asked');
+    assert.equal(recording.changes.length, 0, 'the store changed');
+    await env.store.flush();
+    await env.store.reload();
+    assert.deepEqual(inAlpha.map(state), ['agent', 'agent']);
+    assert.equal(state(userInAlpha), 'user');
+    assert.equal(state(inBeta), 'agent');
+  }
+
+  it('BH-41: an explicit undefined argument changes neither open project', async () => {
+    await assertRefusedKeepingBothProjects([undefined]);
+  });
+
+  it('BH-41: an undefined argument followed by another changes neither open project', async () => {
+    await assertRefusedKeepingBothProjects([undefined, undefined]);
+  });
+
   it('BH-41: a malformed argument asks no question, even with confirmClear set to always', async () => {
     await setSetting('confirmClear', 'always');
     const asked = answerClear(env.api, true);
