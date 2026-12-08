@@ -94,6 +94,8 @@ export abstract class StoreCore {
   moves: PendingMove[] = [];
   disposed = false;
 
+  /** The roots of the workspace folders a running folder change is moving to, else undefined. Read through `readRoots`. */
+  private changingRoots: readonly string[] | undefined;
   private structure: Promise<unknown> = Promise.resolve();
   private readonly inflight = new Set<Promise<unknown>>();
 
@@ -222,14 +224,18 @@ export abstract class StoreCore {
     forgetMoves(this, state);
   }
 
-  /** A state for a project, with its storage file in `mode` and `folder`. */
+  /**
+   * A state for a project, with its storage file in `mode` and `folder`. The file belongs to this root, so a header that names another root
+   * (a moved project folder, or a file copied from another project) is corrected on load: its rows are rebased onto this root.
+   */
   newState(info: ProjectInfo, open: boolean, mode: StorageMode, folder: string): ProjectState {
-    return new ProjectState(info, open, this.makeFile(storageFilePath(mode, folder, info.root), info, mode, open && mode === 'project'));
+    return new ProjectState(info, open, this.makeFile(storageFilePath(mode, folder, info.root), info, mode, true));
   }
 
   /**
    * A storage file with the store's rules for it. In Restricted Mode the file of a `project` mode project writes only inside that project's
    * folder, and reads of bookmarked files stay inside the open folders. Both are looked at when used, so granting trust takes effect at once.
+   * `rewriteMovedRoot` is false only for an other project, whose root is the one its file's header names.
    */
   makeFile(path: string, project: ProjectInfo, mode: StorageMode, rewriteMovedRoot: boolean): ProjectFile {
     const { isTrusted, readRetryDelaysMs } = this.options;
@@ -242,8 +248,27 @@ export abstract class StoreCore {
       rewriteMovedRoot,
       ...(readRetryDelaysMs ? { retryDelaysMs: readRetryDelaysMs } : {}),
       writeBoundary: () => (mode === 'project' && restricted() ? project.root : undefined),
-      readRoots: () => (restricted() ? this.open.map((state) => state.root) : undefined),
+      readRoots: () => (restricted() ? this.readRoots() : undefined),
     });
+  }
+
+  /**
+   * The folders a read of a bookmarked file may stay inside in Restricted Mode. While the workspace folders change they are the folders it
+   * is changing to, so a folder that is going away supplies no text and a folder that is coming gets its own. Else the open folders.
+   */
+  private readRoots(): readonly string[] {
+    return this.changingRoots ?? this.open.map((state) => state.root);
+  }
+
+  /** Runs `task` with `roots` as the folders `readRoots` returns, and puts back the roots it found on every way out. */
+  async withReadRoots<T>(roots: readonly string[], task: () => Promise<T>): Promise<T> {
+    const before = this.changingRoots;
+    this.changingRoots = roots;
+    try {
+      return await task();
+    } finally {
+      this.changingRoots = before;
+    }
   }
 
   /** Schedules the writes of the touched projects and fires one change for the bookmarks involved. */

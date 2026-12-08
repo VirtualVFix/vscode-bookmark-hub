@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { commands } from 'vscode';
 import { COMMANDS, BOOKMARKS_JSON_FILE } from '../../../src/constants';
 import type { Bookmark } from '../../../src/model';
-import { addBookmark, captureInfo, cleanupStorage, idsOnDisk, plain, projectStorageFile, storageEnv, type StorageEnv } from './helpers';
+import { addBookmark, captureInfo, cleanupStorage, idsOnDisk, nextTurn, plain, projectStorageFile, storageEnv, type StorageEnv } from './helpers';
 
 interface ImportResult {
   readonly found: number;
@@ -109,6 +109,35 @@ describe('storage: import from .vscode/bookmarks.json', () => {
     assert.deepEqual(await runImport(), { found: 1, imported: 3, skipped: 1, outside: 0 });
     assert.deepEqual(plain(env.store.get(existing)), plain(existing));
     assert.equal(env.store.bookmarksIn(existing.path).filter((bookmark) => bookmark.line === 12).length, 1);
+  });
+
+  // BH-38: an Import that overlaps another one, or a Toggle that lands while it reads line texts, must not leave two bookmarks on a line.
+  it('BH-38: two overlapping imports add one bookmark per location in total', async () => {
+    const env = await storageEnv();
+    captureInfo(env.hooks);
+    const results = await Promise.all([runImport(), runImport()]);
+    const imported = results.reduce((sum, result) => sum + (result?.imported ?? 0), 0);
+    const skipped = results.reduce((sum, result) => sum + (result?.skipped ?? 0), 0);
+    assert.deepEqual([imported, skipped], [4, 4], JSON.stringify(results));
+    const locations = env.store.openBookmarks().map((bookmark) => `${bookmark.path}:${bookmark.line}`);
+    assert.equal(new Set(locations).size, locations.length, `two bookmarks on one line: ${JSON.stringify(locations)}`);
+    assert.equal(locations.length, 4);
+  });
+
+  it('BH-38: a Toggle while the import runs keeps its id and label and counts as skipped', async () => {
+    const env = await storageEnv();
+    captureInfo(env.hooks);
+    const main = join(env.alpha.root, 'src', 'main.ts');
+    let importDone = false;
+    const importing = runImport().finally(() => {
+      importDone = true;
+    });
+    await nextTurn();
+    assert.equal(importDone, false, 'the import finished before the Toggle, so this test proves nothing');
+    const existing = addBookmark(env.store, { path: main, line: 12, column: 2, label: 'mine' });
+    assert.deepEqual(await importing, { found: 1, imported: 3, skipped: 1, outside: 0 });
+    assert.deepEqual(plain(env.store.get(existing)), plain(existing));
+    assert.equal(env.store.bookmarksIn(main).filter((bookmark) => bookmark.line === 12).length, 1);
   });
 
   it('shows one info message with the counts', async () => {

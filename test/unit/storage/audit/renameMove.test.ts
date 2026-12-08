@@ -235,6 +235,99 @@ describe("BH-03 storage: a bookmark moved into a project whose file turns out ne
   });
 });
 
+// BH-03, rollback of the latest row: the user acts on the moved bookmark in beta before beta's refused save. Giving it back to alpha
+// must give back what beta holds now, under alpha's id and root, and a bookmark the user removed stays removed. The snapshot taken at the
+// rename is not the latest intent.
+/** The label the user gives the moved bookmark in beta before beta's save is refused. */
+const LATER_LABEL = 'renamed in beta';
+/** The moved bookmark as an agent made it, for Keep. */
+const MOVED_BY_AGENT = { ...MOVED, source: 'agent' as const };
+
+/** One thing the user does to the moved bookmark in beta, and what alpha must hold for it after the refused save, flush and restart. */
+interface LaterAction {
+  readonly name: string;
+  /** What alpha's file holds before the rename. */
+  readonly start: Bookmark;
+  readonly act: (store: TestStore) => void;
+  /** Undefined: the bookmark stays removed. */
+  readonly expected: PlainBookmark | undefined;
+}
+
+/** Beta's row of the moved bookmark now. Fails when beta doesn't hold it. */
+function betaRow(store: TestStore): Bookmark {
+  const found = store.openState(BETA.root).get(MOVED.id);
+  assert.ok(found !== undefined, "beta doesn't hold the moved bookmark, so this test proves nothing");
+  return found;
+}
+
+const LATER_ACTIONS: readonly LaterAction[] = [
+  {
+    name: 'a new label',
+    start: MOVED,
+    act: (store) => store.addBookmarks(BETA.root, [{ ...betaRow(store), label: LATER_LABEL }]),
+    expected: plain({ ...MOVED, path: NEW_PATH, label: LATER_LABEL }),
+  },
+  {
+    name: 'Keep of an agent bookmark',
+    start: MOVED_BY_AGENT,
+    act: (store) => {
+      const { source: _mark, ...kept } = betaRow(store);
+      store.addBookmarks(BETA.root, [kept]);
+    },
+    expected: plain({ ...MOVED, path: NEW_PATH }),
+  },
+  {
+    name: 'a removal',
+    start: MOVED,
+    act: (store) => store.removeBookmarks(BETA.root, [MOVED.id]),
+    expected: undefined,
+  },
+];
+
+/**
+ * Alpha's file holds `action.start`, beta's is version 1; the bookmark's file moves into beta, the user does `action.act` in beta, then
+ * another program replaces beta's file with a version-2 file, both projects flush (beta's save is refused) and the window restarts.
+ */
+async function actedThenNewer(action: LaterAction): Promise<{ store: TestStore; next: TestStore }> {
+  const fs = new FakeFileSystem(PROJECTS.map((project) => project.root));
+  fs.writeOutside(ALPHA_FILE, storageText(ALPHA, [action.start]));
+  fs.writeOutside(BETA_FILE, storageText(BETA, [BETA_OWN]));
+  const store = testStore({ fs, projects: PROJECTS });
+  await store.load();
+  moveIntoBeta(store);
+  action.act(store);
+  fs.writeOutside(BETA_FILE, BETA_V2_TEXT);
+  await flushAll(store);
+  await store.flushState(store.openState(ALPHA.root));
+  return { store, next: await restart(store) };
+}
+
+for (const action of LATER_ACTIONS) {
+  describe(`BH-03: a moved bookmark given ${action.name} in beta before beta's file turns newer`, () => {
+    afterEach(disposeTestStores);
+
+    it(`BH-03: alpha holds the latest intent after ${action.name}, flush and restart`, async () => {
+      const { next } = await actedThenNewer(action);
+      assert.deepEqual(inMemory(next, ALPHA.root, MOVED.id), action.expected);
+    });
+
+    it(`BH-03: alpha's file holds the latest intent after ${action.name} and flush`, async () => {
+      const { store } = await actedThenNewer(action);
+      assert.deepEqual(entryIn(store, ALPHA_FILE, MOVED.id), action.expected);
+    });
+
+    it(`BH-03: no project holds the bookmark twice after ${action.name}, flush and restart`, async () => {
+      const { next } = await actedThenNewer(action);
+      assert.deepEqual(holders(next, MOVED.id), action.expected === undefined ? [] : [ALPHA.root]);
+    });
+
+    it(`BH-03: leaves beta's version-2 bytes unchanged after ${action.name}`, async () => {
+      const { store } = await actedThenNewer(action);
+      assert.equal(store.disk.textOf(BETA_FILE), BETA_V2_TEXT);
+    });
+  });
+}
+
 describe("BH-03 storage: a bookmark moved into a project whose storage folder can't be written", () => {
   afterEach(disposeTestStores);
 
@@ -320,5 +413,96 @@ describe('BH-03 storage: renames that stay in one project or leave every open pr
     await flushAll(store);
     assert.deepEqual(holders(store, MOVED.id), [ALPHA.root]);
     assert.deepEqual(entryIn(store, ALPHA_FILE, MOVED.id), plain({ ...MOVED, path: outside }));
+  });
+});
+
+// BH-03, a chain of moves: the bookmark's file moves from alpha into beta, and before beta saves, on into gamma. Beta then can't settle
+// the first move: its file turns newer (its save is refused), or beta is retired. Beta no longer has the bookmark, but that is because it
+// moved on, not because the user removed it: alpha must not let go of it while no file of the chain holds it.
+const GAMMA = { name: 'gamma', root: '/w/gamma' };
+const THREE_PROJECTS = [ALPHA, BETA, GAMMA];
+const GAMMA_STORAGE_FOLDER = '/w/gamma/.vscode';
+const GAMMA_PATH = '/w/gamma/src/a.ts';
+
+/** How beta fails to settle the first move of the chain. */
+type BetaEnd = 'newer' | 'retired';
+
+/**
+ * Alpha holds the bookmark, beta's file is version 1, gamma has none; all three open in project mode, loaded. The file moves alpha → beta,
+ * then beta → gamma. Then beta ends as `end` says, gamma's storage folder refuses writes when `gammaFails`, every project flushes twice
+ * (a move that ends marks its source dirty again) and the window restarts.
+ */
+async function chainedMove(end: BetaEnd, gammaFails: boolean): Promise<TestStore> {
+  const fs = new FakeFileSystem(THREE_PROJECTS.map((project) => project.root));
+  fs.writeOutside(ALPHA_FILE, storageText(ALPHA, [MOVED]));
+  fs.writeOutside(BETA_FILE, storageText(BETA, [BETA_OWN]));
+  const store = testStore({ fs, projects: THREE_PROJECTS });
+  await store.load();
+  moveIntoBeta(store);
+  applyRenames(store, [{ oldPath: NEW_PATH, newPath: GAMMA_PATH }]);
+  assert.ok(store.openState(GAMMA.root).has(MOVED.id), 'the bookmark never reached gamma, so this test proves nothing');
+  if (gammaFails) {
+    fs.failWrites(GAMMA_STORAGE_FOLDER);
+  }
+  if (end === 'newer') {
+    fs.writeOutside(BETA_FILE, BETA_V2_TEXT);
+  } else {
+    store.retire(store.openState(BETA.root));
+  }
+  await store.flushEverything();
+  await flushAll(store);
+  store.dispose();
+  const next = testStore({ fs, projects: THREE_PROJECTS });
+  await next.load();
+  return next;
+}
+
+for (const end of ['newer', 'retired'] as const) {
+  const how = end === 'newer' ? "beta's file turns newer" : 'beta is retired';
+  describe(`BH-03: a bookmark moved alpha → beta → gamma before beta saves, then ${how}`, () => {
+    afterEach(disposeTestStores);
+
+    it('BH-03: the bookmark is in exactly one project after flush and restart', async () => {
+      const next = await chainedMove(end, false);
+      assert.equal(holders(next, MOVED.id).length, 1, `holders: ${JSON.stringify(holders(next, MOVED.id))}`);
+    });
+
+    it("BH-03: the bookmark is in exactly one project after flush and restart when gamma's folder can't be written", async () => {
+      const next = await chainedMove(end, true);
+      assert.equal(holders(next, MOVED.id).length, 1, `holders: ${JSON.stringify(holders(next, MOVED.id))}`);
+    });
+  });
+}
+
+// BH-03, `forgetMoves` with the latest row: the user relabels the moved bookmark in beta, then beta is retired before it saved. Alpha gets
+// the relabelled row back, under its own id and root. The test retires beta directly: every way the store retires an open project's state
+// saves it first when it is dirty, or keeps it (parked) when that save fails.
+describe('BH-03: a moved bookmark relabelled in beta, then beta retired before it saved', () => {
+  afterEach(disposeTestStores);
+
+  /** Alpha and beta open and loaded, the bookmark's file moves into beta, the user relabels it there, beta is retired, alpha flushes. */
+  async function relabelledThenRetired(): Promise<TestStore> {
+    const store = await start({ betaText: storageText(BETA, [BETA_OWN]) });
+    moveIntoBeta(store);
+    store.addBookmarks(BETA.root, [{ ...betaRow(store), label: LATER_LABEL }]);
+    store.retire(store.openState(BETA.root));
+    await store.flushState(store.openState(ALPHA.root));
+    return store;
+  }
+
+  it("BH-03: alpha's memory holds the relabelled row under alpha's id and root", async () => {
+    const store = await relabelledThenRetired();
+    assert.deepEqual(inMemory(store, ALPHA.root, MOVED.id), plain({ ...MOVED, path: NEW_PATH, label: LATER_LABEL }));
+  });
+
+  it("BH-03: alpha's file holds the relabelled row", async () => {
+    const store = await relabelledThenRetired();
+    assert.deepEqual(entryIn(store, ALPHA_FILE, MOVED.id), plain({ ...MOVED, path: NEW_PATH, label: LATER_LABEL }));
+  });
+
+  it('BH-03: after a restart the relabelled row is in alpha only', async () => {
+    const next = await restart(await relabelledThenRetired());
+    assert.deepEqual(holders(next, MOVED.id), [ALPHA.root]);
+    assert.deepEqual(inMemory(next, ALPHA.root, MOVED.id), plain({ ...MOVED, path: NEW_PATH, label: LATER_LABEL }));
   });
 });

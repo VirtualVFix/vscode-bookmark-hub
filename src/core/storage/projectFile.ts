@@ -20,7 +20,10 @@ export interface ProjectFileOptions {
   readonly project: ProjectInfo;
   readonly fs: StorageFileSystem;
   readonly log: Log;
-  /** In `project` mode: rewrite paths under a different stored `project.root` to `project.root` on load. */
+  /**
+   * Rewrite paths under a different stored `project.root` to `project.root` on load, bind every row to `project.root` and ask for a save.
+   * True for the file of a project this window knows by root, in any storage mode; false for an other project, which is read by its header.
+   */
   readonly rewriteMovedRoot: boolean;
   /** Waits before each retry of an unreadable file, so a file another program is still writing gets time to finish. Default `READ_RETRY_DELAYS_MS`; tests pass zeros. */
   readonly retryDelaysMs?: readonly number[];
@@ -47,7 +50,7 @@ type ReadOutcome =
   /** Declares a version above the newest this build knows, in a shape it can't read: left alone, with no bookmarks. */
   | { readonly kind: 'newer'; readonly stamp: FileStamp }
   | { readonly kind: 'unreadable'; readonly stamp: FileStamp }
-  | { readonly kind: 'ok'; readonly parsed: ParsedFile; readonly stamp: FileStamp };
+  | { readonly kind: 'ok'; readonly parsed: ParsedFile; readonly stamp: FileStamp; readonly text: string };
 
 /** What a good read means for memory. */
 interface Interpreted {
@@ -81,6 +84,11 @@ export class ProjectFile {
   /** The bookmarks last read from or written to disk: the base of the next merge. */
   private base: readonly Bookmark[] = [];
   private lastStamp: FileStamp | undefined;
+  /**
+   * The exact text of the file at `lastStamp`, from this window's last read or write. A stamp can match a file another program wrote (same
+   * size, same time), so `removeAfterMove` compares text too. Undefined when the file was gone or not read as text.
+   */
+  private lastText: string | undefined;
   private isWritable = true;
   private warnedNewerVersion = false;
   /** True after a failed recovery copy: the file on disk may hold what we couldn't read, so nothing is written over it until a copy works or it reads. */
@@ -139,24 +147,24 @@ export class ProjectFile {
     const outcome = await this.read();
     if (outcome.kind === 'missing') {
       this.base = [];
-      this.lastStamp = undefined;
+      this.remember(undefined, undefined);
       return { bookmarks: [], needsSave: false };
     }
     if (outcome.kind === 'newer') {
       this.base = [];
-      this.lastStamp = outcome.stamp;
+      this.remember(outcome.stamp, undefined);
       return { bookmarks: [], needsSave: false };
     }
     if (outcome.kind === 'unreadable') {
       await this.backUp('Starting with no bookmarks.');
       // The stamp of the broken file makes the next save overwrite it instead of merging against it.
       this.base = [];
-      this.lastStamp = outcome.stamp;
+      this.remember(outcome.stamp, undefined);
       return { bookmarks: [], needsSave: false };
     }
     const { bookmarks, rewritten, completed } = await this.interpret(outcome.parsed);
     this.base = bookmarks;
-    this.lastStamp = outcome.stamp;
+    this.remember(outcome.stamp, outcome.text);
     return { bookmarks: this.without(bookmarks, new Set(this.heldById.keys())), needsSave: rewritten || completed > 0 };
   }
 
@@ -201,7 +209,7 @@ export class ProjectFile {
           await fs.delete(this.path);
         }
         this.base = [];
-        this.lastStamp = undefined;
+        this.remember(undefined, undefined);
         // What is on disk now is ours, or nothing: the flag from a newer file's read, left by a write over an unreadable one, ends here.
         this.isWritable = true;
         return [];
@@ -209,12 +217,13 @@ export class ProjectFile {
       if (current === undefined) {
         await fs.createDirectory(nodePath.dirname(this.path));
       }
-      const written = await this.writeAtomically(serializeStorageFile(this.project, merged), isStale);
+      const text = serializeStorageFile(this.project, merged);
+      const written = await this.writeAtomically(text, isStale);
       if (written === undefined) {
         continue;
       }
       this.base = merged;
-      this.lastStamp = written.stamp;
+      this.remember(written.stamp, text);
       // The file is now one this build wrote at version 1, whatever the flag said about the file it replaced.
       this.isWritable = true;
       return this.without(merged, heldIds);
@@ -239,7 +248,7 @@ export class ProjectFile {
       return { bookmarks: ours, needsSave: false, readable: false };
     }
     if (outcome.kind === 'newer') {
-      this.lastStamp = outcome.stamp;
+      this.remember(outcome.stamp, undefined);
       return { bookmarks: ours, needsSave: false, readable: true };
     }
     const { wanted, heldIds } = this.withHeld(ours);
@@ -248,7 +257,11 @@ export class ProjectFile {
     const theirs = interpreted?.bookmarks ?? [];
     const merged = mergeById(this.base, wanted, theirs);
     this.base = theirs;
-    this.lastStamp = outcome.kind === 'ok' ? outcome.stamp : undefined;
+    if (outcome.kind === 'ok') {
+      this.remember(outcome.stamp, outcome.text);
+    } else {
+      this.remember(undefined, undefined);
+    }
     const completed = (interpreted?.completed ?? 0) > 0;
     return {
       bookmarks: this.without(merged, heldIds),
@@ -284,14 +297,15 @@ export class ProjectFile {
     }
     await this.fs.delete(this.path);
     this.base = [];
-    this.lastStamp = undefined;
+    this.remember(undefined, undefined);
   }
 
   /**
    * The cleanup of an old file after its bookmarks moved elsewhere: looks at the file on disk again instead of trusting what was read earlier.
-   * Throws and touches nothing when the stamp differs from the last read or write (another program replaced it), or when a fresh read finds
-   * a newer version. Else, with held entries it writes only those, so entries for another project's pending move survive; without them it
-   * deletes the file, with the recovery-copy rules of `deleteFile`.
+   * Throws and touches nothing when the stamp differs from the last read or write (another program replaced it), when a fresh read finds
+   * a newer version, or when it reads fine but its text differs from the one last read or written (or none was read, the file was unreadable) though the stamp matches. Else, with held entries it
+   * writes only those, so entries for another project's pending move survive; without them it deletes the file, with the recovery-copy
+   * rules of `deleteFile`.
    */
   async removeAfterMove(): Promise<void> {
     const current = await this.fs.stat(this.path);
@@ -308,12 +322,23 @@ export class ProjectFile {
       if ('stamp' in outcome && !sameStamp(outcome.stamp, this.lastStamp)) {
         throw this.changedSinceReadError();
       }
+      // A stamp is not content: a file of the same size and time can hold other bookmarks. The text must be the one this window last saw.
+      // A file that loaded unreadable has no text to match, so a readable file under its stamp is another file, not the one agreed on.
+      if (outcome.kind === 'ok' && outcome.text !== this.lastText) {
+        throw this.changedSinceReadError();
+      }
     }
     if (this.heldById.size > 0) {
       await this.save([]);
     } else {
       await this.deleteFile();
     }
+  }
+
+  /** Notes the stamp and the text of the file as this window now knows it. */
+  private remember(stamp: FileStamp | undefined, text: string | undefined): void {
+    this.lastStamp = stamp;
+    this.lastText = text;
   }
 
   /** The error `removeAfterMove` throws when another program replaced the file since it was last read or written. */
@@ -342,9 +367,10 @@ export class ProjectFile {
         return { kind: 'missing' };
       }
       try {
-        const parsed = parseStorageFile(await fs.readText(this.path));
+        const text = await fs.readText(this.path);
+        const parsed = parseStorageFile(text);
         if (parsed.ok) {
-          return { kind: 'ok', parsed, stamp };
+          return { kind: 'ok', parsed, stamp, text };
         }
         if (parsed.newerVersion !== undefined) {
           // No retry: text that parses as JSON isn't half a write.
@@ -385,13 +411,13 @@ export class ProjectFile {
     }
     if (outcome.kind === 'ok') {
       // Forget the stamp, so the save reads the file and merges with what it holds.
-      this.lastStamp = undefined;
+      this.remember(undefined, undefined);
     } else if (outcome.kind === 'unreadable') {
       await this.backUpOrThrow('Writing the bookmarks in memory over it.');
       // What a newer file's read left behind is stale: the file is unreadable now, and the copy of it exists.
       this.isWritable = true;
       // The stamp of the broken file makes the save write over it instead of merging against it.
-      this.lastStamp = outcome.stamp;
+      this.remember(outcome.stamp, undefined);
     }
     return 'settled';
   }
@@ -433,10 +459,17 @@ export class ProjectFile {
     }
     let bookmarks = parsed.bookmarks;
     let rewritten = false;
-    if (this.isWritable && rewriteMovedRoot && parsed.project.root !== project.root) {
-      log.info(`The project moved from ${parsed.project.root} to ${project.root}. Updating the paths in ${this.path}.`);
-      bookmarks = rebaseBookmarks(bookmarks, parsed.project.root, project.root, project.root);
-      rewritten = true;
+    if (rewriteMovedRoot && parsed.project.root !== project.root) {
+      if (this.isWritable) {
+        // The file belongs to this project whatever its header says (the folder moved, or the file was copied from another project), so
+        // its rows are this project's: paths under the header's root follow this root, and the next save writes the right header.
+        log.info(`The project root stored in ${this.path} is ${parsed.project.root}, but the file belongs to ${project.root}. Updating the paths and the header.`);
+        bookmarks = rebaseBookmarks(bookmarks, parsed.project.root, project.root, project.root);
+        rewritten = true;
+      } else {
+        // A file of a newer version is never written, so only the owner of its rows is settled, never its paths or header.
+        bookmarks = bookmarks.map((bookmark) => ({ ...bookmark, projectRoot: project.root }));
+      }
     }
     // After the rebase, so the line text comes from the file where it is now.
     bookmarks = await fillLineTexts(bookmarks, parsed.needLineText, (path) => this.readLineSource(path));

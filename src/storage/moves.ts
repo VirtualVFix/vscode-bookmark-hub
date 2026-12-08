@@ -63,7 +63,37 @@ export function settleMoves(core: StoreCore, target: ProjectState): void {
 }
 
 /**
+ * What goes back into the source for a move: the target's latest row of the bookmark (the user may have relabelled, kept or moved it since
+ * the rename) under the source's id and root. Undefined when the target no longer has it: the user removed it, and it stays removed.
+ */
+function latestForSource(move: PendingMove): Bookmark | undefined {
+  const latest = move.target.get(move.targetId);
+  return latest === undefined ? undefined : { ...latest, id: move.sourceId, projectRoot: move.source.root };
+}
+
+/**
+ * A chain of moves: the bookmark moved from `move.source` into `move.target`, and on from there into a third project before the target's
+ * file had it. `move.target` lacks it only because it moved on, so the source must not let go: it keeps holding the bookmark, with the
+ * path it has now, until the file of the project it went on to has it (`settleMoves` ends the move there). The target's own hold of the
+ * onward move ends, since the source now covers it. Returns whether such an onward move was found; then `move` is replaced and must not be ended.
+ */
+function followOnward(core: StoreCore, move: PendingMove): boolean {
+  const onward = core.moves.find((candidate) => candidate !== move && candidate.source === move.target && candidate.sourceId === move.targetId);
+  if (onward === undefined || move.source.retired) {
+    return false;
+  }
+  const held: Bookmark = { ...onward.bookmark, id: move.sourceId, projectRoot: move.source.root };
+  const next: PendingMove = { source: move.source, target: onward.target, sourceId: move.sourceId, targetId: onward.targetId, bookmark: held };
+  endMove(core, onward);
+  core.moves = core.moves.map((candidate) => (candidate === move ? next : candidate));
+  move.source.file.hold([held]);
+  core.markDirty(move.source);
+  return true;
+}
+
+/**
  * `target`'s file turned out to be of a newer version: the bookmarks that moved into it go back into their sources, with one warning.
+ * What goes back is the target's latest row, not the one from the rename; a row the user removed from the target stays removed.
  * Returns whether there were any, so the caller knows the warning was given.
  */
 export function revertMovesInto(core: StoreCore, target: ProjectState): boolean {
@@ -74,11 +104,16 @@ export function revertMovesInto(core: StoreCore, target: ProjectState): boolean 
   const roots = new Set<string>([target.root]);
   const paths = new Set<string>();
   for (const move of mine) {
-    target.delete(move.targetId);
-    if (!move.source.retired) {
-      move.source.set(move.bookmark);
+    const back = latestForSource(move);
+    if (back === undefined && followOnward(core, move)) {
       roots.add(move.source.root);
-      paths.add(move.bookmark.path);
+      continue;
+    }
+    target.delete(move.targetId);
+    if (!move.source.retired && back !== undefined) {
+      move.source.set(back);
+      roots.add(move.source.root);
+      paths.add(back.path);
     }
     finish(core, move);
   }
@@ -100,19 +135,22 @@ export function cancelMoveBack(core: StoreCore, from: ProjectState, bookmarkId: 
 
 /**
  * A state is retired: its moves end. A bookmark that moved into it is in its file, was removed by the user, or never got there: in the last
- * case it goes back into the source's memory with its new path (a copy at worst, never a loss) and the source stops holding it.
+ * case it goes back into the source's memory as the target's latest row has it (a copy at worst, never a loss) and the source stops holding it.
  */
 export function forgetMoves(core: StoreCore, state: ProjectState): void {
-  for (const move of [...core.moves]) {
-    if (move.source === state) {
-      removeMove(core, move);
-    } else if (move.target === state) {
-      const durable = state.file.synced.some((bookmark) => bookmark.id === move.targetId);
-      if (!durable && state.has(move.targetId) && !move.source.retired) {
-        move.source.set(move.bookmark);
-        core.emitter.fire({ projectRoots: [move.source.root], paths: [move.bookmark.path] });
-      }
-      finish(core, move);
+  // The moves into `state` first: one of them may follow a move out of `state` (a chain), which must still be there to be found.
+  for (const move of core.moves.filter((candidate) => candidate.target === state)) {
+    const durable = state.file.synced.some((bookmark) => bookmark.id === move.targetId);
+    const back = durable || move.source.retired ? undefined : latestForSource(move);
+    if (back !== undefined) {
+      move.source.set(back);
+      core.emitter.fire({ projectRoots: [move.source.root], paths: [back.path] });
+    } else if (!durable && followOnward(core, move)) {
+      continue;
     }
+    finish(core, move);
+  }
+  for (const move of core.moves.filter((candidate) => candidate.source === state)) {
+    removeMove(core, move);
   }
 }

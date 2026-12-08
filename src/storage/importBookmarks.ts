@@ -91,6 +91,7 @@ function skippedText(skipped: number, outsideBookmarks: number, outsideFiles: nu
  * Reads the `.vscode/bookmarks.json` files of the open folders and adds their bookmarks to the store. In Restricted Mode a file or a
  * bookmark whose real path is outside every open folder is left out without being read: `bookmarks.json` is data from the repository, and
  * its paths could point a read at any file of the user. The message says how many were left out and that trusting the workspace brings them in.
+ * A line that gets a bookmark while the line texts are read is looked at again right before the add and counts as skipped.
  */
 export async function importFromBookmarksJson(deps: ImportDeps): Promise<ImportResult> {
   const { store, fs, ui, log } = deps;
@@ -136,8 +137,13 @@ export async function importFromBookmarksJson(deps: ImportDeps): Promise<ImportR
     }
   }
   const outsideBookmarks = all.length - reachable.length;
-  const { toAdd, skipped } = planImport(reachable, (path, line) => store.bookmarksIn(path).some((bookmark) => bookmark.line === line));
-  const texts = await lineTexts(fs, toAdd);
+  const isTaken = (path: string, line: number): boolean => store.bookmarksIn(path).some((bookmark) => bookmark.line === line);
+  const planned = planImport(reachable, isTaken);
+  const texts = await lineTexts(fs, planned.toAdd);
+  // The reads above took time: a Toggle or another import may have taken a planned line. Looked at again with nothing awaited before `add`,
+  // so a line taken meanwhile keeps the bookmark that is there and counts as skipped.
+  const toAdd = planned.toAdd.filter((bookmark) => !isTaken(bookmark.path, bookmark.line));
+  const skipped = planned.skipped + (planned.toAdd.length - toAdd.length);
   const inputs: NewBookmark[] = toAdd.map((bookmark) => ({
     path: bookmark.path,
     line: bookmark.line,

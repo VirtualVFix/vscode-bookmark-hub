@@ -616,3 +616,281 @@ for (const layout of LAYOUTS) {
     });
   });
 }
+
+// BH-05, per-row check: one copy the target still shows as the first attempt wrote it used to vouch for every other row of the record.
+// A row whose copy is gone from the target only, or whose copy the target changed, was then skipped or removed by the retry, and the
+// source was emptied and deleted anyway. The retry must look at each mapped row.
+
+/** A bookmark alpha gets while the first write of the target is held, so the first attempt has a catch-up write to fail. */
+const LATE = bookmark('00000011', { line: 7, lineText: 'late' });
+/** The label the target's copy of A gets between the attempts, from the target's side. */
+const TARGET_EDIT = 'edited at the target';
+
+/** Alpha holds A and B; during the first attempt it gets LATE. */
+const TWO_ROWS: FirstAttempt = {
+  source: [A, B],
+  target: [OWN],
+  during: (store) => store.addBookmarks(ROOT, [LATE]),
+};
+
+/** Rewrites the target's file in place with `change` applied to its entries, the way another program would. */
+function rewriteTargetEntries(layout: Layout, fs: FakeFileSystem, change: (entries: { lineText: string; label?: string }[]) => { lineText: string; label?: string }[]): void {
+  const text = fs.textOf(targetFile(layout));
+  assert.ok(text !== undefined, 'the first attempt left no target file, so this test proves nothing');
+  const data = JSON.parse(text) as { bookmarks: { lineText: string; label?: string }[] };
+  data.bookmarks = change(data.bookmarks);
+  fs.writeOutside(targetFile(layout), JSON.stringify(data, null, 2) + '\n');
+}
+
+/** Restarts on `fs` and runs Relocate of alpha to `/w/moved` again, whatever its outcome. */
+async function retryAnyOutcome(layout: Layout, fs: FakeFileSystem): Promise<void> {
+  const store = await openStore(layout, fs);
+  await store.exclusive(() => relocateBookmarks(store, ROOT, NEW_ROOT)).catch(() => undefined);
+  await store.settledFully();
+  await store.flushAll();
+  store.dispose();
+}
+
+/** What a window opened on `fs` with alpha and `/w/moved` both open shows for each of them. */
+async function reopenedBoth(layout: Layout, fs: FakeFileSystem): Promise<{ source: PlainBookmark[]; target: PlainBookmark[] }> {
+  const store = await restartedStore({ fs, mode: layout.mode, folder: layout.folder, projects: [PROJECT, TARGET_PROJECT] });
+  return { source: store.openState(ROOT).list().map(plain), target: store.openState(NEW_ROOT).list().map(plain) };
+}
+
+for (const layout of LAYOUTS) {
+  describe(`BH-05: Relocate run again after the target lost one of two copied rows, ${layout.name}`, () => {
+    afterEach(disposeTestStores);
+
+    it('BH-05: keeps a source row whose copy was removed only at the target recoverable after the retry and a reopen', async () => {
+      const fs = await incompleteRelocate(layout, TWO_ROWS);
+      rewriteTargetEntries(layout, fs, (entries) => {
+        assert.equal(entries.filter((entry) => entry.lineText === B.lineText).length, 1, 'the first attempt wrote no copy of B, so this test proves nothing');
+        return entries.filter((entry) => entry.lineText !== B.lineText);
+      });
+      await retryAnyOutcome(layout, fs);
+      const { source, target } = await reopenedBoth(layout, fs);
+      const inTarget = copiesOf(target, B.lineText).length;
+      const inSource = source.filter((found) => found.id === B.id).length;
+      assert.ok(inTarget === 1 || inSource === 1, `B is lost: ${inTarget} copies in the target, ${inSource} in the source. Target: ${JSON.stringify(target)}, source: ${JSON.stringify(source)}`);
+    });
+
+    it("BH-05: deletes the source file only when the target's file holds a copy of every source row", async () => {
+      const fs = await incompleteRelocate(layout, TWO_ROWS);
+      rewriteTargetEntries(layout, fs, (entries) => entries.filter((entry) => entry.lineText !== B.lineText));
+      const sourceText = fs.textOf(sourceFile(layout));
+      assert.ok(sourceText !== undefined, 'the first attempt deleted the source, so this test proves nothing');
+      const sourceRows = bookmarksInText(sourceText);
+      await retryAnyOutcome(layout, fs);
+      if (fs.exists(sourceFile(layout))) {
+        return;
+      }
+      const target = targetBookmarks(layout, fs);
+      const missing = sourceRows.filter((row) => copiesOf(target, row.lineText).length !== 1).map((row) => row.lineText);
+      assert.deepEqual(missing, [], `the source file is gone, target: ${JSON.stringify(target)}`);
+    });
+  });
+
+  describe(`BH-05: Relocate run again after the target edited a copy whose source row was removed, ${layout.name}`, () => {
+    afterEach(disposeTestStores);
+
+    it("BH-05: keeps the target's edit of a copy after the retry and a reopen when the source removed that row", async () => {
+      const fs = await incompleteRelocate(layout, TWO_ROWS);
+      rewriteTargetEntries(layout, fs, (entries) => {
+        assert.equal(entries.filter((entry) => entry.lineText === A.lineText).length, 1, 'the first attempt wrote no copy of A, so this test proves nothing');
+        return entries.map((entry) => (entry.lineText === A.lineText ? { ...entry, label: TARGET_EDIT } : entry));
+      });
+      // The source removes A on its side, between the attempts.
+      fs.writeOutside(sourceFile(layout), storageText(PROJECT, [B, LATE]));
+      await retryAnyOutcome(layout, fs);
+      const { target } = await reopenedBoth(layout, fs);
+      assert.deepEqual(
+        copiesOf(target, A.lineText).map((found) => found.label),
+        [TARGET_EDIT],
+        `target: ${JSON.stringify(target)}`,
+      );
+    });
+  });
+}
+
+/** A bookmark the target project gets on its own while a fresh Relocate waits for its journal. */
+const TARGET_ADDED = bookmark('000000a7', { projectRoot: NEW_ROOT, path: `${NEW_ROOT}/src/added.ts`, line: 8, lineText: 'added at the target' });
+
+/**
+ * A journal that keeps records in memory like the test one. Its first `drop`, whatever it keeps, waits a turn the way a `globalState`
+ * write does, and `edit` runs during that wait, before the drop resolves.
+ */
+function journalEditingOnFirstDrop(edit: () => void): RelocateJournal {
+  let stored: unknown;
+  const book = new RelocateJournalBook({
+    read: () => stored,
+    write: (value) => {
+      stored = value;
+    },
+  });
+  let edited = false;
+  return {
+    get: (source, target) => book.get(source, target),
+    set: (record) => book.set(record),
+    drop: async (source, keepTarget) => {
+      if (!edited) {
+        edited = true;
+        await Promise.resolve();
+        edit();
+      }
+      return book.drop(source, keepTarget);
+    },
+    prune: (now) => book.prune(now),
+  };
+}
+
+for (const layout of LAYOUTS) {
+  describe(`BH-05: a fresh Relocate onto an open project that gets a bookmark while the journal is looked at, ${layout.name}`, () => {
+    afterEach(disposeTestStores);
+
+    it("BH-05: keeps a bookmark added to the target during the journal's wait", async () => {
+      const fs = new FakeFileSystem([ROOT, NEW_ROOT, STORE]);
+      fs.writeOutside(sourceFile(layout), storageText(PROJECT, [A, B]));
+      fs.writeOutside(targetFile(layout), storageText(TARGET_PROJECT, [OWN]));
+      const holder: { store?: TestStore } = {};
+      let editRan = false;
+      useJournal(
+        fs,
+        journalEditingOnFirstDrop(() => {
+          editRan = true;
+          holder.store?.addBookmarks(NEW_ROOT, [TARGET_ADDED]);
+        }),
+      );
+      const store = await restartedStore({ fs, mode: layout.mode, folder: layout.folder, projects: [PROJECT, TARGET_PROJECT] });
+      if (layout.mode === 'folder') {
+        await startLoadingOthers(store, false);
+      }
+      holder.store = store;
+      await store.exclusive(() => relocateBookmarks(store, ROOT, NEW_ROOT)).catch(() => undefined);
+      await store.settledFully();
+      await store.flushAll();
+      assert.ok(editRan, 'the journal was never dropped, so this test proves nothing');
+      assert.deepEqual(
+        targetBookmarks(layout, fs).filter((found) => found.id === TARGET_ADDED.id),
+        [plain(TARGET_ADDED)],
+        `target: ${JSON.stringify(targetBookmarks(layout, fs))}`,
+      );
+    });
+  });
+}
+
+// BH-05, the target's file lacks a row its memory had: another program removes B's copy from the target right after the first write, and a
+// catch-up save (alpha got LATE during that write) merges the removal in. The target's memory then lacks B too, so the old project is the
+// only place B is: the Relocate must stop as incomplete, keep the old project and its record, and a second Relocate must bring B back.
+
+/**
+ * Alpha (A, B) and the target (OWN) on disk. Relocate alpha to `/w/moved`; the first write of the target is held while alpha gets LATE, and
+ * right after that write lands, B's copy is removed from the target's file from outside. Returns the outcome with the store and disk.
+ */
+async function relocateWithOutsideRemoval(layout: Layout): Promise<{ fs: FakeFileSystem; store: TestStore; outcome: unknown }> {
+  const fs = new FakeFileSystem([ROOT, NEW_ROOT, STORE]);
+  fs.writeOutside(sourceFile(layout), storageText(PROJECT, [A, B]));
+  fs.writeOutside(targetFile(layout), storageText(TARGET_PROJECT, [OWN]));
+  const store = await openStore(layout, fs);
+  const target = targetFile(layout);
+  const release = fs.holdWrites(dirname(target));
+  let removed = false;
+  fs.afterRename(target, () => {
+    if (!removed) {
+      removed = true;
+      rewriteTargetEntries(layout, fs, (entries) => entries.filter((entry) => entry.lineText !== B.lineText));
+    }
+  });
+  const moving = store.exclusive(() => relocateBookmarks(store, ROOT, NEW_ROOT));
+  await until(() => fs.callsOf('writeText').some((call) => call.real.startsWith(`${dirname(target)}/`)), 'the first write of the target');
+  store.addBookmarks(ROOT, [LATE]);
+  release();
+  const outcome = await moving.catch((error: unknown) => error);
+  await store.settledFully();
+  fs.afterRename(target, () => undefined);
+  assert.ok(removed, 'the first write of the target never landed, so this test proves nothing');
+  return { fs, store, outcome };
+}
+
+for (const layout of LAYOUTS) {
+  describe(`BH-05: Relocate whose catch-up save takes in a removal of a copy at the target, ${layout.name}`, () => {
+    afterEach(disposeTestStores);
+
+    it('BH-05: reports the Relocate as incomplete', async () => {
+      const { outcome } = await relocateWithOutsideRemoval(layout);
+      assert.equal(incompleteOf(outcome), true, `outcome: ${String(outcome instanceof Error ? outcome.message : JSON.stringify(outcome))}`);
+    });
+
+    it("BH-05: keeps the old project's file with every one of its rows", async () => {
+      const { fs, store } = await relocateWithOutsideRemoval(layout);
+      await store.flushAll();
+      const text = fs.textOf(sourceFile(layout));
+      assert.ok(text !== undefined, `${sourceFile(layout)} is gone`);
+      assert.deepEqual(
+        bookmarksInText(text).map((row) => row.id),
+        [A.id, B.id, LATE.id],
+      );
+    });
+
+    it('BH-05: keeps the journal record of the move', async () => {
+      const { fs } = await relocateWithOutsideRemoval(layout);
+      assert.notEqual(journalOf(fs).get(sourceFile(layout), targetFile(layout)), undefined);
+    });
+
+    it("BH-05: a second Relocate puts B back in the target and deletes the old project's file", async () => {
+      const { fs, store } = await relocateWithOutsideRemoval(layout);
+      await store.flushAll();
+      store.dispose();
+      await retry(layout, fs);
+      const stored = targetBookmarks(layout, fs);
+      for (const kept of [A, B, LATE]) {
+        assert.equal(copiesOf(stored, kept.lineText).length, 1, `copies of ${kept.lineText} in the target: ${JSON.stringify(stored)}`);
+      }
+      assert.ok(!fs.exists(sourceFile(layout)), `${sourceFile(layout)} is still there`);
+    });
+  });
+}
+
+// BH-05, accepted limit: when the target edited every copy the first attempt wrote, no row is left that shows the record, so it is dropped and
+// the retry merges from scratch. Rows may then be there twice (an edited copy and a fresh one with a new id), but nothing is lost.
+
+/** The labels the target gives the copies of A and B between the attempts. */
+const A_EDITED_AT_TARGET = 'A edited at the target';
+const B_EDITED_AT_TARGET = 'B edited at the target';
+
+/** Whether `list` has a row of `row` (an old project's row) at its rebased path, with its line, column, label and line text. Ids may differ. */
+function hasRowOf(list: readonly PlainBookmark[], row: PlainBookmark): boolean {
+  const path = `${NEW_ROOT}${row.path.slice(ROOT.length)}`;
+  return list.some(
+    (found) => found.path === path && found.line === row.line && found.column === row.column && found.label === row.label && found.lineText === row.lineText,
+  );
+}
+
+for (const layout of LAYOUTS) {
+  describe(`BH-05: Relocate run again after the target edited every copied row, ${layout.name}`, () => {
+    afterEach(disposeTestStores);
+
+    it('BH-05: keeps every target edit and every source row when the target changed all copies (rows may be duplicated)', async () => {
+      const fs = await incompleteRelocate(layout, TWO_ROWS);
+      rewriteTargetEntries(layout, fs, (entries) => {
+        assert.equal(entries.filter((entry) => entry.lineText === A.lineText || entry.lineText === B.lineText).length, 2, 'the first attempt did not write both copies, so this test proves nothing');
+        return entries.map((entry) => {
+          if (entry.lineText === A.lineText) {
+            return { ...entry, label: A_EDITED_AT_TARGET };
+          }
+          return entry.lineText === B.lineText ? { ...entry, label: B_EDITED_AT_TARGET } : entry;
+        });
+      });
+      const sourceText = fs.textOf(sourceFile(layout));
+      assert.ok(sourceText !== undefined, 'the first attempt deleted the source, so this test proves nothing');
+      const sourceRows = bookmarksInText(sourceText);
+      await retryAnyOutcome(layout, fs);
+      const { target } = await reopenedBoth(layout, fs);
+      const labels = target.map((found) => found.label);
+      assert.ok(labels.includes(A_EDITED_AT_TARGET) && labels.includes(B_EDITED_AT_TARGET), `a target edit is lost, target: ${JSON.stringify(target)}`);
+      if (!fs.exists(sourceFile(layout))) {
+        const missing = sourceRows.filter((row) => !hasRowOf(target, row)).map((row) => row.lineText);
+        assert.deepEqual(missing, [], `the source file is gone but the target lacks these rows, target: ${JSON.stringify(target)}`);
+      }
+    });
+  });
+}

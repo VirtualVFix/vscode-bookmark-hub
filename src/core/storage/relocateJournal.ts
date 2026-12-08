@@ -135,17 +135,27 @@ export function serializeJournal(records: readonly RelocationRecord[]): unknown 
   }));
 }
 
+/** How the target shows one copy a Relocate wrote: as written, changed since (a target edit), or gone. */
+export type CopyState = 'unchanged' | 'diverged' | 'missing';
+
+/** The state of `copy` in the target, whose bookmarks by id are `targetById`. `targetId` is the id the copy was given there, undefined when it has none. */
+export function copyState(copy: Bookmark, targetId: string | undefined, targetById: ReadonlyMap<string, Bookmark>): CopyState {
+  const found = targetId === undefined ? undefined : targetById.get(targetId);
+  if (found === undefined) {
+    return 'missing';
+  }
+  return sameBookmark({ ...copy, id: found.id }, found) ? 'unchanged' : 'diverged';
+}
+
 /**
  * Whether the target's bookmarks still show what the record says the first attempt wrote: at least one copy is there under its mapped id
  * with its content. A file another program replaced, or one whose copies the user all changed, doesn't, and the record can't be trusted.
+ * This only decides whether the record is the target's story; the retry looks at every copy with `copyState`, so a single copy that
+ * matches never vouches for the others.
  */
 export function explainsTarget(record: RelocationRecord, targetBookmarks: readonly Bookmark[]): boolean {
   const byId = new Map(targetBookmarks.map((bookmark) => [bookmark.id, bookmark]));
-  return record.copied.some((copy) => {
-    const targetId = record.idsInTarget.get(copy.id);
-    const found = targetId === undefined ? undefined : byId.get(targetId);
-    return found !== undefined && sameBookmark({ ...copy, id: found.id }, found);
-  });
+  return record.copied.some((copy) => copyState(copy, record.idsInTarget.get(copy.id), byId) === 'unchanged');
 }
 
 /** A `RelocateJournal` over a `JournalBacking`. Each call reads and writes the backing in one step, so calls don't interleave. */

@@ -3,7 +3,7 @@ import { basename } from 'node:path';
 import { BackupFailedError, BoundaryError } from '../core/storage/errors';
 import { mergeById, sameBookmark, sameBookmarkSets } from '../core/storage/merge';
 import { sameStorageFile } from '../core/storage/realPaths';
-import { explainsTarget, type RelocationRecord } from '../core/storage/relocateJournal';
+import { copyState, explainsTarget, type RelocationRecord } from '../core/storage/relocateJournal';
 import { rebaseBookmarks } from '../core/storage/rewrite';
 import type { Bookmark } from '../model';
 import { mergeIncoming } from './mergeIncoming';
@@ -15,8 +15,10 @@ export interface RelocateOutcome {
   readonly moved: number;
   /** Name of the project that got the bookmarks. */
   readonly targetName: string;
-  /** True when a write of the latest edits failed: the bookmarks are in the target, but the old project and its file stay. Run it again. */
+  /** True when a write of the latest edits failed, or the target's file lacks a row of the old project: the old project and its file stay. Run it again. */
   readonly incomplete?: boolean;
+  /** With `incomplete`: `edits` when a write of the latest edits failed, `rows` when the target's file lacks a row of the old project. */
+  readonly reason?: 'edits' | 'rows';
   /** True when nothing moved because the old and the new root have the same storage file under two names. `moved: 0` alone can also mean the project was emptied meanwhile. */
   readonly sameFolder?: boolean;
 }
@@ -27,7 +29,10 @@ export interface RelocateOutcome {
  * Edits made to the old project while the target was being written go along. If the target can't be written, the copies are taken out again
  * and the error is thrown: nothing moved and no change is fired. If only a later write of those edits fails, the move is not finished:
  * the outcome says `incomplete`, the old project keeps its bookmarks and its file (its latest edits save there), and the target keeps what
- * it has for its own retry. Nothing moves when old and new root have the same storage file (two names of one folder): `moved` is 0 and `sameFolder` is true.
+ * it has for its own retry. The old project is emptied and its file removed only when the target's file holds a row for each of its bookmarks;
+ * else the outcome says `incomplete` too. A run that continues an unfinished one looks at each copy: one the target changed stays as the
+ * target has it, even when the old project removed or edited that bookmark, and one gone from the target that the old project still has is put back.
+ * Nothing moves when old and new root have the same storage file (two names of one folder): `moved` is 0 and `sameFolder` is true.
  * An old file that still holds bookmarks which moved into another project is not deleted: it is written with those entries only, until that project's file has them.
  * If the old file can't be deleted (or was replaced by another program since it was read, which leaves it as it is), a warning says so and the move still counts. Undefined, with a warning and nothing changed, when either file
  * was written by a newer version: such a file is never written or deleted, and copying out of it would leave duplicates behind on the next read.
@@ -85,11 +90,12 @@ export async function relocateBookmarks(core: StoreCore, oldRoot: string, newRoo
     }
     return refuseNewerFile(core, targetName);
   }
-  // What the target held before the copies went in: the state a failed move puts back.
+  const pair = { source: source.file.path, target: target.file.path };
+  const earlier = await earlierAttempt(core, pair, target);
+  // What the target held before the copies went in: the state a failed move puts back. Taken after the journal's awaits, with none
+  // between here and `replaceAll`, so a bookmark the target got during them stays.
   const previous = target.list();
   const targetWasDirty = target.dirty;
-  const pair = { source: source.file.path, target: target.file.path };
-  const earlier = await earlierAttempt(core, pair, previous);
   const first = earlier ? continueAttempt(previous, earlier, copied, newRoot) : mergeCopies(previous, copied, newRoot);
   const { idsInTarget } = first;
   target.replaceAll(first.all);
@@ -135,13 +141,22 @@ export async function relocateBookmarks(core: StoreCore, oldRoot: string, newRoo
         // open nor a loaded other project); running the relocation again copies them from the old project.
         core.logError(`Could not write the latest edits to ${target.file.path}`, error);
         core.emitter.fire({ projectRoots: [oldRoot, newRoot] });
-        return { moved: copied.length, targetName, incomplete: true };
+        return { moved: copied.length, targetName, incomplete: true, reason: 'edits' };
       }
     }
     // The target has everything: a later Relocate of this project starts from scratch, even if emptying the source fails below.
     await dropAttempts(core, pair.source);
     dropped = true;
   } while (source.version !== copiedVersion);
+  if (!targetFileHoldsAll(source, target, idsInTarget)) {
+    // The target's memory has every row but its file doesn't (a write another program undid, a copy removed at the target meanwhile): the
+    // old project is the only place that still has them, so it stays. The loop above always ends by dropping the record: it is put back
+    // so a retry restores the missing rows.
+    await recordAttempt(core, pair, recorded.copied, recorded.idsInTarget);
+    core.log.warn(`The file ${target.file.path} lacks some of the bookmarks moved from ${source.file.path}, so the old project is kept. Run Relocate Project again.`);
+    core.emitter.fire({ projectRoots: [oldRoot, newRoot] });
+    return { moved: copied.length, targetName, incomplete: true, reason: 'rows' };
+  }
   core.clearTimer(source);
   source.dirty = false;
   source.replaceAll([]);
@@ -171,8 +186,9 @@ interface RelocatePair {
 /**
  * The record of an unfinished earlier Relocate of this pair, when the target still shows what it wrote. Records of the same source for
  * other targets are dropped: that move was given up. A record the files can't explain is dropped too, with a log line.
+ * The target is looked at after the journal's wait, not before it.
  */
-async function earlierAttempt(core: StoreCore, pair: RelocatePair, targetBookmarks: readonly Bookmark[]): Promise<RelocationRecord | undefined> {
+async function earlierAttempt(core: StoreCore, pair: RelocatePair, target: ProjectState): Promise<RelocationRecord | undefined> {
   const journal = core.options.relocateJournal;
   if (!journal) {
     return undefined;
@@ -183,7 +199,7 @@ async function earlierAttempt(core: StoreCore, pair: RelocatePair, targetBookmar
     if (record === undefined) {
       return undefined;
     }
-    if (explainsTarget(record, targetBookmarks)) {
+    if (explainsTarget(record, target.list())) {
       return record;
     }
     core.log.info(`Ignored the record of an earlier move from ${pair.source} to ${pair.target}: the target no longer holds its copies.`);
@@ -271,7 +287,10 @@ function continueAttempt(
 }
 
 /**
- * The target after the old project changed from `before` to `after`: removed bookmarks are removed, edited ones replaced, new ones merged in.
+ * The target after the old project changed from `before` to `after`, looking at each copy on its own. A copy the target still has as
+ * written follows the old project: removed bookmarks are removed, edited ones replaced, new ones merged in. A copy the target changed
+ * since is the target's edit and stays, whatever the old project did to that bookmark. A copy that is gone from the target and whose
+ * bookmark the old project still has is put back, with the old project's latest content.
  * `idsInTarget` maps an id of the old project to the id its bookmark has in the target (they differ after a clash) and is updated.
  */
 function catchUp(
@@ -281,35 +300,65 @@ function catchUp(
   idsInTarget: Map<string, string>,
   root: string,
 ): Bookmark[] {
+  const currentById = new Map(current.map((bookmark) => [bookmark.id, bookmark]));
   const beforeById = new Map(before.map((bookmark) => [bookmark.id, bookmark]));
-  const afterIds = new Set(after.map((bookmark) => bookmark.id));
-  const gone = new Set<string>();
-  for (const bookmark of before) {
-    if (!afterIds.has(bookmark.id)) {
-      gone.add(idsInTarget.get(bookmark.id) ?? bookmark.id);
-      idsInTarget.delete(bookmark.id);
-    }
-  }
+  const gone = removedCopies(before, after, idsInTarget, currentById);
   const edited = new Map<string, Bookmark>();
-  const added: Bookmark[] = [];
+  // Bookmarks to merge into the target, each with the id of the old project it is tracked by. Restored ones carry the id they had in the target.
+  const incoming: { readonly sourceId: string; readonly bookmark: Bookmark }[] = [];
   for (const bookmark of after) {
     const old = beforeById.get(bookmark.id);
-    if (old !== undefined && sameBookmark(old, bookmark)) {
-      continue;
-    }
     const targetId = idsInTarget.get(bookmark.id);
-    if (targetId === undefined) {
-      added.push(bookmark);
-    } else {
+    const state = old === undefined || targetId === undefined ? undefined : copyState(old, targetId, currentById);
+    if (state === 'missing' && targetId !== undefined) {
+      // Gone from the target, still in the old project: put back, even when unchanged since the copy.
+      incoming.push({ sourceId: bookmark.id, bookmark: { ...bookmark, id: targetId } });
+    } else if (old !== undefined && sameBookmark(old, bookmark)) {
+      continue;
+    } else if (targetId === undefined) {
+      incoming.push({ sourceId: bookmark.id, bookmark });
+    } else if (state !== 'diverged') {
+      // A copy the target changed since is the target's edit and wins over the old project's.
       edited.set(targetId, { ...bookmark, id: targetId });
     }
   }
   const kept = current.filter((bookmark) => !gone.has(bookmark.id) && !edited.has(bookmark.id));
-  const merged = mergeCopies([...kept, ...edited.values()], added, root);
-  for (const [oldId, newId] of merged.idsInTarget) {
-    idsInTarget.set(oldId, newId);
-  }
+  const merged = mergeIncoming([...kept, ...edited.values()], incoming.map((entry) => entry.bookmark), root);
+  incoming.forEach((entry, index) => idsInTarget.set(entry.sourceId, merged.targetIds[index] ?? entry.bookmark.id));
   return merged.all;
+}
+
+/**
+ * The target ids of the copies to take out because the old project removed their bookmarks between `before` and `after`. A copy the
+ * target changed since stays. Every removed bookmark leaves `idsInTarget`, kept copy or not.
+ */
+function removedCopies(
+  before: readonly Bookmark[],
+  after: readonly Bookmark[],
+  idsInTarget: Map<string, string>,
+  currentById: ReadonlyMap<string, Bookmark>,
+): Set<string> {
+  const afterIds = new Set(after.map((bookmark) => bookmark.id));
+  const gone = new Set<string>();
+  for (const bookmark of before) {
+    if (!afterIds.has(bookmark.id)) {
+      const targetId = idsInTarget.get(bookmark.id) ?? bookmark.id;
+      if (copyState(bookmark, targetId, currentById) !== 'diverged') {
+        gone.add(targetId);
+      }
+      idsInTarget.delete(bookmark.id);
+    }
+  }
+  return gone;
+}
+
+/** Whether the target's file, as this window last read or wrote it, holds a row for every bookmark the old project has now, under the id its copy has there. */
+function targetFileHoldsAll(source: ProjectState, target: ProjectState, idsInTarget: ReadonlyMap<string, string>): boolean {
+  const inFile = new Set(target.file.synced.map((bookmark) => bookmark.id));
+  return source.list().every((bookmark) => {
+    const targetId = idsInTarget.get(bookmark.id);
+    return targetId !== undefined && inFile.has(targetId);
+  });
 }
 
 /** Writes the target project's file now and fails when that doesn't work. */

@@ -64,6 +64,15 @@ export function applyRenames(core: StoreCore, renames: readonly PathRename[]): v
   }
 }
 
+/**
+ * `applyRenames` after the structural work that is running or queued (startup, folder and settings changes, reload, relocate), in the order
+ * the renames were delivered. Applied at once, a rename could run while a project is still being read: memory has none of its bookmarks
+ * yet, so none follow the rename and the path in the file goes stale.
+ */
+export function queueRenames(core: StoreCore, renames: readonly PathRename[]): Promise<void> {
+  return core.exclusive(async () => applyRenames(core, renames));
+}
+
 /** Merges the leaving bookmarks into `target` and starts a move for each, so no source file lets go of one before `target`'s file has it. */
 function moveInto(core: StoreCore, target: ProjectState, leaving: readonly Leaving[]): void {
   const { all, targetIds } = mergeIncoming(

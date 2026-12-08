@@ -62,9 +62,11 @@ export async function relocateProject(deps: RelocateDeps, arg?: unknown): Promis
     }
     const { moved, targetName } = outcome;
     if (outcome.incomplete) {
-      ui.warn(
-        `The move of ${project.name} is not finished: the latest edits could not be written to ${targetName}. The bookmarks are still in ${project.name}. Run Relocate Project again.`,
-      );
+      const cause =
+        outcome.reason === 'rows'
+          ? `not every bookmark reached the file of ${targetName}`
+          : `the latest edits could not be written to ${targetName}`;
+      ui.warn(`The move of ${project.name} is not finished: ${cause}. The bookmarks are still in ${project.name}. Run Relocate Project again.`);
       return undefined;
     }
     if (moved === 0) {

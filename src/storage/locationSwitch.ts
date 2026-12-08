@@ -1,6 +1,6 @@
 // A change of `storage.mode` or `storage.folder`: ask whether to move the bookmarks, write them to the new location, switch over.
 import { sameStorageFile } from '../core/storage/realPaths';
-import { mergeById } from '../core/storage/merge';
+import { mergeById, sameBookmark } from '../core/storage/merge';
 import { errorMessage } from '../core/storage/messages';
 import type { Bookmark, StorageMode } from '../model';
 import { nextVersion, type ProjectState } from './projectState';
@@ -180,9 +180,9 @@ async function writeDestination(core: StoreCore, old: ProjectState, mode: Storag
   return { old, state, snapshot, version };
 }
 
-/** Whether `held` has every bookmark of `wanted` with the same id, path and line. A different bookmark with the same id doesn't count. */
+/** Whether `held` has every bookmark of `wanted` equal in every stored field, the label, color, text and who made it included. A bookmark with the same id and other content doesn't count. */
 function holdsAll(held: readonly Bookmark[], wanted: readonly Bookmark[]): boolean {
-  return wanted.every((bookmark) => held.some((other) => other.id === bookmark.id && other.path === bookmark.path && other.line === bookmark.line));
+  return wanted.every((bookmark) => held.some((other) => sameBookmark(other, bookmark)));
 }
 
 /**

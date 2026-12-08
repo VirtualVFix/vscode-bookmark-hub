@@ -178,6 +178,73 @@ describe('BH-17 residual storage: control, Move of two projects whose second des
   });
 });
 
+// BH-17, stored fields: a newer destination holding a bookmark with beta's id, path and line but other stored fields is not a durable
+// copy of it. Only ownership or only the label differs here; the Move must stop as for any destination that lacks the bookmark.
+/** Newer files at beta's destination that differ from beta's bookmark in one stored field. */
+const NEWER_DIVERGING: readonly { readonly name: string; readonly text: string }[] = [
+  { name: 'only its ownership (an agent mark)', text: storageText(BETA, [{ ...B1, source: 'agent' }], 2) },
+  { name: 'only its label', text: storageText(BETA, [{ ...B1, label: 'stale label' }], 2) },
+];
+
+for (const diverging of NEWER_DIVERGING) {
+  describe(`BH-17: Move onto a newer destination whose copy of beta's bookmark differs in ${diverging.name}`, () => {
+    afterEach(disposeTestStores);
+
+    it('BH-17: stays in project mode', async () => {
+      const { store } = await switchOntoNewer(diverging.text, 'move');
+      assert.equal(store.mode, 'project');
+    });
+
+    it("BH-17: keeps the first project's source file with its bytes", async () => {
+      const { fs, alphaText } = await switchOntoNewer(diverging.text, 'move');
+      assert.equal(fs.textOf(ALPHA_SOURCE), alphaText);
+    });
+
+    it("BH-17: keeps the second project's source file with its bytes", async () => {
+      const { fs, betaText } = await switchOntoNewer(diverging.text, 'move');
+      assert.equal(fs.textOf(BETA_SOURCE), betaText);
+    });
+
+    it("BH-17: keeps the newer destination's bytes", async () => {
+      const { fs } = await switchOntoNewer(diverging.text, 'move');
+      assert.equal(fs.textOf(BETA_DESTINATION), diverging.text);
+    });
+  });
+}
+
+describe('BH-17: Move onto a newer destination whose copy of an agent bookmark of beta matches it exactly (control)', () => {
+  afterEach(disposeTestStores);
+
+  /** Beta's source and the newer destination both hold beta's bookmark with its agent mark. */
+  async function switchWithAgentMatch(): Promise<Moved> {
+    const fs = new FakeFileSystem([ALPHA.root, BETA.root, STORE]);
+    const agentB1 = { ...B1, source: 'agent' as const };
+    const alphaText = storageText(ALPHA, [A1, A2]);
+    const betaText = storageText(BETA, [agentB1]);
+    fs.writeOutside(ALPHA_SOURCE, alphaText);
+    fs.writeOutside(BETA_SOURCE, betaText);
+    fs.writeOutside(BETA_DESTINATION, storageText(BETA, [agentB1], 2));
+    const store = testStore({ fs, projects: [ALPHA, BETA] });
+    await store.load();
+    store.settings.storageMode = 'folder';
+    store.settings.storageFolder = STORE;
+    store.ui.moveAnswer = 'move';
+    await store.exclusive(() => applySettings(store)).catch(() => undefined);
+    await store.settledFully();
+    return { store, fs, alphaText, betaText };
+  }
+
+  it('BH-17: control: switches to folder mode', async () => {
+    const { store } = await switchWithAgentMatch();
+    assert.equal(store.mode, 'folder', JSON.stringify(store.ui.warnings));
+  });
+
+  it("BH-17: control: deletes the first project's source file", async () => {
+    const { fs } = await switchWithAgentMatch();
+    assert.equal(fs.exists(ALPHA_SOURCE), false);
+  });
+});
+
 // A project whose new storage file is its old file under another name (here a link in the new folder to its project mode file) has
 // nothing to move: the switch leaves it out of the question and of the deletes. Its destination must not block the others either. When
 // that one file turned newer while the project has an added bookmark the file refused, the destination doesn't "hold all" the

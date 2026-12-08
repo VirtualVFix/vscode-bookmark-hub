@@ -12,7 +12,7 @@ import { announceForeignFiles, handleOtherFileEvent, otherFileNames, startLoadin
 import { byPosition, type ProjectState } from './projectState';
 import { relocateBookmarks, type RelocateOutcome } from './relocate';
 import { reloadAll } from './reload';
-import { applyRenames } from './renames';
+import { queueRenames } from './renames';
 import { noop, StoreCore, storageFilePath, type StoreOptions } from './storeCore';
 import type { StoredProjectChoice } from './ui';
 import { workspaceProjects } from './workspaceFolders';
@@ -74,12 +74,12 @@ export class FileBookmarkStore extends StoreCore implements BookmarkStore {
           this.later(() => applySettings(this));
         }
       }),
-      workspace.onDidRenameFiles((event) =>
-        applyRenames(
+      workspace.onDidRenameFiles((event) => {
+        queueRenames(
           this,
           event.files.map((file) => ({ oldPath: file.oldUri.fsPath, newPath: file.newUri.fsPath })),
-        ),
-      ),
+        ).catch((error: unknown) => this.logError('Could not apply a file rename', error));
+      }),
     );
     this.ready = this.exclusive(() => this.loadOpenProjects());
   }

@@ -3,19 +3,24 @@ import * as assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { Uri, workspace, WorkspaceEdit } from 'vscode';
+import type { BookmarkKey } from '../../../src/model';
 import {
   addBookmark,
   cleanupStorage,
+  delay,
   idsOnDisk,
   plain,
   projectStorageFile,
   readStorageFile,
   recordChanges,
   storageEnv,
+  storageFileText,
+  storedBookmark,
   stubUi,
   track,
   waitFor,
   writeDocument,
+  writeOutside,
 } from './helpers';
 
 const LINES = ['first line', 'second line', 'third line'];
@@ -127,5 +132,62 @@ describe('storage: renames', () => {
     }
     await store.flush();
     assert.ok(idsOnDisk(projectStorageFile(beta.root)).includes(bookmark.id), "beta's file doesn't hold the bookmark after its folder became writable");
+  });
+});
+
+/** Changes the workspace folders and waits until VS Code reports the change. Only folders after the first: changing it restarts extensions. */
+async function updateFolders(start: number, deleteCount: number, ...add: { readonly uri: Uri; readonly name?: string }[]): Promise<void> {
+  let subscription: { dispose(): void } | undefined;
+  const changed = new Promise<boolean>((resolve) => {
+    subscription = workspace.onDidChangeWorkspaceFolders(() => resolve(true));
+  });
+  try {
+    assert.equal(workspace.updateWorkspaceFolders(start, deleteCount, ...add), true, 'the workspace refused the change');
+    assert.ok(await Promise.race([changed, delay(5000).then(() => false)]), 'the workspace folders did not change');
+  } finally {
+    subscription?.dispose();
+  }
+}
+
+// BH-40: a rename that VS Code reports while a project is still being read must reach that project's bookmarks once the read is done.
+// Adding a folder makes the store read its storage file as structural work; the rename is reported right after the folder change.
+describe('storage: a rename while a project is being loaded', () => {
+  afterEach(cleanupStorage);
+
+  it('BH-40: moves the bookmark of a folder still being added, keeping its id and owner, also on disk', async () => {
+    const { store, alpha, beta, outside } = await storageEnv();
+    track(join(outside, '.vscode'));
+    const folder = scratchFolder(outside);
+    const from = writeDocument(join(folder, 'before.txt'), LINES);
+    const to = join(folder, 'after.txt');
+    const key: BookmarkKey = { projectRoot: outside, id: 'b40b40b4' };
+    writeOutside(
+      projectStorageFile(outside),
+      storageFileText({ name: 'outside', root: outside }, [storedBookmark(key.id, from, 1, { label: 'kept', lineText: 'second line' })]),
+    );
+    try {
+      await updateFolders(workspace.workspaceFolders?.length ?? 0, 0, { uri: Uri.file(outside) });
+      // The store started reading the added folder when VS Code reported the change; the rename is reported while that runs.
+      await rename(from, to);
+      await waitFor(() => store.get(key) !== undefined, 5000, 'the added folder to be loaded');
+      await waitFor(() => store.get(key)?.path === to, 5000, 'the bookmark path to follow the rename');
+      assert.deepEqual(
+        [store.get(key)?.id, store.get(key)?.projectRoot, store.get(key)?.label],
+        [key.id, outside, 'kept'],
+      );
+      await store.flush();
+      const stored = readStorageFile(projectStorageFile(outside)).bookmarks.find((entry) => entry.id === key.id);
+      assert.equal(stored?.path, to);
+    } finally {
+      const index = (workspace.workspaceFolders ?? []).findIndex((candidate) => candidate.uri.fsPath === outside);
+      if (index >= 0) {
+        await updateFolders(index, 1);
+      }
+      await waitFor(
+        () => store.openProjects().map((project) => project.root).join('|') === [alpha.root, beta.root].join('|'),
+        5000,
+        'the open projects to be alpha, beta again',
+      );
+    }
   });
 });

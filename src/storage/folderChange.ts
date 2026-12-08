@@ -53,10 +53,19 @@ function adoptMoves(core: StoreCore, other: ProjectState, state: ProjectState): 
  * `folder` mode), the order follows the folders and a renamed folder gives its project the new name. Fires one change when anything differs.
  * A removed project with edits its file doesn't have yet is never dropped: in `folder` mode it is an other project, else it is parked
  * (kept, out of sight) until a save works. A folder added again takes its parked project back, edits included.
+ * In Restricted Mode the line text of short entries comes only from the folders `wanted` names, for as long as this runs.
  */
 export async function applyWorkspaceFolders(core: StoreCore, wanted: readonly ProjectInfo[]): Promise<void> {
   // A first load of the other projects that is still running must not also pick up a folder that is added now.
   await core.othersLoading?.catch(noop);
+  await core.withReadRoots(
+    wanted.map((project) => project.root),
+    () => changeFolders(core, wanted),
+  );
+}
+
+/** The work of `applyWorkspaceFolders`, run with the read roots of the folders it moves to. */
+async function changeFolders(core: StoreCore, wanted: readonly ProjectInfo[]): Promise<void> {
   const wantedRoots = new Set(wanted.map((project) => project.root));
   const current = new Map(core.open.map((state) => [state.root, state]));
   const removed = core.open.filter((state) => !wantedRoots.has(state.root));
