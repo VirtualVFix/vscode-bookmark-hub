@@ -3,7 +3,7 @@
 
 > [README.md](../README.md): every Bookmark Hub feature, setting and limit
 
-Instructions for AI coding agents that read or add bookmarks in a project whose users run the Bookmark Hub extension (`virtualvfix.vscode-bookmark-hub`). Bookmark Hub keeps the bookmarks of a project in one JSON file, with absolute paths, and shows them in the editor and in a side bar. An agent can read that file to see what the user marked, and can write it to mark places for the user. The bookmarks an agent adds are marked `"source": "agent"`, so the user can tell them from their own. Follow these rules so the extension reads your file without a warning and keeps the bookmarks on the right lines.
+Instructions for AI coding agents that read or add bookmarks in a project whose users run the Bookmark Hub extension (`virtualvfix.vscode-bookmark-hub`). Bookmark Hub keeps the bookmarks of a project in one JSON file, with absolute paths once a window has completed each entry, and shows them in the editor and in a side bar. An agent can read that file to see what the user marked, and can write it to mark places for the user. The bookmarks an agent adds are marked `"source": "agent"`, so the user can tell them from their own. Follow these rules so the extension reads your file without a warning and keeps the bookmarks on the right lines.
 
 ## Links
 - [Bookmark Hub repository](https://github.com/VirtualVFix/vscode-bookmark-hub)
@@ -16,8 +16,8 @@ You can't run VS Code commands. Everything you do with bookmarks goes through th
 Use it when the user gives you a task in a project: a bug, a feature, a question about the code. The bookmarks show what the user cares about, so they point you to the code faster than a search. A label written as a request, like "Split this into two functions", is a task for you.
 
 1. Find the storage file (rules 2 to 4). When there is no file, the project has no bookmarks. Go on with your task.
-2. Parse the file and list the bookmarks. Lines and columns are 0-based, so add 1 when you quote them to the user (rule 16).
-3. Open the bookmarked files first and read the lines around each one. The `label` and `lineText` tell you what the user meant.
+2. Parse the file and list the bookmarks. Lines and columns are 0-based, so add 1 when you quote them to the user (rule 16). A relative `path` resolves against that file's `project.root`, never against your working folder.
+3. Open the bookmarked files first and read the lines around each one. The `label` and `lineText` tell you what the user meant. A short entry that no window has completed yet has no `lineText`, so read its line in the file.
 4. Bookmarks with `"source": "agent"` are from an earlier agent session. Treat them as notes of where that session was, not as the user's choices.
 5. A bookmark whose file doesn't exist stays in the file on purpose. Leave it and tell the user.
 
@@ -46,8 +46,22 @@ Use it in `folder` mode when the task involves a library or a sibling project th
 
 1. Check that `bookmarkHub.storage.mode` is `folder` (rule 2). In `project` mode each project keeps its file in its own `.vscode/` folder.
 2. Find the storage folder (rule 3) and list its `*.json` files. Each file's `project.root` says which project it holds. Open the one you need, or ask the user which project.
-3. Read it as in scenario 1. Paths are absolute, so you can open the files directly.
-4. Never write the file of another project unless the user asks (rule 14).
+3. Read it as in scenario 1. An entry in the full form has an absolute `path`, so you can open that file directly. A relative `path` of a short entry resolves against `project.root` of that file, never against your working folder, where a file of the same relative name may belong to your own project. A short entry that no window has completed yet has no `lineText`.
+4. To get the absolute path of every bookmark in a file, export `FILE` as the path of that file and run:
+
+   <!-- command: resolve-paths -->
+   ```sh
+   node -e '
+   const fs = require("fs");
+   const path = require("path");
+   const data = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+   for (const b of data.bookmarks) {
+     if (typeof b.path === "string") console.log(path.resolve(data.project.root, b.path));
+   }
+   ' "${FILE:?Set FILE to the storage file of the project.}"
+   ```
+
+5. Never write the file of another project unless the user asks (rule 14).
 
 ## Rules
 1. Bookmarks without `source` are the user's data. Read them freely. Change, move, relabel or remove them only when the user asks. Never reformat or clean up a file you were not asked to change. Bookmarks you add carry `"source": "agent"` (rule 7), also when the user asked for them, like "bookmark the entry points". The user keeps them with Keep as My Bookmark.
@@ -82,7 +96,7 @@ Use it in `folder` mode when the task involves a library or a sibling project th
    | Key | Rule |
    |-----|------|
    | `id` | 8 lowercase hex characters, unique in this file. Make one with `openssl rand -hex 4` and check that no bookmark has it |
-   | `path` | The absolute path of the bookmarked file. Never relative. It may be outside the project |
+   | `path` | The absolute path of the bookmarked file. Never relative in the full form (a short entry may have a relative one, rule 6). It may be outside the project |
    | `line` | A whole number from 0. The first line of the file is 0, so line 12 in the editor is `11` |
    | `column` | A whole number from 0. Use `0` when you don't have a reason for another column |
    | `label` | A short note on one line. Leave the key out when there is none. Never write an empty string |
@@ -101,30 +115,38 @@ Use it in `folder` mode when the task involves a library or a sibling project th
    | `lineText` | The trimmed text of that line, read from the file on disk. Empty when the file can't be read or has no such line. Also empty in Restricted Mode when the file's real path is outside the open folders: that file is not read |
    | `created` | The time the file was loaded |
 
-   A relative `path` is resolved against `project.root`, so `src/main.ts` works. Prefer relative paths in short entries: an absolute path must be spelled exactly like `project.root`, including the case of a Windows drive letter, or the bookmark never matches the open file. Lines are 0-based, as in rule 5. A `column` you do write must be a whole number from 0, or the entry is skipped. The extension then writes the file back once in full form and logs `Completed 2 short entries in <file>.` The file stays short until a VS Code window with the project loads it. Write the full form instead when you need to choose the `id`, the `column` or the `lineText`.
+   A relative `path` is resolved against the `project.root` of that file, never against your working folder, so `src/main.ts` works. A short entry that no window has completed yet has no `lineText`. Prefer relative paths in short entries: an absolute path must be spelled exactly like `project.root`, including the case of a Windows drive letter, or the bookmark never matches the open file. Lines are 0-based, as in rule 5. A `column` you do write must be a whole number from 0, or the entry is skipped. The extension then writes the file back once in full form and logs `Completed 2 short entries in <file>.` The file stays short until a VS Code window with the project loads it. Write the full form instead when you need to choose the `id`, the `column` or the `lineText`.
 7. `"source": "agent"` marks a bookmark an agent made. Write it on every bookmark you add, in the short and the full form. Keep it when you rewrite one of your entries. The only value is `"agent"`: the extension drops any other value, and `"source": "user"` does nothing. Never add it to a bookmark the user made. Never take it off one: that is the user's choice, with Keep as My Bookmark. A bookmark without `source` is the user's, even when an agent made it earlier. Leave it alone (rule 1).
 8. When you write full entries, write the file the way the extension does, so diffs stay small: 2-space indentation, one key per line, a final newline, and bookmarks sorted by `path`, then `line`, then `column`. Sort `path` as plain text, not by locale, so `Zed.ts` comes before `alpha.ts`. Short entries can go at the end of `bookmarks`, because the extension sorts them when it writes the file back. A new file for a project with no bookmarks is created with the first bookmark, and its folder (`.vscode/` or the storage folder) is created first when it is missing.
-9. One bookmark per line of a file. Check that no existing bookmark has the same `path` and `line` before you add one.
+9. One bookmark per line of a file. Check that no existing bookmark has the same `path` and `line` before you add one. Compare absolute paths: resolve a relative `path` against `project.root` first. The script in rule 11 makes this check for its own entry. When an agent entry lands on a line the user already marked, the extension keeps the user's bookmark. The agent bookmark moves to the nearest other free line with the same text, and is dropped only when there is none.
 10. In the full form, copy `lineText` from the file as it is when you write. The extension checks each bookmark against its `lineText` when the file opens in VS Code, and, for files already open, right after it reloads the storage file. It moves a bookmark whose line text doesn't match to the nearest line that has it. A wrong `lineText` makes the bookmark jump. A short entry gets the right text from the extension.
 11. Write safely. The extension watches the file and may write it too, so never leave it half written:
     1. Read the file right before you change it, and change only the bookmarks you were asked to.
     2. Write the whole new text to a temp file in the same folder, named like `<file>.<random>.tmp`. Don't end its name in `.json`: in `folder` mode every `.json` file in the folder is read as a project.
     3. Rename the temp file over the target (`mv` does this in one step), and only when the temp file was written in full. A failed write must leave the old file as it was.
 
-    Run from the project root, with `FILE` set to the storage file from rule 2. The script is for a file that already exists. For a missing file, write a new one (rule 8). It reads the file on disk and adds one short agent entry to what it finds, so every bookmark that was there, the user's included, stays. It stops without writing when the file is not valid JSON or has a `version` above `1` (rule 14). It uses Node.js. Any JSON tool works the same way, as long as it starts from the file on disk and never from a pasted copy of it. `set -e` stops the script when a step fails, so `mv` never runs after a failed write, and the `trap` removes a temp file that was left behind.
+    Export `FILE` as the storage file you found with rules 2 to 4, then run the script from the project root. It has no file of its own, so a stale copy in another folder is never written. The script stops with an error when `FILE` is unset or empty. The script is for a file that already exists. For a missing file, write a new one (rule 8). It reads the file on disk and adds one short agent entry to what it finds, so every bookmark that was there, the user's included, stays. It skips a line that already has a bookmark, whether that entry's `path` is absolute or relative, and tells you so: it prints a note, writes nothing and ends with status 0. It stops without writing when the file is not valid JSON or has a `version` above `1` (rule 14). It uses Node.js. Any JSON tool works the same way, as long as it starts from the file on disk and never from a pasted copy of it. `set -e` stops the script when a step fails, so `mv` never runs after a failed write, and the `trap` removes a temp file that was left behind.
 
     ```sh
     set -e
-    FILE=.vscode/bookmark-hub.json
+    : "${FILE:?Set FILE to the storage file you found with rules 2 to 4.}"
     TMP="$FILE.$(openssl rand -hex 4).tmp"
     trap 'rm -f "$TMP"' EXIT
     node -e '
     const fs = require("fs");
+    const path = require("path");
     const data = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
     if (data.version !== 1) { console.error("Not version 1: leave this file alone."); process.exit(1); }
-    data.bookmarks.push({ "path": "src/main.ts", "line": 41, "label": "Retry here", "source": "agent" });
+    const entry = { "path": "src/main.ts", "line": 41, "label": "Retry here", "source": "agent" };
+    const at = (p) => path.resolve(data.project.root, p);
+    if (data.bookmarks.some((b) => typeof b.path === "string" && at(b.path) === at(entry.path) && b.line === entry.line)) {
+      console.error("That line already has a bookmark: nothing written.");
+      process.exit(0);
+    }
+    data.bookmarks.push(entry);
     process.stdout.write(JSON.stringify(data, null, 2) + "\n");
     ' "$FILE" > "$TMP"
+    [ -s "$TMP" ] || exit 0
     mv "$TMP" "$FILE"
     ```
 
@@ -223,7 +245,7 @@ After a window loads the file, both entries are in the full form: each has an `i
 - Every `id` is 8 lowercase hex characters and unique in the file.
 - Every full entry has an absolute `path`. Every `line` and `column` is 0-based.
 - Every `lineText` in a full entry is the trimmed text of its line in the file as it is now.
-- No two bookmarks share a `path` and `line`.
+- No two bookmarks share a `path` and `line`, a relative `path` counted as resolved against `project.root`.
 - `created` values are UTC to the second, with a final `Z`.
 - Colors are among the six names.
 - A file you wrote in full form has its bookmarks sorted by path, line and column, 2-space indentation and a final newline.

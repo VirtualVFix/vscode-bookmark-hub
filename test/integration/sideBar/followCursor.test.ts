@@ -1,10 +1,10 @@
 // `bookmarkHub.sideBar.followCursor`: moving the cursor onto a bookmarked line selects its row without taking focus.
 import * as assert from 'node:assert/strict';
 import { commands, Selection, Uri, window, workspace, type Disposable, type TextEditor, type TreeView } from 'vscode';
-import { VIEW_CONTAINER_ID } from '../../../src/constants';
+import { COMMANDS, VIEW_CONTAINER_ID } from '../../../src/constants';
 import type { Log } from '../../../src/contracts';
 import type { SideBarNode } from '../../../src/core/sideBar/nodes';
-import { keyOf, type Bookmark } from '../../../src/model';
+import { keyOf, sameKey, type Bookmark } from '../../../src/model';
 import type { SideBarTestHooks } from '../../../src/sideBar';
 import { revealBookmarkAtCursor } from '../../../src/sideBar/followCursor';
 import { addBookmark, Cleanup, closeAllEditors, delay, fixtures, requireBookmarkRow, selectedIds, setSetting, sideBarFixture, waitFor } from './helpers';
@@ -96,6 +96,30 @@ function untilTypedOrFocusLost(editor: TextEditor, timeoutMs: number): TypedWait
 
 /** A log that drops everything. */
 const silentLog: Log = { info: () => undefined, warn: () => undefined, error: () => undefined };
+
+/** Side bar parts whose `settled()` waits for the real refresh and then for `release()`, so a test can act while a reveal waits. */
+function heldParts(hooks: SideBarTestHooks): { readonly parts: SideBarTestHooks; release(): void } {
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const parts: SideBarTestHooks = {
+    ...hooks,
+    settled: async () => {
+      await hooks.settled();
+      await gate;
+    },
+    // A spread leaves out a `Disposable`'s method. This copy owns nothing, so disposing it does nothing.
+    dispose: () => undefined,
+  };
+  return { parts, release: () => release() };
+}
+
+/** Opens the sample fixture in the active group, so the follow file's editor is no longer the active one. */
+async function switchToSample(): Promise<void> {
+  await window.showTextDocument(await workspace.openTextDocument(Uri.file(fixtures.sample())), { preview: false });
+  await waitFor('the sample file to be the active editor', () => window.activeTextEditor?.document.uri.fsPath === fixtures.sample());
+}
 
 describe('side bar follow cursor', () => {
   const cleanup = new Cleanup();
@@ -246,5 +270,101 @@ describe('side bar follow cursor', () => {
     await revealBookmarkAtCursor({ store, parts: hooks, view, log: silentLog }, editor);
 
     assert.deepEqual(reveals, []);
+  });
+
+  it('BH-46: an automatic reveal selects nothing when another editor became active while the refresh was pending', async () => {
+    const { store, hooks } = await sideBarFixture();
+    await setSetting(cleanup, 'sideBar.followCursor', true);
+    const run = addBookmark(store, cleanup, { path: fixtures.follow(), line: 7, column: 0, lineText: 'const pace = 20;' });
+    const editor = await openFollowFile(cleanup);
+    moveCursor(editor, 7);
+    await rowId(hooks, run);
+    const { view, reveals } = recordingView(true);
+    const held = heldParts(hooks);
+
+    const reveal = revealBookmarkAtCursor({ store, parts: held.parts, view, log: silentLog }, editor, { automatic: true });
+    await switchToSample();
+    held.release();
+    await reveal;
+
+    assert.deepEqual(reveals, [], 'a row was selected for an editor the user had left');
+  });
+
+  it('BH-46: an automatic reveal selects nothing when follow-cursor was turned off while the refresh was pending', async () => {
+    const { store, hooks } = await sideBarFixture();
+    await setSetting(cleanup, 'sideBar.followCursor', true);
+    const run = addBookmark(store, cleanup, { path: fixtures.follow(), line: 7, column: 0, lineText: 'const pace = 20;' });
+    const editor = await openFollowFile(cleanup);
+    moveCursor(editor, 7);
+    await rowId(hooks, run);
+    const { view, reveals } = recordingView(true);
+    const held = heldParts(hooks);
+
+    const reveal = revealBookmarkAtCursor({ store, parts: held.parts, view, log: silentLog }, editor, { automatic: true });
+    await setSetting(cleanup, 'sideBar.followCursor', false);
+    held.release();
+    await reveal;
+
+    assert.deepEqual(reveals, [], 'a row was selected after follow-cursor was turned off');
+  });
+
+  it('BH-46: an automatic reveal still selects the row when nothing changed while the refresh was pending', async () => {
+    const { store, hooks } = await sideBarFixture();
+    await setSetting(cleanup, 'sideBar.followCursor', true);
+    const run = addBookmark(store, cleanup, { path: fixtures.follow(), line: 7, column: 0, lineText: 'const pace = 20;' });
+    const editor = await openFollowFile(cleanup);
+    moveCursor(editor, 7);
+    const runId = await rowId(hooks, run);
+    const { view, reveals } = recordingView(true);
+    const held = heldParts(hooks);
+
+    const reveal = revealBookmarkAtCursor({ store, parts: held.parts, view, log: silentLog }, editor, { automatic: true });
+    held.release();
+    await reveal;
+
+    assert.deepEqual(
+      reveals.map((entry) => ({ id: entry.node.id, options: entry.options })),
+      [{ id: runId, options: { select: true, focus: false, expand: true } }],
+    );
+  });
+
+  it('BH-46: an explicit reveal still selects the row when follow-cursor was turned off while the refresh was pending', async () => {
+    const { store, hooks } = await sideBarFixture();
+    await setSetting(cleanup, 'sideBar.followCursor', true);
+    const run = addBookmark(store, cleanup, { path: fixtures.follow(), line: 7, column: 0, lineText: 'const pace = 20;' });
+    const editor = await openFollowFile(cleanup);
+    moveCursor(editor, 7);
+    const runId = await rowId(hooks, run);
+    const { view, reveals } = recordingView(true);
+    const held = heldParts(hooks);
+
+    const reveal = revealBookmarkAtCursor({ store, parts: held.parts, view, log: silentLog }, editor);
+    await setSetting(cleanup, 'sideBar.followCursor', false);
+    held.release();
+    await reveal;
+
+    assert.deepEqual(
+      reveals.map((entry) => entry.node.id),
+      [runId],
+      'the explicit reveal must not depend on follow-cursor',
+    );
+  });
+
+  it("BH-46: the side bar's Add selects the new bookmark's row with follow-cursor off", async () => {
+    const { store, hooks } = await sideBarFixture();
+    await setSetting(cleanup, 'sideBar.followCursor', false);
+    const follow = fixtures.follow();
+    const before = store.bookmarksIn(follow).map(keyOf);
+    cleanup.defer(() => store.remove(store.bookmarksIn(follow).filter((bookmark) => !before.some((key) => sameKey(key, bookmark))).map(keyOf)));
+    await showView(hooks);
+    const editor = await openFollowFile(cleanup);
+    moveCursor(editor, 4);
+
+    await commands.executeCommand(COMMANDS.sideBarAdd);
+
+    const added = store.bookmarksIn(follow).find((bookmark) => bookmark.line === 4);
+    assert.ok(added, 'precondition: Add made a bookmark on line 5');
+    const addedId = await rowId(hooks, added);
+    await waitFor("the new bookmark's row is selected", () => selectedIds(hooks.view.selection).includes(addedId));
   });
 });

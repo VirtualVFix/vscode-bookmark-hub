@@ -5,7 +5,7 @@ import { addChange, changedRanges, mapLineStart, type Span } from './ranges';
 import { relocate, type RelocateOptions } from './relocate';
 import { followReorderedText } from './reorder';
 import { trimmedLine } from './text';
-import { movedBetween, withPlace, type LineChange, type Moved, type TrackedBookmark } from './tracked';
+import { LineClaims, movedBetween, withPlace, type LineChange, type Moved, type TrackedBookmark } from './tracked';
 
 export type { Span } from './ranges';
 export type { LineChange, Moved, TrackedBookmark } from './tracked';
@@ -26,7 +26,8 @@ export interface EditOutcome {
 
 /**
  * Gives bookmarks removed by one change of the event one more try: VS Code's move line is a delete and an insert, so the
- * line's bookmark is gone before its text comes back. Returns the ones still unplaced.
+ * line's bookmark is gone before its text comes back. Returns the ones still unplaced. A user's bookmark may take the line
+ * an agent bookmark holds: that bookmark goes to the back of the queue to look for another line with its text.
  */
 function retryUnplaced(
   pending: readonly Unplaced[],
@@ -34,16 +35,44 @@ function retryUnplaced(
   ranges: readonly LineRange[],
   bookmarks: TrackedBookmark[],
 ): string[] {
-  const occupied = new Set(bookmarks.map((b) => b.line));
+  if (pending.length === 0) {
+    return [];
+  }
+  const claims = new LineClaims<TrackedBookmark>();
+  for (const b of bookmarks) {
+    claims.claim(b.line, b);
+  }
+  const queue = [...pending];
+  // Bookmarks the retry placed, by id, and ids of earlier ones a user's bookmark evicted.
+  const placed = new Map<string, TrackedBookmark>();
+  const evictedIds = new Set<string>();
   const removed: string[] = [];
-  for (const { bookmark, text, near } of pending) {
-    const line = nearestInRanges(ranges, near, (candidate) => !occupied.has(candidate) && trimmedLine(lines[candidate] ?? '') === text);
+  // An array iterator reads the length on each step, so the evicted bookmarks pushed below get their turn too.
+  for (const { bookmark, text, near } of queue) {
+    const line = nearestInRanges(ranges, near, (candidate) => claims.isFreeFor(candidate, bookmark) && trimmedLine(lines[candidate] ?? '') === text);
     if (line === undefined) {
       removed.push(bookmark.id);
-    } else {
-      occupied.add(line);
-      bookmarks.push(withPlace(bookmark, line, text));
+      continue;
     }
+    const here = withPlace(bookmark, line, text);
+    const evicted = claims.claim(line, here);
+    placed.set(here.id, here);
+    if (evicted !== undefined) {
+      placed.delete(evicted.id);
+      evictedIds.add(evicted.id);
+      queue.push({ bookmark: evicted, text: trimmedLine(lines[evicted.line] ?? ''), near: evicted.line });
+    }
+  }
+  // `bookmarks` is the caller's list, so it changes in place. No spread: a file may hold more bookmarks than a call takes arguments.
+  if (evictedIds.size > 0) {
+    const left = bookmarks.filter((b) => !evictedIds.has(b.id));
+    bookmarks.length = 0;
+    for (const b of left) {
+      bookmarks.push(b);
+    }
+  }
+  for (const b of placed.values()) {
+    bookmarks.push(b);
   }
   return removed;
 }

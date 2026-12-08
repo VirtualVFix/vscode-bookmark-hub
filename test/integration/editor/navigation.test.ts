@@ -2,8 +2,12 @@
 // Order of the fixture files: alpha/editor/lines.txt, alpha/editor/missing.txt (not on disk), alpha/editor/second.txt,
 // then beta/editor/other.txt.
 import * as assert from 'node:assert/strict';
-import { commands, ViewColumn, window } from 'vscode';
+import { existsSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { commands, Uri, ViewColumn, window, workspace } from 'vscode';
 import { COMMANDS } from '../../../src/constants';
+import type { BookmarkStore } from '../../../src/contracts';
 import { NO_BOOKMARKS_IN_FILE, NO_BOOKMARKS_TO_JUMP_TO, NO_MORE_BOOKMARKS } from '../../../src/editor/messages';
 import {
   addBookmarks,
@@ -16,11 +20,13 @@ import {
   messageMark,
   missingPath,
   openFixture,
+  projectRoot,
   setCursors,
   setSetting,
   sleep,
   textsSince,
   useEditorEnv,
+  waitFor,
 } from './helpers';
 import {
   bookmarkedFileReplacedByDirectory,
@@ -295,6 +301,178 @@ describe('editor: jump to next and previous, files changed on disk', () => {
       assert.notEqual(active.document.uri.fsPath, fixturePath(FILES.lines), 'the jump left lines.txt');
       assert.equal(`${active.selection.active.line}:${active.selection.active.character}`, '4:1');
       assert.equal(active.document.lineAt(4).text, 'second 4 black cat');
+    });
+  });
+});
+
+// BH-39: `outside/shared.txt` is bookmarked while it is in no folder, so alpha (the first project) holds its marks. Then
+// `outside/` is added as a folder: the file's folder says one project, its marks belong to another. Only folders after
+// the first are changed (changing the first restarts extensions), and every test puts the folders back to alpha, beta.
+describe('editor: jump to next and previous, a file whose folder was added after it was bookmarked', () => {
+  const env = useEditorEnv();
+  const lines = () => fixturePath(FILES.lines);
+  const other = () => fixturePath(FILES.other);
+  const outsideRoot = () => join(dirname(projectRoot('alpha')), 'outside');
+  const shared = () => join(outsideRoot(), 'shared.txt');
+
+  function openRoots(store: BookmarkStore): string[] {
+    return store.openProjects().map((project) => project.root);
+  }
+
+  /** Changes the workspace folders after the first and waits until the store lists `expected` as its open projects. */
+  async function updateFolders(expected: readonly string[], start: number, deleteCount: number, ...add: { readonly uri: Uri }[]): Promise<void> {
+    let subscription: { dispose(): void } | undefined;
+    const changed = new Promise<boolean>((resolve) => {
+      subscription = workspace.onDidChangeWorkspaceFolders(() => resolve(true));
+    });
+    try {
+      assert.equal(workspace.updateWorkspaceFolders(start, deleteCount, ...add), true, 'the workspace refused the change');
+      assert.ok(await Promise.race([changed, sleep(5000).then(() => false)]), 'the workspace folders did not change');
+    } finally {
+      subscription?.dispose();
+    }
+    await waitFor(() => openRoots(env.store).join('|') === expected.join('|'), `the open projects to be ${expected.join(', ')}, got ${openRoots(env.store).join(', ')}`);
+    // The store's change for the new folders reaches the editor a moment later.
+    await sleep(100);
+  }
+
+  /** Adds `outside/` after alpha and beta. */
+  async function addOutside(): Promise<void> {
+    await updateFolders([projectRoot('alpha'), projectRoot('beta'), outsideRoot()], workspace.workspaceFolders?.length ?? 0, 0, { uri: Uri.file(outsideRoot()) });
+  }
+
+  /** Removes `outside/` again, wherever it is, and waits until the open projects are alpha, beta. */
+  async function removeOutside(): Promise<void> {
+    const index = (workspace.workspaceFolders ?? []).findIndex((folder) => folder.uri.fsPath === outsideRoot());
+    if (index >= 0) {
+      await updateFolders([projectRoot('alpha'), projectRoot('beta')], index, 1);
+    }
+  }
+
+  /** Runs `test` with `outside/` added, then removes it and anything the store wrote into it. */
+  async function withOutsideFolder(test: () => Promise<void>): Promise<void> {
+    const storageFolder = join(outsideRoot(), '.vscode');
+    const hadStorageFolder = existsSync(storageFolder);
+    try {
+      await addOutside();
+      await test();
+    } finally {
+      await removeOutside();
+      if (!hadStorageFolder) {
+        await rm(storageFolder, { recursive: true, force: true });
+      }
+    }
+  }
+
+  /** Bookmarks `outside/shared.txt` on `lines` through the store, while no folder contains it. */
+  async function bookmarkShared(specs: readonly { line: number; column?: number }[]): Promise<void> {
+    const document = await workspace.openTextDocument(Uri.file(shared()));
+    const added = env.store.add(specs.map((spec) => ({ path: shared(), line: spec.line, column: spec.column ?? 0, lineText: document.lineAt(spec.line).text.trim() })));
+    assert.deepEqual(
+      added.map((bookmark) => bookmark.projectRoot),
+      specs.map(() => projectRoot('alpha')),
+      'precondition: alpha holds the marks of a file in no folder',
+    );
+  }
+
+  /** Fails unless the store still keeps the marks of `shared.txt` in alpha while the folder layout gives the file to `outside/`. */
+  function assertOwnerDiffersFromLayout(): void {
+    assert.equal(env.store.projectFor(shared())?.root, outsideRoot(), 'precondition: the folder layout gives shared.txt to outside');
+    const owners = env.store.bookmarksIn(shared()).map((bookmark) => bookmark.projectRoot);
+    assert.ok(owners.length > 0, 'precondition: shared.txt has marks');
+    assert.ok(
+      owners.every((owner) => owner === projectRoot('alpha')),
+      `precondition: alpha still holds the marks of shared.txt, got ${owners.join(', ')}`,
+    );
+  }
+
+  async function openShared(): Promise<void> {
+    const document = await workspace.openTextDocument(Uri.file(shared()));
+    await window.showTextDocument(document, { preview: false });
+  }
+
+  async function jump(command: string, expected: string): Promise<void> {
+    await assert.doesNotReject(Promise.resolve(commands.executeCommand(command)), `${command} failed`);
+    await eventually(() => assert.equal(cursorOf(window.activeTextEditor), expected));
+  }
+
+  /** Runs `command`, expects the "no more" message and the cursor to stay at `stays`. */
+  async function jumpStops(command: string, stays: string): Promise<void> {
+    const mark = messageMark(env.hooks);
+    await commands.executeCommand(command);
+    await sleep(200);
+    assert.equal(cursorOf(window.activeTextEditor), stays);
+    assert.deepEqual(textsSince(env.hooks, mark), [NO_MORE_BOOKMARKS]);
+  }
+
+  it('BH-39: navigateThroughAllFiles off and wrap off: Next and Previous go through the marks of the file', async () => {
+    assertStoreEmpty(env.store);
+    await setSetting('navigateThroughAllFiles', false);
+    await setSetting('wrapNavigation', false);
+    await bookmarkShared([{ line: 0 }, { line: 2 }]);
+    await withOutsideFolder(async () => {
+      assertOwnerDiffersFromLayout();
+      await openShared();
+      const editor = window.activeTextEditor;
+      assert.ok(editor, 'shared.txt is open');
+      setCursors(editor, [1, 0]);
+      await jump(COMMANDS.jumpToNext, at(shared(), 2, 0));
+      await jumpStops(COMMANDS.jumpToNext, at(shared(), 2, 0));
+      await jump(COMMANDS.jumpToPrevious, at(shared(), 0, 0));
+      await jumpStops(COMMANDS.jumpToPrevious, at(shared(), 0, 0));
+    });
+  });
+
+  it('BH-39: wrap off: Next goes from lines.txt through shared.txt into beta and stops, Previous comes back and stops', async () => {
+    assertStoreEmpty(env.store);
+    await setSetting('wrapNavigation', false);
+    await addBookmarks(env.store, FILES.lines, [{ line: 2 }]);
+    await bookmarkShared([{ line: 1 }]);
+    await addBookmarks(env.store, FILES.other, [{ line: 1, column: 3 }]);
+    await withOutsideFolder(async () => {
+      assertOwnerDiffersFromLayout();
+      const editor = await openFixture(FILES.lines);
+      setCursors(editor, [0, 0]);
+      await jump(COMMANDS.jumpToNext, at(lines(), 2, 0));
+      await jump(COMMANDS.jumpToNext, at(shared(), 1, 0));
+      await jump(COMMANDS.jumpToNext, at(other(), 1, 3));
+      await jumpStops(COMMANDS.jumpToNext, at(other(), 1, 3));
+      await jump(COMMANDS.jumpToPrevious, at(shared(), 1, 0));
+      await jump(COMMANDS.jumpToPrevious, at(lines(), 2, 0));
+      await jumpStops(COMMANDS.jumpToPrevious, at(lines(), 2, 0));
+    });
+  });
+
+  it('BH-39: with the folders reordered around shared.txt, Next and Previous visit each mark once per cycle', async () => {
+    assertStoreEmpty(env.store);
+    await addBookmarks(env.store, FILES.lines, [{ line: 2 }]);
+    await bookmarkShared([{ line: 1 }]);
+    await addBookmarks(env.store, FILES.other, [{ line: 1, column: 3 }]);
+    // alpha's marks come first in any order of the folders after alpha: lines.txt, then shared.txt, then beta's other.txt.
+    const forward = [at(shared(), 1, 0), at(other(), 1, 3), at(lines(), 2, 0)];
+    const backward = [at(other(), 1, 3), at(shared(), 1, 0), at(lines(), 2, 0)];
+    await withOutsideFolder(async () => {
+      for (const layout of ['alpha, beta, outside', 'alpha, outside, beta']) {
+        if (layout === 'alpha, outside, beta') {
+          // beta leaves and comes back, and reads its marks from its storage file: they must be on disk first.
+          await env.store.flush();
+          await updateFolders([projectRoot('alpha'), outsideRoot(), projectRoot('beta')], 1, 2, { uri: Uri.file(outsideRoot()) }, { uri: Uri.file(projectRoot('beta')) });
+          await waitFor(() => env.store.bookmarksIn(other()).length > 0, 'beta to read the mark of other.txt again');
+        }
+        assertOwnerDiffersFromLayout();
+        const editor = await openFixture(FILES.lines);
+        setCursors(editor, [2, 0]);
+        for (const [step, expected] of forward.entries()) {
+          await jump(COMMANDS.jumpToNext, expected).catch((error: unknown) => {
+            throw new Error(`folders ${layout}, Next step ${step}: ${String(error)}`);
+          });
+        }
+        for (const [step, expected] of backward.entries()) {
+          await jump(COMMANDS.jumpToPrevious, expected).catch((error: unknown) => {
+            throw new Error(`folders ${layout}, Previous step ${step}: ${String(error)}`);
+          });
+        }
+      }
     });
   });
 });

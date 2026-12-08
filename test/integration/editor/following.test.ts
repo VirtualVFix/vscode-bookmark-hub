@@ -1,6 +1,8 @@
 // Bookmarks follow real edits in the editor: VS Code's own commands, workspace edits, undo and redo.
 import * as assert from 'node:assert/strict';
-import { commands, Position, Range, Selection, TabInputText, ViewColumn, window, WorkspaceEdit, workspace } from 'vscode';
+import { commands, Position, Range, Selection, TabInputText, ViewColumn, window, WorkspaceEdit, workspace, type TextDocument } from 'vscode';
+import type { BookmarkStore } from '../../../src/contracts';
+import { keyOf, type Bookmark } from '../../../src/model';
 import {
   addBookmarks,
   bookmarksOf,
@@ -512,5 +514,115 @@ describe('editor: following edits', () => {
     await env.store.reload();
     await eventually(() => assert.equal(current(env.store, bookmark).line, 3));
     assert.equal(current(env.store, bookmark).lineText, '03 date palm');
+  });
+});
+
+/** Adds a bookmark on `line` of `path` through the store and marks it as an agent's, as an agent's write would. */
+function addAgentMark(store: BookmarkStore, path: string, line: number, lineText: string, label: string): Bookmark {
+  const [added] = store.add([{ path, line, column: 0, lineText, label }]);
+  assert.ok(added, `the store did not add a bookmark to ${path}`);
+  store.update([{ key: keyOf(added), patch: { source: 'agent' } }]);
+  const marked = current(store, added);
+  assert.equal(marked.source, 'agent', 'precondition: the bookmark is an agent bookmark');
+  return marked;
+}
+
+// BH-36: an undo that brings a user bookmark back onto the line an agent bookmark holds gives the line to the user's,
+// and a redo of the same edit gives the agent bookmark back. An undo of a line delete re-inserts the line, so no mark sits
+// on it: the agent bookmark gets there only by being held on the last line the undo writes (keepOnLineDelete on).
+describe('editor: following edits, an undo that gives a user bookmark the line an agent bookmark holds (BH-36)', () => {
+  const env = useEditorEnv();
+
+  interface Evicting {
+    readonly document: TextDocument;
+    readonly mine: Bookmark;
+    readonly agents: Bookmark;
+  }
+
+  /**
+   * Lines 4 and 5 replaced by one line `zzz` with keepOnLineDelete off: the user bookmark on line 5 is removed into the
+   * history. An agent bookmark goes on line 4 (`zzz`), and keepOnLineDelete is turned on. Then Undo: the agent bookmark,
+   * whose text the undo replaces, is held on the last line the undo writes, line 5, where the user bookmark comes back.
+   */
+  async function undoOntoAgentMark(): Promise<Evicting> {
+    await setSetting('keepOnLineDelete', false);
+    const document = (await openFixture(FILES.lines)).document;
+    const [mine] = await addBookmarks(env.store, FILES.lines, [{ line: 5, column: 2, label: 'mine', color: 'green' }]);
+    assert.ok(mine);
+    const editor = await focusEditor(document);
+    assert.ok(
+      await editor.edit((builder) => builder.replace(new Range(4, 0, 5, document.lineAt(5).text.length), 'zzz'), { undoStopBefore: true, undoStopAfter: true }),
+    );
+    assert.equal(document.lineAt(4).text, 'zzz');
+    assert.equal(document.lineAt(5).text, '06 grape vine');
+    await eventually(() => assert.equal(env.store.get(mine), undefined, 'the replace removed the user bookmark'));
+    assert.equal(env.hooks.removedHistorySize(fixturePath(FILES.lines)), 1);
+
+    const agents = addAgentMark(env.store, fixturePath(FILES.lines), 4, 'zzz', 'agent note');
+    await setSetting('keepOnLineDelete', true);
+    await pressKey(document, 'undo');
+    assert.equal(document.lineAt(4).text, '04 elder flower');
+    assert.equal(document.lineAt(5).text, '05 fig leaf');
+    return { document, mine, agents };
+  }
+
+  it('undo brings the user bookmark back with its id, label and color onto the line the agent bookmark was held on, and removes the agent bookmark', async () => {
+    const { mine, agents } = await undoOntoAgentMark();
+    await eventually(() => assert.ok(env.store.get(mine), 'the user bookmark is back after undo'));
+    const back = current(env.store, mine);
+    assert.equal(back.id, mine.id);
+    assert.equal(back.line, 5);
+    assert.equal(back.column, 2);
+    assert.equal(back.label, 'mine');
+    assert.equal(back.color, 'green');
+    assert.equal(back.created, mine.created);
+    assert.equal(back.source, undefined, 'still the user bookmark');
+    assert.equal(env.store.get(agents), undefined, 'the agent bookmark gave the line up');
+    assert.deepEqual(
+      bookmarksOf(env.store, FILES.lines).map((bookmark) => [bookmark.id, bookmark.line]),
+      [[mine.id, 5]],
+    );
+  });
+
+  it('redo of the edit removes the user bookmark again and brings back the agent bookmark the undo evicted, with its id and label', async () => {
+    const { document, mine, agents } = await undoOntoAgentMark();
+    await eventually(() => assert.ok(env.store.get(mine), 'the user bookmark is back after undo'));
+    await eventually(() => assert.equal(env.store.get(agents), undefined, 'the undo evicted the agent bookmark'));
+
+    await setSetting('keepOnLineDelete', false);
+    await pressKey(document, 'redo');
+    assert.equal(document.lineAt(4).text, 'zzz');
+    await eventually(() => assert.equal(env.store.get(mine), undefined, 'the redo removed the user bookmark again'));
+    await eventually(() => assert.ok(env.store.get(agents), 'the agent bookmark is back after redo'));
+    const back = current(env.store, agents);
+    assert.equal(back.id, agents.id);
+    assert.equal(back.line, 4);
+    assert.equal(back.lineText, 'zzz');
+    assert.equal(back.label, 'agent note');
+    assert.equal(back.source, 'agent');
+    assert.equal(back.created, agents.created);
+  });
+
+  it('undo of a line delete pushes an agent bookmark on the next line down and keeps it, and redo moves it back (no eviction)', async () => {
+    // The plain case: the undo re-inserts the deleted line above the agent bookmark, so the two never share a line.
+    await setSetting('keepOnLineDelete', false);
+    const [mine] = await addBookmarks(env.store, FILES.lines, [{ line: 5, label: 'mine' }]);
+    assert.ok(mine);
+    const document = (await openFixture(FILES.lines)).document;
+    await pressKey(document, 'editor.action.deleteLines', { cursors: [[5, 0]] });
+    await eventually(() => assert.equal(env.store.get(mine), undefined));
+    assert.equal(document.lineAt(5).text, '06 grape vine');
+    const agents = addAgentMark(env.store, fixturePath(FILES.lines), 5, '06 grape vine', 'agent note');
+
+    await pressKey(document, 'undo');
+    await eventually(() => assert.equal(current(env.store, mine).line, 5));
+    assert.equal(current(env.store, mine).label, 'mine');
+    assert.equal(current(env.store, agents).line, 6);
+    assert.equal(current(env.store, agents).lineText, '06 grape vine');
+
+    await pressKey(document, 'redo');
+    await eventually(() => assert.equal(env.store.get(mine), undefined));
+    await eventually(() => assert.equal(current(env.store, agents).line, 5));
+    assert.equal(current(env.store, agents).source, 'agent');
   });
 });

@@ -1,6 +1,7 @@
 // Section B's entry point: decorations, following edits, the context key and the editor commands.
 import { ExtensionMode } from 'vscode';
 import type { ActivateEditor } from '../contracts';
+import { createCaptureGate } from './capture';
 import { Decorations } from './decorations';
 import { LinesWithBookmarks } from './contextKeys';
 import { registerClearCommands } from './clearCommands';
@@ -17,17 +18,20 @@ import { createEditorUi, recorderFor } from './ui';
 
 /** Sets up decorations, following edits, and the editor commands. */
 export const activateEditor: ActivateEditor = (context, store, outputLog) => {
+  // The test hooks, and what they need, exist only in Test mode: they can change how the window behaves.
+  const testMode = context.extensionMode === ExtensionMode.Test;
   // Only tests read the log back, so a normal session keeps no copy of it.
   const logged: EditorLoggedLine[] = [];
-  const log = context.extensionMode === ExtensionMode.Test ? recordingEditorLog(outputLog, logged) : outputLog;
+  const log = testMode ? recordingEditorLog(outputLog, logged) : outputLog;
   const recorder = recorderFor(context.extensionMode);
   const ui = createEditorUi(recorder);
   const services: EditorServices = { store, ui, log };
 
   const decorations = new Decorations(store);
-  const following = new FollowingEdits(store, log);
+  const capture = createCaptureGate(store, testMode);
+  const following = new FollowingEdits(store, log, capture.gate);
   const lines = new LinesWithBookmarks(store);
-  context.subscriptions.push(decorations, following, lines);
+  context.subscriptions.push(decorations, capture, following, lines);
 
   registerToggleCommands(context, services);
   registerEditCommands(context, services);
@@ -37,6 +41,10 @@ export const activateEditor: ActivateEditor = (context, store, outputLog) => {
   registerClearCommands(context, services);
   registerExportCommand(context, services);
 
+  const setTrustedForTests = capture.setTrustedForTests;
+  if (!testMode || setTrustedForTests === undefined) {
+    return {};
+  }
   const testHooks: EditorTestHooks = {
     ui,
     decorations: () => decorations.snapshotsOfVisibleEditors(),
@@ -46,6 +54,13 @@ export const activateEditor: ActivateEditor = (context, store, outputLog) => {
     logged,
     linesWithBookmarks: () => lines.current(),
     removedHistorySize: (path) => following.historySize(path),
+    pendingRenames: () => following.pendingRenames(),
+    setTrustedForTests,
+    captureChecked: (path) => {
+      // Asking first starts the check, so there is one to wait for.
+      capture.gate.allows(path);
+      return capture.gate.whenChecked(path);
+    },
   };
   return { testHooks };
 };

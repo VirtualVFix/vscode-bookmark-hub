@@ -4,6 +4,7 @@ import * as assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { commands, QuickPickItemKind, Selection, ThemeIcon, type QuickPickItem, type Uri } from 'vscode';
 import { COMMANDS } from '../../../src/constants';
+import { AGENT_TOOLTIP_LINE } from '../../../src/core/agent/text';
 import { agentIconSvg, bookmarkIconSvg, iconColors, NAMED_COLOR_VALUES, type IconColors } from '../../../src/core/icons';
 import { keyOf, type BookmarkColor, type BookmarkKey, type ProjectInfo, type StoredBookmark } from '../../../src/model';
 import { readSettings } from '../../../src/shared/settings';
@@ -243,6 +244,63 @@ describe('agent: Clear Agent Bookmarks from an open project row', () => {
     await commands.executeCommand(COMMANDS.clearAgentBookmarks, projectTarget(openProject('alpha'), true));
     assert.deepEqual(asked, []);
     assert.deepEqual(inAlpha.map(state), ['gone', 'gone']);
+  });
+
+  /**
+   * Arguments a caller could pass that are not a project row: none of them may widen to the palette's scope. Built when
+   * the test runs, since the workspace folders are read then.
+   */
+  const MALFORMED_ARGUMENTS: readonly { readonly name: string; readonly arg: () => unknown }[] = [
+    { name: 'a project target without a project', arg: () => ({ kind: 'project' }) },
+    { name: 'a project target whose project has no root', arg: () => ({ kind: 'project', project: { name: 'alpha' }, open: true }) },
+    { name: 'a project target without open', arg: () => ({ kind: 'project', project: openProject('alpha') }) },
+    { name: 'a string', arg: () => 'alpha' },
+    { name: 'a number', arg: () => 42 },
+  ];
+
+  for (const { name, arg } of MALFORMED_ARGUMENTS) {
+    it(`BH-41: ${name} as the argument changes neither open project`, async () => {
+      await setSetting('confirmClear', 'never');
+      const { inAlpha, userInAlpha, inBeta } = await setUp();
+      const recording = recordChanges(env.store);
+      try {
+        await commands.executeCommand(COMMANDS.clearAgentBookmarks, arg());
+      } finally {
+        recording.stop();
+      }
+      assert.deepEqual(inAlpha.map(state), ['agent', 'agent']);
+      assert.equal(state(userInAlpha), 'user');
+      assert.equal(state(inBeta), 'agent');
+      assert.equal(recording.changes.length, 0, 'the store changed');
+    });
+  }
+
+  it('BH-41: a malformed argument asks no question, even with confirmClear set to always', async () => {
+    await setSetting('confirmClear', 'always');
+    const asked = answerClear(env.api, true);
+    const { inAlpha, inBeta } = await setUp();
+    await commands.executeCommand(COMMANDS.clearAgentBookmarks, { kind: 'project' });
+    assert.deepEqual(asked, []);
+    assert.deepEqual(inAlpha.map(state), ['agent', 'agent']);
+    assert.equal(state(inBeta), 'agent');
+  });
+
+  it("BH-41: a valid row of the second project clears only that project's agent bookmarks", async () => {
+    await setSetting('confirmClear', 'never');
+    const { inAlpha, userInAlpha, inBeta } = await setUp();
+    await commands.executeCommand(COMMANDS.clearAgentBookmarks, projectTarget(openProject('beta'), true));
+    assert.equal(state(inBeta), 'gone');
+    assert.deepEqual(inAlpha.map(state), ['agent', 'agent']);
+    assert.equal(state(userInAlpha), 'user');
+  });
+
+  it('BH-41: with no argument, as from the palette, clears the agent bookmarks of both open projects', async () => {
+    await setSetting('confirmClear', 'never');
+    const { inAlpha, userInAlpha, inBeta } = await setUp();
+    await commands.executeCommand(COMMANDS.clearAgentBookmarks);
+    assert.deepEqual(inAlpha.map(state), ['gone', 'gone']);
+    assert.equal(state(inBeta), 'gone');
+    assert.equal(state(userInAlpha), 'user');
   });
 
   it('a project without agent bookmarks says so by name, asks nothing and keeps its bookmarks', async () => {
@@ -527,6 +585,49 @@ describe('agent: List quick picks', () => {
     await addAgentBookmarks(env.store, FILES.other, [{ line: 8 }]);
     const { pick } = await openQuickPick(env.hooks, COMMANDS.listFromAllProjects);
     assert.deepEqual(iconSvgs(itemOn(pick.items, 8).iconPath), expectedSvgs(agentIconSvg, 'default'));
+  });
+
+  /** The text a screen reader gets for an item: label, description and detail. */
+  function accessibleText(item: QuickPickItem): { label: string; description: string | undefined; detail: string | undefined } {
+    return { label: item.label, description: item.description, detail: item.detail };
+  }
+
+  /**
+   * An agent bookmark on line 2 and a user bookmark on line 6 of `lines.txt`, with the same label and color, so their
+   * items differ only by position and owner.
+   */
+  async function twinBookmarks(): Promise<void> {
+    await addAgentBookmarks(env.store, FILES.lines, [{ line: 2, label: 'Same place' }]);
+    await addBookmarks(env.store, FILES.lines, [{ line: 6, label: 'Same place' }]);
+  }
+
+  /** Checks that the agent and user items say who made them in text, and keep their position, path and icons. */
+  function assertOwnerInText(items: readonly QuickPickItem[], detail: string | undefined): void {
+    const agent = itemOn(items, 2);
+    const user = itemOn(items, 6);
+    assert.deepEqual(accessibleText(agent), { label: 'Same place', description: `Ln 3, Col 1 · ${AGENT_TOOLTIP_LINE}`, detail });
+    assert.deepEqual(accessibleText(user), { label: 'Same place', description: 'Ln 7, Col 1', detail });
+    assert.deepEqual(iconSvgs(agent.iconPath), expectedSvgs(agentIconSvg, 'default'));
+    assert.deepEqual(iconSvgs(user.iconPath), expectedSvgs(bookmarkIconSvg, 'default'));
+  }
+
+  it('BH-45: List tells an agent row from an otherwise identical user row in text, keeping position and icons', async () => {
+    await twinBookmarks();
+    await openFixture(FILES.lines);
+    const { pick } = await openQuickPick(env.hooks, COMMANDS.list);
+    assertOwnerInText(pick.items, undefined);
+  });
+
+  it('BH-45: List from All Files tells an agent row from an otherwise identical user row in text, keeping position, path and icons', async () => {
+    await twinBookmarks();
+    const { pick } = await openQuickPick(env.hooks, COMMANDS.listFromAllFiles);
+    assertOwnerInText(pick.items, FILES.lines.path);
+  });
+
+  it('BH-45: List from All Projects tells an agent row from an otherwise identical user row in text, keeping position, path and icons', async () => {
+    await twinBookmarks();
+    const { pick } = await openQuickPick(env.hooks, COMMANDS.listFromAllProjects);
+    assertOwnerInText(pick.items, FILES.lines.path);
   });
 
   it('List shows a kept bookmark with the ribbon icon again', async () => {

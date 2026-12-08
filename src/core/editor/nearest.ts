@@ -29,6 +29,40 @@ function nearestInRange(low: number, high: number, near: number, accept: (line: 
   return undefined;
 }
 
+/**
+ * The line of ascending `sorted` nearest to `near` that `free` accepts, ties going up, or undefined. Binary search finds
+ * where `near` sits, so a long list costs a few steps plus the lines `free` turns down on the way.
+ */
+export function nearestFree(sorted: readonly number[] | undefined, near: number, free: (line: number) => boolean): number | undefined {
+  if (sorted === undefined) {
+    return undefined;
+  }
+  let low = 0;
+  let high = sorted.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if ((sorted[middle] ?? 0) < near) {
+      low = middle + 1;
+    } else {
+      high = middle;
+    }
+  }
+  let above = low - 1;
+  let below = low;
+  while (above >= 0 && !free(sorted[above] ?? -1)) {
+    above -= 1;
+  }
+  while (below < sorted.length && !free(sorted[below] ?? -1)) {
+    below += 1;
+  }
+  const up = above >= 0 ? sorted[above] : undefined;
+  const down = below < sorted.length ? sorted[below] : undefined;
+  if (up === undefined || down === undefined) {
+    return up ?? down;
+  }
+  return near - up <= down - near ? up : down;
+}
+
 /** The accepted line inside `ranges` nearest to `near`, ties going up, or undefined when no line is accepted. */
 export function nearestInRanges(ranges: readonly LineRange[], near: number, accept: (line: number) => boolean): number | undefined {
   let best: number | undefined;

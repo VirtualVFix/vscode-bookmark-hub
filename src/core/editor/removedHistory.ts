@@ -4,6 +4,21 @@ import { mapLineStart, mapLineThrough, type Span } from './ranges';
 import { trimmedLine } from './text';
 import { UndoPath } from './undoPath';
 
+/** An entry the history brings back, with the line it lands on. `evicts` is set when that line is held by an agent bookmark. */
+export interface RestoredEntry<T> {
+  readonly item: T;
+  readonly line: number;
+  readonly evicts?: true;
+}
+
+/** What a restore needs to know about agent bookmarks, whose lines the user's restored bookmarks may take. */
+export interface YieldingLines<T> {
+  /** Occupied lines that agent bookmarks hold. */
+  readonly lines: ReadonlySet<number>;
+  /** Whether a waiting entry is an agent bookmark: it never takes a line that anything holds. */
+  readonly is: (item: T) => boolean;
+}
+
 /** A removed bookmark with its line carried through later edits, and where inside the removed block it sat. */
 interface Entry<T> {
   readonly item: T;
@@ -90,19 +105,21 @@ export class RemovedHistory<T extends { id: string; line: number; lineText: stri
    * entry only matches in a range its line lies in or within one line of, so an undo far from where the bookmark was
    * removed doesn't pick it up because the same text happens to be there. Among the matching lines, the one nearest to
    * where the bookmark sat in the block that was removed wins. Entries with a mark come back only when it equals `landed`.
+   * `yielding` lets a user's entry take a line an agent bookmark holds; without it an occupied line takes no entry.
    */
   takeMatches(
     lines: readonly string[],
     ranges: readonly LineRange[],
     occupied: ReadonlySet<number>,
     landed?: string,
-  ): { item: T; line: number }[] {
-    return this.take(lines, occupied, (item) => ranges.filter(([low, high]) => item.line >= low - 1 && item.line <= high + 1), landed);
+    yielding?: YieldingLines<T>,
+  ): RestoredEntry<T>[] {
+    return this.take(lines, occupied, (item) => ranges.filter(([low, high]) => item.line >= low - 1 && item.line <= high + 1), landed, yielding);
   }
 
   /** Like `takeMatches` for an event with no changed ranges to go by: entries match on their own line or one line from it. */
-  takeNear(lines: readonly string[], occupied: ReadonlySet<number>, landed?: string): { item: T; line: number }[] {
-    return this.take(lines, occupied, (item) => [[item.line - 1, item.line + 1]], landed);
+  takeNear(lines: readonly string[], occupied: ReadonlySet<number>, landed?: string, yielding?: YieldingLines<T>): RestoredEntry<T>[] {
+    return this.take(lines, occupied, (item) => [[item.line - 1, item.line + 1]], landed, yielding);
   }
 
   /** Appends `entries`, dropping the oldest past the limit. */
@@ -113,36 +130,43 @@ export class RemovedHistory<T extends { id: string; line: number; lineText: stri
     }
   }
 
-  /** Takes the newest entries that have a free line with their text inside the ranges `rangesFor` allows them. */
+  /**
+   * Takes the newest entries that have a free line with their text inside the ranges `rangesFor` allows them. A line an
+   * occupied one holds is taken, unless `yielding` says an agent bookmark holds it and the entry is the user's: then the
+   * entry takes it, marked `evicts`. The user's entries choose first, so when both owners wait for one line the user's wins.
+   */
   private take(
     lines: readonly string[],
     occupied: ReadonlySet<number>,
     rangesFor: (item: T) => readonly LineRange[],
     landed?: string,
-  ): { item: T; line: number }[] {
-    const taken = new Set(occupied);
-    const found: { item: T; line: number }[] = [];
-    const left: Entry<T>[] = [];
-    // Newest first, so when several entries want one line the newest gets it.
-    for (let i = this.entries.length - 1; i >= 0; i--) {
-      const entry = this.entries[i];
-      if (entry === undefined) {
-        continue;
-      }
-      const { item, offset, mark } = entry;
-      if (mark !== undefined && mark !== landed) {
-        left.push(entry);
-        continue;
-      }
-      const line = nearestInRanges(rangesFor(item), item.line + offset, (candidate) => !taken.has(candidate) && trimmedLine(lines[candidate] ?? '') === item.lineText);
-      if (line === undefined) {
-        left.push(entry);
-      } else {
-        taken.add(line);
-        found.push({ item, line });
+    yielding?: YieldingLines<T>,
+  ): RestoredEntry<T>[] {
+    const taken = new Set<number>();
+    const chosen = new Map<Entry<T>, RestoredEntry<T>>();
+    // The user's entries in the first pass, the agents' in the second.
+    for (const agentPass of [false, true]) {
+      // A user's entry may take an occupied line only where an agent bookmark holds it; an agent's entry never may.
+      const mayTake = (candidate: number): boolean => !occupied.has(candidate) || (!agentPass && yielding?.lines.has(candidate) === true);
+      // Newest first, so when several entries of one owner want one line the newest gets it.
+      for (let i = this.entries.length - 1; i >= 0; i--) {
+        const entry = this.entries[i];
+        if (entry === undefined || (entry.mark !== undefined && entry.mark !== landed)) {
+          continue;
+        }
+        if ((yielding?.is(entry.item) === true) !== agentPass) {
+          continue;
+        }
+        const { item, offset } = entry;
+        const free = (candidate: number): boolean => !taken.has(candidate) && mayTake(candidate) && trimmedLine(lines[candidate] ?? '') === item.lineText;
+        const line = nearestInRanges(rangesFor(item), item.line + offset, free);
+        if (line !== undefined) {
+          taken.add(line);
+          chosen.set(entry, occupied.has(line) ? { item, line, evicts: true } : { item, line });
+        }
       }
     }
-    this.entries = left.reverse();
-    return found;
+    this.entries = this.entries.filter((entry) => !chosen.has(entry));
+    return [...chosen.values()];
   }
 }

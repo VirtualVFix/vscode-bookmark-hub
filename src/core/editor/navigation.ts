@@ -26,6 +26,20 @@ function projectIndexOf(projectRoots: readonly string[], projectRoot: string): n
   return index === -1 ? projectRoots.length : index;
 }
 
+/**
+ * The index of the project the cursor counts in. A file keeps the owner of its bookmarks when the folders change, so
+ * the owner of a mark comes first: the one on the cursor line, else the first owner in project order. Only a file without
+ * bookmarks takes `layoutIndex`, the index the folder layout gives. `fileMarks` are the bookmarks of the cursor's file.
+ */
+export function cursorProjectIndex(fileMarks: readonly { line: number; projectRoot: string }[], projectRoots: readonly string[], cursorLine: number, layoutIndex: number): number {
+  if (fileMarks.length === 0) {
+    return layoutIndex;
+  }
+  const firstOwner = (marks: readonly { projectRoot: string }[]): number => marks.reduce((first, mark) => Math.min(first, projectIndexOf(projectRoots, mark.projectRoot)), projectRoots.length);
+  const onCursorLine = fileMarks.filter((mark) => mark.line === cursorLine);
+  return firstOwner(onCursorLine.length > 0 ? onCursorLine : fileMarks);
+}
+
 /** The bookmarks in jump order: project order, then path (collation, then exact), line, column. */
 export function navigationList<B extends { path: string; line: number; column: number; projectRoot: string }>(
   bookmarks: readonly B[],
@@ -50,7 +64,7 @@ function result<B>(bookmark: B | undefined, otherwise: NavResult<B>): NavResult<
 }
 
 /** The bookmark Jump to Next or Previous goes to from `current`, in a list ordered by `navigationList`. */
-export function pickTarget<B extends { path: string; line: number; projectRoot: string }>(
+export function pickTarget<B extends { path: string; line: number; column: number; projectRoot: string }>(
   ordered: readonly B[],
   projectRoots: readonly string[],
   current: NavPosition | undefined,
@@ -63,9 +77,10 @@ export function pickTarget<B extends { path: string; line: number; projectRoot: 
     return result(edge(ordered), { kind: 'none' });
   }
 
-  const inFile = ordered.filter((b) => compareToCurrentFile(b, projectRoots, current) === 0);
   const isAhead = (b: B): boolean => (forward ? b.line > current.line : b.line < current.line);
   if (!options.acrossFiles) {
+    // The file's own marks, whoever owns them: a project order would split a file bookmarked in two projects.
+    const inFile = ordered.filter((b) => b.path === current.path).sort((a, b) => a.line - b.line || a.column - b.column);
     if (inFile.length === 0) {
       return { kind: 'none' };
     }
@@ -103,8 +118,7 @@ export async function planJump<B extends { path: string; line: number; column: n
   const { current, roots } = input;
   if (current !== undefined && !input.options.acrossFiles) {
     // Only the current file counts, and it is open, so neither the other files' bookmarks nor a file probe is needed.
-    const inFile = input.fileBookmarks(current.path).filter((bookmark) => projectIndexOf(roots, bookmark.projectRoot) === current.projectIndex);
-    return pickTarget(navigationList(inFile, roots), roots, current, input.direction, input.options);
+    return pickTarget(navigationList(input.fileBookmarks(current.path), roots), roots, current, input.direction, input.options);
   }
   const all = input.allBookmarks();
   const existing = await input.existing(all.map((bookmark) => bookmark.path));
@@ -112,5 +126,10 @@ export async function planJump<B extends { path: string; line: number; column: n
     all.filter((bookmark) => existing.has(bookmark.path)),
     roots,
   );
-  return pickTarget(ordered, roots, current, input.direction, input.options);
+  // The jump order is by project, so the cursor must sit in the group its file's marks are in, not the one its folder says.
+  const cursor =
+    current === undefined
+      ? undefined
+      : { ...current, projectIndex: cursorProjectIndex(input.fileBookmarks(current.path), roots, current.line, current.projectIndex) };
+  return pickTarget(ordered, roots, cursor, input.direction, input.options);
 }

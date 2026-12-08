@@ -62,4 +62,10 @@ export interface EditorTestHooks {
   linesWithBookmarks(): readonly number[];
   /** How many bookmarks removed by edits the document at `path` keeps for undo. */
   removedHistorySize(path: string): number;
+  /** How many renamed paths the editor still waits on the store for. */
+  pendingRenames(): number;
+  /** Replaces the window's trust for the capture gate: false is Restricted Mode, undefined is the window's own value. Resets the gate. */
+  setTrustedForTests(trusted: boolean | undefined): void;
+  /** Resolves when the capture gate's check of `path` is over, starting it when none ran yet. */
+  captureChecked(path: string): Promise<void>;
 }
