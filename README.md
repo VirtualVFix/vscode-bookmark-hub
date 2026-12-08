@@ -384,6 +384,7 @@ These commands use the bookmarks of the current file only.
 - The placeholder reads "Type a line number or some text to find a bookmark". The search matches the label, the description and, in the two all-files lists, the path, so you can type `12` for line 12.
 - Moving through the list previews the bookmark in a preview tab. The focus stays in the list, so you keep typing.
 - Enter opens the file for real, in a normal tab, with the cursor on the bookmark.
+- Preview and Enter show a bookmark where it is now, not where it was when the list opened. A bookmark that moved to another file meanwhile opens in that file, at its place. One that was removed meanwhile shows nothing in the preview, and Enter opens nothing and says "This bookmark no longer exists."
 - Escape puts the window back: it closes the tabs the list opened, shows the original editor again, and restores its selections and scroll position.
 - Nothing to list: "This file has no bookmarks." for List, "There are no bookmarks to list." for the other two.
 
@@ -392,6 +393,7 @@ These commands use the bookmarks of the current file only.
 - The question is a modal warning with a Clear button. It counts what it removes: "Clear 3 bookmarks in main.ts?", "Clear 1 bookmark in main.ts?", "Clear 12 bookmarks in the open projects?". Side bar rows name their file or project: "Clear 12 bookmarks in alpha?".
 - `bookmarkHub.confirmClear` decides when it asks, also for Clear Agent Bookmarks. Every editor command, from the palette, menus or keys, counts as `commandPalette`. The side bar's buttons count as `sideBar`. Clear from All Files asks the same way from the palette and from the side bar title button.
 - Nothing to clear: "This file has no bookmarks to clear." or "No bookmarks to clear.", and no question.
+- Clear on a file removes, after you answer, only the bookmarks that are still in that file. A bookmark that moved to another file while the question was open stays, and so does one added meanwhile.
 
 ## Export
 Export opens a new untitled Markdown document with the bookmarks of the open projects. Files that no longer exist and projects without bookmarks are left out. Nothing to export: "The open projects have no bookmarks to export."
@@ -411,6 +413,7 @@ The document has a `# Bookmarks` heading, then a `## <project name>` section per
 - All variables are replaced in one pass, so a value that contains `$line` stays as it is. A variable name has no word boundary: `$filename` gives the file's path followed by `name`.
 - When the trimmed pattern starts and ends with `|`, each project gets a header row and a separator row. The header is the pattern with each variable replaced by its title (Project, File, Path, Line, Column, Label, Content). The text between variables stays.
 - In a table, every value has `\` doubled and `|` written as `\|`. Other patterns get no header and no escaping.
+- In a table pattern, an escaped pipe `\|` in the literal text stays text and is not a column. The separator row has one `---` per real column.
 - An empty pattern falls back to the default.
 
 The default pattern gives this:
@@ -657,7 +660,7 @@ Texts you can search for. Messages in `<angle brackets>` change with the case.
 | "Type a label to add a labeled bookmark." | Info | Toggle Labeled or Add Labeled Bookmark... with empty text, when a bookmark would be added |
 | "File not found: <path>" | Warning | Open Bookmark on a file that no longer exists and that the side bar hasn't marked missing yet |
 | "There is no bookmark on this line." | Info | Edit Label or Set Color with no bookmark on the cursor lines |
-| "This bookmark no longer exists." | Info | Edit Label or Set Color on a side bar row whose bookmark was removed in the meantime |
+| "This bookmark no longer exists." | Info | Edit Label or Set Color on a side bar row whose bookmark was removed in the meantime. Enter in List, List from All Files or List from All Projects on a bookmark removed while the list was open |
 | "There are no bookmarks to list." | Info | List from All Files or List from All Projects with nothing to list |
 | "There is no agent bookmark on this line." | Info | Keep as My Bookmark from the palette with no agent bookmark on the cursor lines |
 | "Open a file to keep an agent bookmark." | Info | Keep as My Bookmark from the palette with no file on disk in the active editor |
