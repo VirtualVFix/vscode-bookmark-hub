@@ -60,10 +60,23 @@ function formatRow(pattern: string, project: ExportProject, bookmark: Bookmark, 
   });
 }
 
+/** The cells in the text between a table pattern's outer pipes. A `|` separates only after an even number of backslashes (zero included). */
+function countCells(inner: string): number {
+  let cells = 1;
+  let backslashes = 0;
+  for (const char of inner) {
+    if (char === '|' && backslashes % 2 === 0) {
+      cells += 1;
+    }
+    backslashes = char === '\\' ? backslashes + 1 : 0;
+  }
+  return cells;
+}
+
 /** The header and separator rows of a table pattern: the pattern's own cells with titles, then `---` per cell. */
 function tableHeader(pattern: string): string[] {
   const header = pattern.replace(VARIABLE, (_match, name: string) => TITLES[name] ?? '');
-  const cellCount = pattern.slice(1, -1).split('|').length;
+  const cellCount = countCells(pattern.slice(1, -1));
   return [header, `| ${Array<string>(cellCount).fill('---').join(' | ')} |`];
 }
 

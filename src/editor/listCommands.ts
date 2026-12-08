@@ -14,11 +14,11 @@ import {
 import { COMMANDS } from '../constants';
 import { bookmarkItemText, listGroups, type ListGroup } from '../core/editor/listItems';
 import type { BookmarkStore, Log } from '../contracts';
-import { isAgentBookmark, type Bookmark, type ProjectBookmarks } from '../model';
+import { isAgentBookmark, keyOf, type Bookmark, type ProjectBookmarks } from '../model';
 import { readSettings } from '../shared/settings';
 import { existingPaths, pathOf, textTabs, type TextTab } from './documents';
 import { agentBookmarkIconPath, bookmarkIconPath } from './icons';
-import { LIST_PLACEHOLDER, NO_BOOKMARKS_IN_FILE, NOTHING_TO_LIST } from './messages';
+import { BOOKMARK_GONE, LIST_PLACEHOLDER, NO_BOOKMARKS_IN_FILE, NOTHING_TO_LIST } from './messages';
 import { showBookmark } from './navigationCommands';
 import { activeFileEditor, registerCommand, type EditorServices } from './services';
 import { chooseFrom } from './ui';
@@ -151,8 +151,10 @@ class Previewer {
     this.latest = item;
     this.running = this.running
       .then(async () => {
-        if (this.latest === item) {
-          await showBookmark(this.store, bookmark, { preview: true, preserveFocus: true, viewColumn: this.viewColumn });
+        // The list may be older than the bookmark: show it where the store has it now, and show nothing when it is gone.
+        const now = this.latest === item ? this.store.get(keyOf(bookmark)) : undefined;
+        if (now) {
+          await showBookmark(this.store, now, { preview: true, preserveFocus: true, viewColumn: this.viewColumn });
         }
       })
       .catch((error: unknown) => this.log.warn(`Could not preview a bookmark: ${String(error)}`));
@@ -189,7 +191,12 @@ async function showList(services: EditorServices, scope: Scope): Promise<void> {
   const accepted = await chooseFrom(pick);
   await previewer.settled();
   if (accepted?.bookmark) {
-    await showBookmark(services.store, accepted.bookmark, { preview: false });
+    const now = services.store.get(keyOf(accepted.bookmark));
+    if (now) {
+      await showBookmark(services.store, now, { preview: false });
+    } else {
+      ui.info(BOOKMARK_GONE);
+    }
   } else {
     await restoreOrigin(origin);
   }

@@ -2,6 +2,7 @@
 import * as nodePath from 'node:path';
 import type { ExtensionContext } from 'vscode';
 import { COMMANDS } from '../constants';
+import { keysStillInFile } from '../core/clearScope';
 import { keyOf, type Bookmark } from '../model';
 import { confirmClear } from '../shared/confirm';
 import { pathOf } from './documents';
@@ -28,7 +29,8 @@ async function clearFile(services: EditorServices): Promise<void> {
   }
   // `ui.askToClear` is read when asked, so a test's replacement counts.
   if (await confirmClear('commandPalette', clearFileQuestion(bookmarks.length, nodePath.basename(path)), (message) => ui.askToClear(message))) {
-    removeAll(services, bookmarks);
+    // The question may stay open while a bookmark moves to another file; the answer was about this file.
+    store.remove(keysStillInFile(bookmarks, (key) => store.get(key)));
   }
 }
 

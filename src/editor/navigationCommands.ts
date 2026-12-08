@@ -38,7 +38,8 @@ export interface ShowOptions {
   readonly viewColumn?: ViewColumn;
   /**
    * Where the place is now. Read after the editor is shown: opening a file can move bookmarks (edits made outside
-   * VS Code are followed on open), so the place captured before may be a few lines off. Undefined: use the place given.
+   * VS Code are followed on open), so the place captured before may be a few lines off. Undefined, or a place in
+   * another file than the one opened: use the place given.
    */
   readonly current?: () => Place | undefined;
 }
@@ -64,7 +65,9 @@ export async function showPlace(place: Place, options: ShowOptions = {}): Promis
     preview: options.preview,
     preserveFocus: options.preserveFocus,
   });
-  const target = options.current?.() ?? place;
+  // A place in another file belongs to another document: keep the place given rather than apply it to this one.
+  const fresh = options.current?.();
+  const target = fresh && fresh.path === place.path ? fresh : place;
   const line = Math.min(Math.max(target.line, 0), document.lineCount - 1);
   const column = Math.min(Math.max(target.column, 0), document.lineAt(line).text.length);
   const position = new Position(line, column);

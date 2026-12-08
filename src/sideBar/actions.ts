@@ -3,6 +3,7 @@ import * as nodePath from 'node:path';
 import { Uri, window } from 'vscode';
 import { EXTENSION_ID } from '../constants';
 import type { BookmarkStore } from '../contracts';
+import { keysStillInFile } from '../core/clearScope';
 import type { BookmarkNode, FileNode, ProjectNode } from '../core/sideBar/nodes';
 import { clearQuestion, relocateSkippedText } from '../core/sideBar/rows';
 import { keyOf, type Bookmark, type ProjectBookmarks } from '../model';
@@ -43,14 +44,18 @@ function fileBookmarks(context: ActionsContext, projectRoot: string, path: strin
   return projectBookmarks(context, projectRoot, open).filter((bookmark) => bookmark.path === path);
 }
 
-/** Asks (when the setting says so), then removes `bookmarks`. */
-async function clearAfterAsking(context: ActionsContext, bookmarks: readonly Bookmark[], where: string): Promise<void> {
+/**
+ * Asks (when the setting says so), then removes `bookmarks`. With `fileScoped`, only those still in their file when the
+ * answer comes: the question can stay open while a bookmark moves to another file, and the answer was about this one.
+ * `store.get` finds the bookmarks of other projects too, so this holds for their rows.
+ */
+async function clearAfterAsking(context: ActionsContext, bookmarks: readonly Bookmark[], where: string, fileScoped = false): Promise<void> {
   if (bookmarks.length === 0) {
     return;
   }
   const confirmed = await confirmClear('sideBar', clearQuestion(bookmarks.length, where), (message) => context.ui.askToClear(message));
   if (confirmed) {
-    context.store.remove(bookmarks.map(keyOf));
+    context.store.remove(fileScoped ? keysStillInFile(bookmarks, (key) => context.store.get(key)) : bookmarks.map(keyOf));
   }
 }
 
@@ -128,7 +133,7 @@ export function createActions(context: ActionsContext): SideBarActions {
     deleteBookmark: removeRow,
 
     async clearFile(row: FileNode) {
-      await clearAfterAsking(context, fileBookmarks(context, row.projectRoot, row.path, row.open), nodePath.basename(row.path));
+      await clearAfterAsking(context, fileBookmarks(context, row.projectRoot, row.path, row.open), nodePath.basename(row.path), true);
     },
 
     async clearProject(row: ProjectNode) {
