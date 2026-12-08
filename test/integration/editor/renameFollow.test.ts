@@ -18,6 +18,16 @@ const LINES = ['first line', 'second line', NEEDLE, 'fourth line', 'fifth line']
 const NEEDLE_LINE = 2;
 
 describe('editor: following edits through a rename', () => {
+  /** Releases the store held by the running test, if any. */
+  let releaseHold: (() => void) | undefined;
+
+  // Registered before the environment's own `afterEach`, so the store is free again before that cleanup runs. A test
+  // that timed out between the hold and its `finally` would otherwise leave the store held for the rest of the run.
+  afterEach(() => {
+    releaseHold?.();
+    releaseHold = undefined;
+  });
+
   const env = useEditorEnv();
   const scratch = useScratchFiles();
   const listeners: Disposable[] = [];
@@ -71,13 +81,16 @@ describe('editor: following edits through a rename', () => {
 
   /**
    * Holds the store's structural work, which moves the bookmarks of renamed files, until the returned function is
-   * called. Callers release it in a `finally`, so a failing test never leaves the store held.
+   * called. Callers release it in a `finally`, so a failing test never leaves the store held; `afterEach` releases it
+   * too, for a test that times out before its `finally` runs. Releasing twice is harmless.
    */
   function holdStructuralWork(): () => void {
     const hooks = env.api.test?.storage as StorageTestHooks | undefined;
     const hold = hooks?.holdStructuralWork;
     assert.ok(typeof hold === 'function', 'api.test.storage.holdStructuralWork is missing');
-    return hold();
+    const release = hold();
+    releaseHold = release;
+    return release;
   }
 
   it('a bookmark of a file renamed while open follows an edit made right after the rename, under the new path', async () => {

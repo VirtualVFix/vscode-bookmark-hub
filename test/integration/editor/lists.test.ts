@@ -8,14 +8,14 @@ import {
   Selection,
   TabInputText,
   TextEditorRevealType,
+  Uri,
   window,
   type QuickPick,
   type QuickPickItem,
   type Tab,
-  type Uri,
 } from 'vscode';
 import { COMMANDS } from '../../../src/constants';
-import { BOOKMARK_GONE, NOTHING_TO_LIST } from '../../../src/editor/messages';
+import { BOOKMARK_GONE, fileNotFound, NOTHING_TO_LIST } from '../../../src/editor/messages';
 import { keyOf, type Bookmark } from '../../../src/model';
 import {
   activeTextTab,
@@ -30,6 +30,7 @@ import {
   fixtureUri,
   hasTab,
   messageMark,
+  messagesSince,
   missingPath,
   openFixture,
   openQuickPick,
@@ -334,18 +335,39 @@ for (const command of [COMMANDS.listFromAllFiles, COMMANDS.listFromAllProjects])
       (item: QuickPickItem): boolean =>
         item.detail === file.path && positionOf(item).line === line;
 
+    /** The editor the list opens over: a file and its selection. */
+    interface ListOrigin {
+      readonly file: FixtureFile;
+      readonly selection?: Selection;
+    }
+
     /**
      * A bookmark on lines.txt line 0 (the first item, highlighted when the list opens) and the bookmark under test on
-     * `file` at `line`. Opens lines.txt, then the list.
+     * `file` at `line`. Opens `origin` (lines.txt by default), then the list.
      */
-    async function openListWith(file: FixtureFile, line: number): Promise<{ pick: QuickPick<QuickPickItem>; run: RunningCommand; bookmark: Bookmark }> {
+    async function openListWith(
+      file: FixtureFile,
+      line: number,
+      origin: ListOrigin = { file: FILES.lines },
+    ): Promise<{ pick: QuickPick<QuickPickItem>; run: RunningCommand; bookmark: Bookmark }> {
       assertStoreEmpty(env.store);
       await addBookmarks(env.store, FILES.lines, [{ line: 0 }]);
       const [bookmark] = await addBookmarks(env.store, file, [{ line, column: 1 }]);
       assert.ok(bookmark);
-      await openFixture(FILES.lines);
+      const editor = await openFixture(origin.file);
+      if (origin.selection) {
+        const selection = origin.selection;
+        editor.selection = selection;
+        await eventually(() => assert.ok(editor.selection.isEqual(selection), 'precondition: the origin selection is set'));
+      }
       const { pick, run } = await openQuickPick(env.hooks, command);
       return { pick, run, bookmark };
+    }
+
+    /** Moves `bookmark` through the store, keeping its project and id, to `path`, a file that doesn't exist. */
+    function moveToMissingFile(bookmark: Bookmark, path: string): void {
+      env.store.update([{ key: keyOf(bookmark), patch: { path, line: MOVED_LINE, column: MOVED_COLUMN, lineText: 'moved away' } }]);
+      assert.equal(env.store.get(keyOf(bookmark))?.path, path, 'precondition: the store moved the bookmark');
     }
 
     /** Moves `bookmark` to second.txt through the store, keeping its project and id. */
@@ -419,6 +441,39 @@ for (const command of [COMMANDS.listFromAllFiles, COMMANDS.listFromAllProjects])
       } finally {
         tabs.stop();
       }
+    });
+
+    it('BH-09: accept on a bookmark moved to a file that doesn\'t exist while the list is open warns that the file is not found and opens nothing', async () => {
+      const { pick, run, bookmark } = await openListWith(FILES.lines, 3);
+      const missing = missingPath('alpha', 'editor/moved-away.txt');
+      moveToMissingFile(bookmark, missing);
+      // Taken before the highlight: the preview on the way says nothing, the accept warns once.
+      const mark = messageMark(env.hooks);
+      await highlight(pick, itemAt(FILES.lines, 3));
+      await commands.executeCommand('workbench.action.acceptSelectedQuickOpenItem');
+      // Settled either way, so a failed command shows up as the assertion below rather than as this await throwing.
+      await run.done.then(
+        () => undefined,
+        () => undefined,
+      );
+      assert.equal(run.failure(), undefined, `${command} failed`);
+      assert.deepEqual(messagesSince(env.hooks, mark), [{ kind: 'warning', text: fileNotFound(missing) }]);
+      assert.equal(hasTab(Uri.file(missing)), false, 'a tab of the missing file was opened');
+    });
+
+    it('BH-09: accept on a bookmark removed while the list is open puts the editor back where it was before the list opened', async () => {
+      // The origin is long.txt, so the preview of the first item (lines.txt line 0) moves the editor away from it.
+      const originSelection = new Selection(100, 2, 100, 6);
+      const { pick, run, bookmark } = await openListWith(FILES.second, 5, { file: FILES.long, selection: originSelection });
+      await eventually(() => assert.equal(cursorOf(window.activeTextEditor), at(fixturePath(FILES.lines), 0, 0)));
+      env.store.remove([keyOf(bookmark)]);
+      await highlight(pick, itemAt(FILES.second, 5));
+      await accept(run);
+      await eventually(() => {
+        const restored = window.activeTextEditor;
+        assert.equal(restored?.document.uri.fsPath, fixturePath(FILES.long));
+        assert.ok(restored?.selection.isEqual(originSelection), `selection ${JSON.stringify(restored?.selection)}`);
+      });
     });
   });
 }

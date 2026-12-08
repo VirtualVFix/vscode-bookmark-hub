@@ -2,7 +2,7 @@
 import * as nodePath from 'node:path';
 import type { ExtensionContext } from 'vscode';
 import { COMMANDS } from '../constants';
-import { keysStillInFile } from '../core/clearScope';
+import { keysStillInFile } from '../core/editor/clearScope';
 import { keyOf, type Bookmark } from '../model';
 import { confirmClear } from '../shared/confirm';
 import { pathOf } from './documents';

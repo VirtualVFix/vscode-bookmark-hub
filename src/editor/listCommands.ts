@@ -16,9 +16,9 @@ import { bookmarkItemText, listGroups, type ListGroup } from '../core/editor/lis
 import type { BookmarkStore, Log } from '../contracts';
 import { isAgentBookmark, keyOf, type Bookmark, type ProjectBookmarks } from '../model';
 import { readSettings } from '../shared/settings';
-import { existingPaths, pathOf, textTabs, type TextTab } from './documents';
+import { existingPaths, fileExists, pathOf, textTabs, type TextTab } from './documents';
 import { agentBookmarkIconPath, bookmarkIconPath } from './icons';
-import { BOOKMARK_GONE, LIST_PLACEHOLDER, NO_BOOKMARKS_IN_FILE, NOTHING_TO_LIST } from './messages';
+import { BOOKMARK_GONE, fileNotFound, LIST_PLACEHOLDER, NO_BOOKMARKS_IN_FILE, NOTHING_TO_LIST } from './messages';
 import { showBookmark } from './navigationCommands';
 import { activeFileEditor, registerCommand, type EditorServices } from './services';
 import { chooseFrom } from './ui';
@@ -191,11 +191,17 @@ async function showList(services: EditorServices, scope: Scope): Promise<void> {
   const accepted = await chooseFrom(pick);
   await previewer.settled();
   if (accepted?.bookmark) {
+    // The list may be older than the bookmark: it may be gone, or moved to a file that no longer exists.
     const now = services.store.get(keyOf(accepted.bookmark));
-    if (now) {
-      await showBookmark(services.store, now, { preview: false });
-    } else {
+    if (!now) {
       ui.info(BOOKMARK_GONE);
+      // Nothing to go to, so the previews must not leave the editor somewhere else: same as Escape.
+      await restoreOrigin(origin);
+    } else if (!(await fileExists(now.path))) {
+      ui.warn(fileNotFound(now.path));
+      await restoreOrigin(origin);
+    } else {
+      await showBookmark(services.store, now, { preview: false });
     }
   } else {
     await restoreOrigin(origin);

@@ -3,7 +3,7 @@ import * as nodePath from 'node:path';
 import { Uri, window } from 'vscode';
 import { EXTENSION_ID } from '../constants';
 import type { BookmarkStore } from '../contracts';
-import { keysStillInFile } from '../core/clearScope';
+import { keysStillInFile } from '../core/editor/clearScope';
 import type { BookmarkNode, FileNode, ProjectNode } from '../core/sideBar/nodes';
 import { clearQuestion, relocateSkippedText } from '../core/sideBar/rows';
 import { keyOf, type Bookmark, type ProjectBookmarks } from '../model';
