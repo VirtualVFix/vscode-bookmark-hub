@@ -38,6 +38,12 @@ function isTablePattern(pattern: string): boolean {
   return trimmed.length >= 2 && trimmed.startsWith('|') && trimmed.endsWith('|');
 }
 
+/** Adds one backslash to an odd run right before a variable: escaping values can't help an empty value, so the template's own backslash has to be literal. */
+function literalBackslashesBeforeVariables(pattern: string): string {
+  const runBeforeVariable = new RegExp(`\\\\+(?=${VARIABLE.source})`, 'g');
+  return pattern.replace(runBeforeVariable, (run) => (run.length % 2 === 1 ? `${run}\\` : run));
+}
+
 /** Escapes a value for a Markdown table cell. Backslashes first, so the ones added for `|` stay single. */
 function escapeCell(value: string): string {
   return value.replace(/\\/g, '\\\\').replace(/\|/g, '\\|');
@@ -92,7 +98,7 @@ export function formatExport(projects: readonly ExportProject[], pattern: string
     return '';
   }
   const table = isTablePattern(pattern);
-  const rowPattern = table ? pattern.trim() : pattern;
+  const rowPattern = table ? literalBackslashesBeforeVariables(pattern.trim()) : pattern;
   const lines = ['# Bookmarks', ''];
   for (const project of withBookmarks) {
     lines.push(`## ${project.name}`, '');

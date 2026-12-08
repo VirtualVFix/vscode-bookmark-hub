@@ -413,7 +413,7 @@ The document has a `# Bookmarks` heading, then a `## <project name>` section per
 - All variables are replaced in one pass, so a value that contains `$line` stays as it is. A variable name has no word boundary: `$filename` gives the file's path followed by `name`.
 - When the trimmed pattern starts and ends with `|`, each project gets a header row and a separator row. The header is the pattern with each variable replaced by its title (Project, File, Path, Line, Column, Label, Content). The text between variables stays.
 - In a table, every value has `\` doubled and `|` written as `\|`. Other patterns get no header and no escaping.
-- In a table pattern, an escaped pipe `\|` in the literal text stays text and is not a column. The separator row has one `---` per real column.
+- In a table pattern, an escaped pipe `\|` in the literal text stays text and is not a column. The separator row has one `---` per real column. A backslash right before a variable stays text too, so a value never adds or removes a column.
 - An empty pattern falls back to the default.
 
 The default pattern gives this:

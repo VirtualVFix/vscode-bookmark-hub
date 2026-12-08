@@ -37,7 +37,7 @@ All notable changes to Bookmark Hub are listed here, newest first.
 - Added to `docs/agents-bookmark-hub.md` what happens when a storage file's `project.root` names another folder, and that in Restricted Mode a folder being removed gives its short entries no line text.
 - Fixed List, List from All Files and List from All Projects when a bookmark changes while the list is open. Preview and Enter show it where it is now: in another file if it moved there. A bookmark removed meanwhile shows nothing in the preview, and Enter opens nothing and says "This bookmark no longer exists." If the file is gone, Enter opens nothing and says "File not found: <path>". In both cases the editor goes back to where it was before the list opened.
 - Fixed Clear on a file, from the palette or a side bar file row. After you answer, it removes only the bookmarks still in that file. A bookmark that moved to another file while the question was open stays, and so does one added meanwhile.
-- Fixed Export with a table pattern that has an escaped pipe `\|` in its text. It stays text and is not counted as a column, so the separator row has one `---` per real column.
+- Fixed Export with a table pattern that has an escaped pipe `\|` in its text. It stays text and is not counted as a column, so the separator row has one `---` per real column. A backslash right before a variable also stays text, so a value, even an empty one or one that starts with `|`, never changes the number of columns in a row.
 
 ## 0.2.1
 - Changed the activity bar icon: it is drawn to fill its space, like other icons.
