@@ -4,8 +4,9 @@
 > [CHANGELOG.md](../CHANGELOG.md): the changes of each version, and the Unreleased section the release workflow reads
 > [ci.yml](../.github/workflows/ci.yml): checks every push to `main` and every pull request
 > [release.yml](../.github/workflows/release.yml): bumps the version and publishes a release
+> [.vscode-test.mjs](../.vscode-test.mjs): sets up the integration test windows, including the one in Restricted Mode, where it installs the packaged `.vsix` into a fresh extensions folder
 > [release-changelog.mjs](../scripts/release-changelog.mjs): turns Unreleased into the new version and writes the release notes
-> [release-github.mjs](../scripts/release-github.mjs): records the `.vsix` digest, checks an earlier attempt's tag and makes the GitHub Release hold the recorded `.vsix`
+> [release-github.mjs](../scripts/release-github.mjs): records the `.vsix` digest, verifies the `.vsix` against the record, checks an earlier attempt's tag and makes the GitHub Release hold the recorded `.vsix`
 
 How Bookmark Hub is checked, versioned and released. Two GitHub Actions workflows do the work. CI runs on every push to `main` and every pull request. The release workflow runs only when you start it, runs CI first, and is the only thing that changes the version.
 
@@ -24,7 +25,9 @@ How Bookmark Hub is checked, versioned and released. Two GitHub Actions workflow
 3. The identity check, see below
 4. `npm run package`, with the `.vsix` kept as the `vsix` artifact of the run
 
-`integration` runs `npm run test:integration` once on the newest VS Code (`stable`) and once on `1.81.0`, the oldest version Bookmark Hub supports. Both runs must pass. One failing doesn't cancel the other, so each result shows. Each run covers all three test setups: the multi-root workspace, the single folder and the empty window with no folder.
+`integration` runs `npm run test:integration` once on the newest VS Code (`stable`) and once on `1.81.0`, the oldest version Bookmark Hub supports. Both runs must pass. One failing doesn't cancel the other, so each result shows. Each run covers four test setups: the multi-root workspace, the single folder, the empty window with no folder and an untrusted folder in Restricted Mode.
+
+The Restricted Mode setup opens the `alpha` fixture folder with workspace trust on and its startup prompt off, so nothing is trusted. VS Code doesn't apply its trust gate to a development extension, so this window runs the packaged `.vsix` instead. At the start of each run `.vscode-test.mjs` packs the `.vsix` and installs it with that VS Code version's own command line into a fresh extensions folder under `.vscode-test/restricted/`. The extension that the test runner loads as a development extension is only a small stub with no code, in `test/fixtures/restricted-host`. A fixture extension in `test/fixtures/restricted-canary` that declares no support for untrusted workspaces is installed next to it, and the tests check that it is on disk but not loaded. If the install fails, the run fails. A run that names only the other setups with `--label` skips the packing.
 
 Every action in both workflows is pinned to a full commit SHA, with its version in a comment.
 
@@ -41,8 +44,8 @@ It fails when:
 
 ## Artifacts
 - `vsix` comes from CI. It is the `.vsix` of the commit CI ran on, so it has the version before the bump. It shows that the package builds, and it isn't what a release ships.
-- `release-vsix` comes from the release workflow's build job. It is the release candidate: built after the bump, so it has the new version. A dry run produces it. The release and publish jobs use this file, and the GitHub Release gets it.
-- `release-files` holds `package.json`, `package-lock.json`, `CHANGELOG.md`, the release notes and `release-asset.json`, all after the bump. The release job commits the first three. `release-asset.json` records the name and the SHA-256 of the built `.vsix`, and the job summary of the build prints both. The release job checks the `.vsix` it publishes against this record.
+- `release-vsix` comes from the release workflow's build job. It is the release candidate: built after the bump, so it has the new version. A dry run produces it. It holds exactly one `.vsix`, `vscode-bookmark-hub-<version>.vsix`, because the artifact path is that name and not a pattern. The release and publish jobs use this file, and the GitHub Release gets it.
+- `release-files` holds `package.json`, `package-lock.json`, `CHANGELOG.md`, the release notes and `release-asset.json`, all after the bump. The release job commits the first three. `release-asset.json` records the name and the SHA-256 of the built `.vsix`, and the job summary of the build prints both. The release job and the publish job both check the `.vsix` against this record, with `node scripts/release-github.mjs verify <version> [<record>]`. The check passes only when the working directory holds exactly one `.vsix`, named after the version, with the recorded SHA-256. It also reads the `package.json` inside the `.vsix` and compares it with the approved `package.json`: its `version` must be the release version, and its `name`, `publisher`, `main`, `engines` and `contributes` must be the same. A second `.vsix`, another name, another digest or a different embedded manifest stops the release or the publish before anything changes.
 
 To check the package contents locally, run `npx vsce ls`. It lists only `dist/extension.js`, `package.json`, `README.md`, `CHANGELOG.md`, `LICENSE` and `images/icon.png`. `.vscodeignore` is an allowlist: it leaves out everything, then names these files, so a stray local file never ships.
 
@@ -64,9 +67,9 @@ Every change that users or maintainers notice gets a line under `## Unreleased` 
 The workflow has four jobs:
 
 1. `ci` runs `ci.yml`. The next jobs wait for it.
-2. `build` has read access only. It stops when the run isn't on `main`. It checks out the commit CI tested, not whatever `main` points to by now, and checks that `HEAD` is that commit. Then it runs `npm ci` and `npm version <bump>`, moves `## Unreleased` into the new version with `release-changelog.mjs`, builds `vscode-bookmark-hub-<version>.vsix`, records its name and SHA-256 in `release-asset.json` with `scripts/release-github.mjs record`, and uploads `release-vsix` and `release-files`. The job summary names the tested commit, the parent of the bump and the recorded name and digest, and has the release notes.
-3. `release` is the only job that can write, and a dry run skips it. It runs no npm, so no package script sees the token. It checks that the `.vsix` and `package.json` both have the new version and that only the three files differ from the tested commit. In `package.json` and `package-lock.json` only the version fields may change: any other difference from the tested commit stops the job before the commit. `release-github.mjs check-tag` checks that the `.vsix` is the recorded one and, when the tag already exists, that the tag is ours, see below. The job then commits `Release <version>` as Mr.ToxFox with the owner's no-reply address, tags `v<version>`, pushes both, and runs `release-github.mjs github-release`. That creates the GitHub Release `v<version>` as a draft with the notes and no files, uploads the `.vsix`, checks the uploaded file against the record and only then publishes the release.
-4. `publish` runs only with Publish on and no dry run. It installs the locked `vsce` with `npm ci --ignore-scripts`, downloads `release-vsix` and publishes it to the VS Code Marketplace with `npm exec --no -- vsce publish`, which never downloads a tool from the registry.
+2. `build` has read access only. It stops when the run isn't on `main`. It checks out the commit CI tested, not whatever `main` points to by now, and checks that `HEAD` is that commit. Then it runs `npm ci` and `npm version <bump>`, moves `## Unreleased` into the new version with `release-changelog.mjs`, and runs `npm run test:unit` on that bumped tree, so the docs tests see the files that get committed and a failure stops the run before the release job. Then it builds `vscode-bookmark-hub-<version>.vsix`, records its name and SHA-256 in `release-asset.json` with `scripts/release-github.mjs record`, and uploads `release-vsix` and `release-files`. The build uploads exactly one `.vsix`, the one named after the new version. The job summary names the tested commit, the parent of the bump and the recorded name and digest, and has the release notes.
+3. `release` is the only job that can write, and a dry run skips it. It runs no npm, so no package script sees the token. It first runs `release-github.mjs verify`, before it reads the `.vsix`. It checks that the `.vsix` and `package.json` both have the new version and that only the three files differ from the tested commit. In `package.json` and `package-lock.json` only the version fields may change: any other difference from the tested commit stops the job before the commit. The job also stops before the commit and the tag unless both version fields of `package-lock.json`, the top-level `version` and `packages[""].version`, equal the new version. `release-github.mjs check-tag` checks that the `.vsix` is the recorded one and, when the tag already exists, that the tag is ours, see below. The job then commits `Release <version>` as Mr.ToxFox with the owner's no-reply address, tags `v<version>`, pushes both, and runs `release-github.mjs github-release`. That creates the GitHub Release `v<version>` as a draft with the notes and no files, uploads the `.vsix`, checks the uploaded file against the record and only then publishes the release.
+4. `publish` runs only with Publish on and no dry run. It installs the locked `vsce` with `npm ci --ignore-scripts`, downloads `release-vsix`, and downloads `release-files` into `release-files/`. It runs `node scripts/release-github.mjs verify <version> release-files/release-asset.json` to check the `.vsix` against `release-asset.json`, and only then publishes it to the VS Code Marketplace with `npm exec --no -- vsce publish`, which never downloads a tool from the registry.
 
 A dry run ends after the `build` job. Its `.vsix` is the `release-vsix` artifact of the run, with the new version, and the notes are in the run's summary. Only one release run goes at a time.
 
@@ -75,21 +78,24 @@ The commit and the tag go in one atomic push, `git push --atomic origin HEAD:ref
 ## Retrying a failed release
 When the GitHub Release step fails after the push, `main` and the tag are already in place. Re-run the failed jobs of the failed run from the run's page. Don't start a new release run, because it would bump the version again.
 
-The re-run first runs `scripts/release-github.mjs check-tag`. The `.vsix` must be the one the build recorded in `release-asset.json`, name and SHA-256. When tag `v<version>` already exists, it must also be ours:
+The re-run first runs `scripts/release-github.mjs check-tag`. That command and `github-release` both run the `verify` check before anything else. The `.vsix` must be the one the build recorded in `release-asset.json`, name and SHA-256, and the only `.vsix` in the working directory. When tag `v<version>` already exists, it must also be ours:
 
-- Its commit sits right on top of the tested commit.
+- Its commit has exactly one parent, the tested commit. A merge commit or a commit with no parent is not ours.
+- Its commit is on the main branch: it is reachable from the fetched `origin/main`. When that branch isn't fetched, the check can't tell, so it stops.
 - It differs from the tested commit only in `package.json`, `package-lock.json` and `CHANGELOG.md`.
 - Those three files are, byte for byte, the files the build made. So the version and the `CHANGELOG.md` section are the intended bump, and nothing else came along.
 
-When all of that holds, the push is skipped. Anything else stops the run with a message, and nothing is changed.
+When all of that holds, the push is skipped. Anything else stops the run with a message before any release action, and nothing is changed.
 
 Then `scripts/release-github.mjs github-release` finishes the GitHub Release, step by step:
 
 1. When there is no release, it creates a draft release with the notes and no files.
 2. When the release exists, it compares the release's notes with `release-notes.md`, ignoring one trailing newline. When they differ, it replaces them from the file. A failed replacement fails the job and leaves a draft unpublished.
-3. It downloads the recorded asset from the release and compares its SHA-256 with the record.
+3. It downloads the recorded asset from the release and compares its SHA-256 with the record. When the download fails, the script makes up to 3 attempts, with pauses of 1 s and 2 s between them.
 4. When the asset is missing, incomplete or not the recorded file, it uploads the `.vsix` again with `--clobber` and checks the download again. A second mismatch fails the job.
 5. Only then is a draft published, or an existing published release accepted. A published release whose `.vsix` was wrong gets the right one.
+
+A failed download is not a mismatch. When the download of an existing asset still fails after the 3 attempts, the job stops, and the script doesn't replace the asset or publish the release. The notes are fixed first, before the asset is checked, so they may already be the new text. The way on is to re-run the failed jobs. If it keeps failing, delete the asset on the release page and re-run: the next run uploads it again. A missing asset, an upload that never finished, or bytes that are confirmed wrong still get uploaded again.
 
 So a run that stopped between the upload and the publish leaves a draft that the next re-run completes, and a re-run of the whole workflow also gets to the publish job.
 

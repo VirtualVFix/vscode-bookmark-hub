@@ -9,6 +9,19 @@ All notable changes to Bookmark Hub are listed here, newest first.
 ## Links
 - [Bookmark Hub repository](https://github.com/VirtualVFix/vscode-bookmark-hub)
 
+## Unreleased
+- Fixed a Relocate Project retry. A bookmark whose copy was removed only at the target is restored there, edits made at the target are kept even when the old project removed that bookmark, and a bookmark added to the target while the move starts is kept. The old project and its file are deleted only once the target's file holds all its bookmarks. Otherwise the move is not finished, and the warning says "The move of <project> is not finished: not every bookmark reached the file of <target>. The bookmarks are still in <project>. Run Relocate Project again."
+- Fixed a bookmark that moved into another project through a file rename and was handed back because that project's file is of a newer version. It comes back as you last had it there, with its label and agent mark, and stays removed if you removed it there. A bookmark that moved on through two projects before the first saved stays in the first project's file until the last project's file has it.
+- Fixed a file renamed while projects are still loading, at startup or during a change of the workspace folders. It keeps its bookmarks: the rename is applied once the load finishes.
+- Fixed Move and Keep Both onto a file of a newer version. Only an exact copy of each bookmark there (label, color, line text, source and the other fields) counts as already moved, not just the same id, path and line.
+- Fixed the cleanup of an old file after Move or Relocate Project. A file that another program replaced with different content is left as it is, even when its size and time are the same, and so is a readable file that replaced one Bookmark Hub had loaded as unreadable. One warning says the old file stayed.
+- Fixed a storage file whose header names another project's root, like a file copied from another project. On load its bookmarks belong to the project that owns the file, their paths are rebased onto that project's root, the log says so, and the next save rewrites the header. Actions on its bookmarks never reach another project.
+- Fixed Import adding a second bookmark on a line that got one while the import ran. The line counts as skipped.
+- Fixed Restricted Mode while workspace folders are added or removed. The line text of a short entry is read only from the folders the window is changing to, and a removed folder supplies none.
+- README: Limits lines for two known cases. A Relocate Project retry after the target edited every copied bookmark merges from scratch and can show a bookmark twice. In Restricted Mode, a project whose folder is removed and that has unsaved changes completes its short entries with empty line text.
+- The release workflow runs `npm run test:unit` on the bumped tree, before it builds the `.vsix`. The `.vsix` is checked against its recorded SHA-256 in the release job and the publish job, and its embedded `package.json` is compared with the approved one (`name`, `publisher`, `main`, `engines`, `contributes`, and the release version). The release job also checks both version fields of `package-lock.json`. A retry trusts the tag of an earlier attempt only when its commit has one parent, the tested commit, and is on the fetched main branch. A failed download of the published asset is retried and then stops the run without replacing the asset.
+- CI runs the integration tests in a fourth setup, a window in Restricted Mode that runs the packaged `.vsix`. `docs/release-bookmark-hub.md` describes the checks and the retry.
+
 ## 0.2.1
 - Changed the activity bar icon: it is drawn to fill its space, like other icons.
 
