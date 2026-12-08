@@ -106,13 +106,15 @@ Use it in `folder` mode when the task involves a library or a sibling project th
    | `source` | Last, and only when set. `"agent"` for a bookmark an agent made. Leave the key out for the user's own bookmarks. See rule 7 |
 
    An entry is skipped, and the extension logs a warning, when it has no usable `path` or `line`, a `column` that is not a whole number from 0, or an `id` that is already in the file.
+
+   When `project.root` is not the root of the project that owns the file (the project folder moved, or the file was copied from another project), a window that has that project open corrects it on load: paths under the old `project.root` are rebased onto the owner's root, other paths stay as they are, and the next save writes the right header. The extension logs `The project root stored in <file> is <old root>, but the file belongs to <root>. Updating the paths and the header.` The owner is the project whose `.vscode/` folder holds the file in `project` mode, and the project whose root the file's name is built from in `folder` mode (rule 4). So don't fix the header yourself, leave it to the extension. And don't copy another project's file to share its bookmarks: its paths are moved onto your project.
 6. To add bookmarks, you don't need the full form. Append short entries to `bookmarks`. A short entry needs a `path` and a `line`, and takes a `label`, a `color` and `"source": "agent"`. The Example section shows two. When the extension loads the file, it completes each short entry:
 
    | Left out | What the extension fills in |
    |----------|-----------------------------|
    | `id` | 8 hex characters from the SHA-1 of the absolute path, the line and the label. The same entry always gets the same id, and a collision gets another one |
    | `column` | `0` |
-   | `lineText` | The trimmed text of that line, read from the file on disk. Empty when the file can't be read or has no such line. Also empty in Restricted Mode when the file's real path is outside the open folders: that file is not read |
+   | `lineText` | The trimmed text of that line, read from the file on disk. Empty when the file can't be read or has no such line. Also empty in Restricted Mode when the file's real path is outside the open folders: that file is not read. In Restricted Mode, while workspace folders are added or removed, only the folders the window is changing to count, so a folder being removed supplies no text and its short entries get an empty `lineText`. |
    | `created` | The time the file was loaded |
 
    A relative `path` is resolved against the `project.root` of that file, never against your working folder, so `src/main.ts` works. A short entry that no window has completed yet has no `lineText`. Prefer relative paths in short entries: an absolute path must be spelled exactly like `project.root`, including the case of a Windows drive letter, or the bookmark never matches the open file. Lines are 0-based, as in rule 5. A `column` you do write must be a whole number from 0, or the entry is skipped. The extension then writes the file back once in full form and logs `Completed 2 short entries in <file>.` The file stays short until a VS Code window with the project loads it. Write the full form instead when you need to choose the `id`, the `column` or the `lineText`.

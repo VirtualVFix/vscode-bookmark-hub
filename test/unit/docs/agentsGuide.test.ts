@@ -3,6 +3,9 @@ import * as assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import * as nodePath from 'node:path';
 import { parseStorageFile, serializeStorageFile, type ParseResult } from '../../../src/core/storage/format';
+import { ProjectFile } from '../../../src/core/storage/projectFile';
+import type { Bookmark } from '../../../src/model';
+import { FakeFileSystem, RecordingLog } from '../storage/fakeFileSystem';
 
 const REPO = nodePath.join(__dirname, '../../../..');
 const GUIDE = readFileSync(nodePath.join(REPO, 'docs/agents-bookmark-hub.md'), 'utf8');
@@ -154,6 +157,16 @@ function ruleSix(): string {
   return lines.slice(from, length < 0 ? undefined : from + 1 + length).join('\n');
 }
 
+/** Rule 5, from its number to rule 6. */
+function ruleFive(): string {
+  const rules = guidePart('## Rules', /^## /);
+  const lines = rules.split('\n');
+  const from = lines.findIndex((line) => line.startsWith('5. '));
+  assert.ok(from >= 0, 'no rule 5 in the Rules section');
+  const length = lines.slice(from + 1).findIndex((line) => line.startsWith('6. '));
+  return lines.slice(from, length < 0 ? undefined : from + 1 + length).join('\n');
+}
+
 // BH-47: a sibling's file can hold relative short entries that no window has completed yet. Read against the agent's working
 // folder, they name a file of the same relative name in the agent's own project.
 describe('agents guide: where relative paths of another project resolve', () => {
@@ -212,5 +225,96 @@ describe('agents guide: where the write example gets FILE', () => {
       fileSentences.some((sentence) => /\b(unset|not set|empty)\b/i.test(sentence) && /\bstops?\b/i.test(sentence)),
       `no sentence says the script stops when \`FILE\` is unset: ${JSON.stringify(fileSentences)}`,
     );
+  });
+});
+
+const OLD_ROOT = '/old/alpha';
+const MOVED_FILE = `${ROOT}/.vscode/bookmark-hub.json`;
+const MOVED_LOG_START = 'The project root stored in';
+
+/** Loads alpha's storage file, whose header still names `OLD_ROOT`, holding the full-form `entries`, in a window that has alpha open. */
+async function loadMoved(entries: readonly Record<string, unknown>[]): Promise<{ log: RecordingLog; bookmarks: readonly Bookmark[] }> {
+  const fs = new FakeFileSystem([ROOT]);
+  const log = new RecordingLog();
+  fs.writeOutside(MOVED_FILE, JSON.stringify({ version: 1, project: { name: 'alpha', root: OLD_ROOT }, bookmarks: entries }, null, 2));
+  const file = new ProjectFile({
+    path: MOVED_FILE,
+    project: { name: 'alpha', root: ROOT },
+    fs,
+    log,
+    rewriteMovedRoot: true,
+    retryDelaysMs: [0, 0, 0],
+    tempSuffix: () => 'abc123',
+  });
+  const { bookmarks } = await file.load();
+  return { log, bookmarks };
+}
+
+/** A full-form entry at `path`, line 3. */
+function fullEntry(id: string, path: string): Record<string, unknown> {
+  return { id, path, line: 3, column: 0, lineText: 'run();', created: NOW };
+}
+
+/** `quoted` as a whole-line pattern: the text matches as written, and each `<placeholder>` matches any text. */
+function quotedPattern(quoted: string): RegExp {
+  const escaped = quoted.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/<[^<>]+>/g, '.+');
+  return new RegExp(`^${escaped}$`);
+}
+
+// A file whose project.root is not the folder it belongs to (the folder moved, or the file was copied in) is taken as this project's: an
+// agent reading it has to know its paths follow the owner's root, and that the next save fixes the header.
+describe('agents guide: a storage file whose project.root is another folder', () => {
+  it('rule 5 quotes the moved-root log line, and loading such a file logs it', async () => {
+    const quotes = [...ruleFive().matchAll(/`([^`]+)`/g)].map((match) => match[1] ?? '').filter((quote) => quote.startsWith(MOVED_LOG_START));
+    assert.equal(quotes.length, 1, `rule 5 should quote one log line that starts with "${MOVED_LOG_START}", found ${quotes.length}`);
+    const pattern = quotedPattern(quotes[0] ?? '');
+    const { log } = await loadMoved([fullEntry('0a1b2c3d', `${OLD_ROOT}/src/main.ts`)]);
+    assert.ok(
+      log.infos.some((line) => pattern.test(line)),
+      `no info line matches ${String(pattern)}: ${JSON.stringify(log.infos)}`,
+    );
+  });
+
+  it("rule 5 says paths under the old project.root follow the owner's root, and the code does that", async () => {
+    const hits = sentences(ruleFive()).filter(
+      (sentence) =>
+        sentence.includes('project.root') &&
+        /\b(mov(e|ed|es)|cop(y|ied|ies))\b/i.test(sentence) &&
+        /\b(rebas\w*|rewrit\w*|onto|follow\w*|updat\w*)\b/i.test(sentence),
+    );
+    assert.ok(hits.length > 0, 'rule 5 has no sentence saying paths under a moved or copied file\'s `project.root` follow the owner\'s root');
+    const { bookmarks } = await loadMoved([fullEntry('0a1b2c3d', `${OLD_ROOT}/src/main.ts`), fullEntry('4e5f6a7b', '/elsewhere/tool.ts')]);
+    assert.deepEqual(
+      bookmarks.map((bookmark) => [bookmark.id, bookmark.path]).sort(),
+      [
+        ['0a1b2c3d', `${ROOT}/src/main.ts`],
+        ['4e5f6a7b', '/elsewhere/tool.ts'],
+      ],
+    );
+  });
+
+  it('rule 5 tells the agent not to fix the header itself', () => {
+    const hits = sentences(ruleFive()).filter(
+      (sentence) =>
+        (sentence.includes('project.root') || /\bheader\b/i.test(sentence)) &&
+        /\b(don't|do not|never|leave)\b/i.test(sentence) &&
+        /\b(fix|change|edit|rewrite|update|correct|touch|alone)\b|as it is/i.test(sentence),
+    );
+    assert.ok(hits.length > 0, 'rule 5 has no sentence telling the agent to leave a wrong `project.root` header to the extension');
+  });
+});
+
+// In Restricted Mode, while workspace folders are added or removed, short entries get their line text only from the folders the window
+// is changing to, so an entry in a folder going away is completed with an empty lineText.
+describe('agents guide: Restricted Mode while folders change', () => {
+  it('rule 6 says a folder being removed in Restricted Mode gives its short entries no line text', () => {
+    const hits = sentences(ruleSix()).filter(
+      (sentence) =>
+        /Restricted Mode/.test(sentence) &&
+        /\bfolders?\b/i.test(sentence) &&
+        /\b(remov\w*|going away|leav\w*)\b/i.test(sentence) &&
+        /\b(no|empty|none)\b/i.test(sentence),
+    );
+    assert.ok(hits.length > 0, 'rule 6 has no sentence saying that, in Restricted Mode, a folder being removed supplies no line text');
   });
 });

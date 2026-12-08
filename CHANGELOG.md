@@ -34,6 +34,7 @@ All notable changes to Bookmark Hub are listed here, newest first.
 - Changed List, List from All Files and List from All Projects. An agent bookmark's description now reads `Ln 12, Col 5 · Added by an agent`, as in the side bar. Typing in a List picker also matches that text, so typing `agent` filters to the agent bookmarks.
 - Fixed Follow cursor selecting a row after you had already changed editor or turned the setting off.
 - Fixed the bookmarks of a file renamed in VS Code. The store moves them to the new name a moment after the file opens under it, and they are now checked against the file's text then, so edits made in between don't leave them on stale lines.
+- Added to `docs/agents-bookmark-hub.md` what happens when a storage file's `project.root` names another folder, and that in Restricted Mode a folder being removed gives its short entries no line text.
 
 ## 0.2.1
 - Changed the activity bar icon: it is drawn to fill its space, like other icons.
