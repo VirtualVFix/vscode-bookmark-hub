@@ -1,5 +1,5 @@
 // Bookmarks that follow their text when one event reordered lines, like a formatter that sorts members.
-import type { LineRange } from './nearest';
+import { nearestFree, type LineRange } from './nearest';
 import { isDescending, lastNewLine, lineDelta, type Span } from './ranges';
 import { trimmedLine } from './text';
 import { withPlace, type TrackedBookmark } from './tracked';
@@ -365,37 +365,6 @@ function indexLines(lines: readonly string[], ranges: readonly LineRange[]): Map
     }
   }
   return index;
-}
-
-/** The line of ascending `sorted` nearest to `near` that `free` accepts, ties going up, or undefined. */
-function nearestFree(sorted: readonly number[] | undefined, near: number, free: (line: number) => boolean): number | undefined {
-  if (sorted === undefined) {
-    return undefined;
-  }
-  let low = 0;
-  let high = sorted.length;
-  while (low < high) {
-    const middle = (low + high) >> 1;
-    if ((sorted[middle] ?? 0) < near) {
-      low = middle + 1;
-    } else {
-      high = middle;
-    }
-  }
-  let above = low - 1;
-  let below = low;
-  while (above >= 0 && !free(sorted[above] ?? -1)) {
-    above -= 1;
-  }
-  while (below < sorted.length && !free(sorted[below] ?? -1)) {
-    below += 1;
-  }
-  const up = above >= 0 ? sorted[above] : undefined;
-  const down = below < sorted.length ? sorted[below] : undefined;
-  if (up === undefined || down === undefined) {
-    return up ?? down;
-  }
-  return near - up <= down - near ? up : down;
 }
 
 /**

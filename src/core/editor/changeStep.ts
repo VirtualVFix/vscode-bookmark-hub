@@ -3,7 +3,7 @@ import { nearestInRanges, type LineRange } from './nearest';
 import { relocate } from './relocate';
 import { lastNewLine, lineDelta, type Span } from './ranges';
 import { splitLines, trimmedLine } from './text';
-import { withPlace, type LineChange, type TrackedBookmark } from './tracked';
+import { LineClaims, withPlace, type LineChange, type TrackedBookmark } from './tracked';
 
 /** A bookmark a change removed, with what the engine needs to give it one more try at the end of the event. */
 export interface Unplaced {
@@ -102,18 +102,24 @@ function resolveRegion(inside: readonly TrackedBookmark[], edit: Edit): Resolved
   const lastNew = lastNewLine(span);
   const region: LineRange = [span.first, lastNew];
   const textAt = (line: number): string => trimmedLine(edit.written[line - span.first] ?? '');
-  const taken = new Set<number>();
-  const kept: TrackedBookmark[] = [];
+  // The bookmarks as they were hold the lines, so an evicted one can be made unplaced from its old place.
+  const claims = new LineClaims<TrackedBookmark>();
+  // By id, in the order they settled: an eviction takes one out without moving the others.
+  const kept = new Map<string, TrackedBookmark>();
   const unplaced: Unplaced[] = [];
   const held: string[] = [];
 
   const settle = (b: TrackedBookmark, line: number): void => {
-    if (taken.has(line)) {
+    if (!claims.isFreeFor(line, b)) {
       unplaced.push(unplacedFrom(b, edit));
       return;
     }
-    taken.add(line);
-    kept.push(withPlace(b, line, textAt(line)));
+    const evicted = claims.claim(line, b);
+    if (evicted !== undefined) {
+      kept.delete(evicted.id);
+      unplaced.push(unplacedFrom(evicted, edit));
+    }
+    kept.set(b.id, withPlace(b, line, textAt(line)));
   };
 
   const ordered = [...inside].sort((a, b) => a.line - b.line);
@@ -137,7 +143,7 @@ function resolveRegion(inside: readonly TrackedBookmark[], edit: Edit): Resolved
     // The text of the line as it was, not the stored lineText, which may be stale.
     const text = oldText(edit, b.line);
     const matches = (line: number): boolean => textAt(line) === text;
-    const free = nearestInRanges([region], b.line, (line) => !taken.has(line) && matches(line));
+    const free = nearestInRanges([region], b.line, (line) => claims.isFreeFor(line, b) && matches(line));
     if (free !== undefined) {
       settle(b, free);
     } else if (nearestInRanges([region], b.line, matches) !== undefined) {
@@ -155,7 +161,8 @@ function resolveRegion(inside: readonly TrackedBookmark[], edit: Edit): Resolved
       unplaced.push(unplacedFrom(b, edit));
     }
   }
-  return { kept, unplaced, held };
+  // A held bookmark a user's bookmark then evicted is no longer held.
+  return { kept: [...kept.values()], unplaced, held: held.filter((id) => kept.has(id)) };
 }
 
 /** Bookmarks of a whole-document replacement: each goes to a line with its text. */
@@ -168,6 +175,11 @@ function resolveWholeDocument(inside: readonly TrackedBookmark[], edit: Edit): R
 /** Bookmarks on the lines a change rewrote. */
 function resolveInside(inside: readonly TrackedBookmark[], edit: Edit, change: LineChange): Resolved {
   const { span } = edit;
+  if (change.text === '' && isWholeDocument(edit, change) && (edit.oldLineCount > 1 || edit.oldLastLine !== '')) {
+    // Select All and Delete removes the text of every line, a one-line document without a trailing newline included. The
+    // text that went had characters, so it is the deletion of lines like any other; deleting nothing from an empty document isn't.
+    return resolveRegion(inside, edit);
+  }
   if (span.first === span.last && span.count === 1) {
     // Typing inside one line. Checked before the whole-document rule, so typing into a one-line document stays put.
     const lineText = trimmedLine(edit.written[0] ?? '');

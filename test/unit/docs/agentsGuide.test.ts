@@ -116,3 +116,101 @@ describe('agents guide: examples match the storage format', () => {
     assertCompletedShort(inline);
   });
 });
+
+/** The guide from the line that starts with `start` up to the next line that matches `end`, or a failed assertion. */
+function guidePart(start: string, end: RegExp): string {
+  const lines = GUIDE.split('\n');
+  const from = lines.findIndex((line) => line.startsWith(start));
+  assert.ok(from >= 0, `no line starts with "${start}"`);
+  const length = lines.slice(from + 1).findIndex((line) => end.test(line));
+  return lines.slice(from, length < 0 ? undefined : from + 1 + length).join('\n');
+}
+
+/** The sentences of `text`, its line breaks read as spaces. Inline code such as `project.root` stays in one piece. */
+function sentences(text: string): string[] {
+  return text
+    .replace(/\s+/g, ' ')
+    .split(/(?<=[.!?])\s+/)
+    .filter((sentence) => sentence.trim() !== '');
+}
+
+/** Scenario 1, from its heading to scenario 2. */
+function scenarioOne(): string {
+  return guidePart('### 1. Read the bookmarks before you search', /^#{2,3} /);
+}
+
+/** Scenario 4, from its heading to the Rules. */
+function scenarioFour(): string {
+  return guidePart('### 4. Read other projects', /^#{2,3} /);
+}
+
+/** Rule 6, from its number to rule 7. */
+function ruleSix(): string {
+  const rules = guidePart('## Rules', /^## /);
+  const lines = rules.split('\n');
+  const from = lines.findIndex((line) => line.startsWith('6. '));
+  assert.ok(from >= 0, 'no rule 6 in the Rules section');
+  const length = lines.slice(from + 1).findIndex((line) => line.startsWith('7. '));
+  return lines.slice(from, length < 0 ? undefined : from + 1 + length).join('\n');
+}
+
+// BH-47: a sibling's file can hold relative short entries that no window has completed yet. Read against the agent's working
+// folder, they name a file of the same relative name in the agent's own project.
+describe('agents guide: where relative paths of another project resolve', () => {
+  const parts: readonly [string, () => string][] = [
+    ['scenario 1', scenarioOne],
+    ['scenario 4', scenarioFour],
+    ['rule 6', ruleSix],
+  ];
+
+  for (const [name, part] of parts) {
+    it(`${name} says a relative path resolves against that file's project.root, not the working folder`, () => {
+      const hits = sentences(part()).filter(
+        (sentence) => /\brelative\b/i.test(sentence) && sentence.includes('`project.root`') && /working (folder|directory)/i.test(sentence),
+      );
+      assert.ok(hits.length > 0, `${name} has no sentence that names relative paths, \`project.root\` and the working folder`);
+    });
+
+    it(`${name} says a pending short entry has no lineText yet`, () => {
+      const hits = sentences(part()).filter((sentence) => /short entr/i.test(sentence) && /\b(no|without)\b[^.]*`lineText`/i.test(sentence));
+      assert.ok(hits.length > 0, `${name} has no sentence saying a short entry has no \`lineText\` yet`);
+    });
+  }
+
+  it('scenario 4 no longer says every path of another project is absolute', () => {
+    assert.doesNotMatch(scenarioFour(), /Paths are absolute/);
+  });
+
+  it('scenario 4 points to the resolve-paths snippet', () => {
+    const scenario = scenarioFour();
+    const snippetHere = scenario.includes('<!-- command: resolve-paths -->');
+    const ruleNamed = /rule (\d+)/g;
+    const rulesNamed = [...scenario.matchAll(ruleNamed)].map((match) => match[1] ?? '');
+    const rules = guidePart('## Rules', /^## /);
+    const snippetRule = rules
+      .split(/\n(?=\d+\. )/)
+      .find((rule) => rule.includes('<!-- command: resolve-paths -->'))
+      ?.match(/^(\d+)\. /)?.[1];
+    assert.ok(
+      snippetHere || (snippetRule !== undefined && rulesNamed.includes(snippetRule)),
+      'scenario 4 neither holds the resolve-paths snippet nor names the rule that does',
+    );
+  });
+});
+
+// BH-49: the write example takes the file the agent found, so the prose before it has to say where FILE comes from.
+describe('agents guide: where the write example gets FILE', () => {
+  it('says FILE is the storage file found with rules 2 to 4, and that the script stops when FILE is unset', () => {
+    const rule = guidePart('11. Write safely.', /^12\. /);
+    const prose = rule.replace(/^( *)```\S*\n[\s\S]*?^\1```$/gm, '');
+    const fileSentences = sentences(prose).filter((sentence) => sentence.includes('`FILE`'));
+    assert.ok(
+      fileSentences.some((sentence) => /rules 2 to 4/.test(sentence)),
+      `no sentence ties \`FILE\` to rules 2 to 4: ${JSON.stringify(fileSentences)}`,
+    );
+    assert.ok(
+      fileSentences.some((sentence) => /\b(unset|not set|empty)\b/i.test(sentence) && /\bstops?\b/i.test(sentence)),
+      `no sentence says the script stops when \`FILE\` is unset: ${JSON.stringify(fileSentences)}`,
+    );
+  });
+});

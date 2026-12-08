@@ -14,10 +14,10 @@ export interface AgentTestHooks {
   readonly ui: AgentUi;
 }
 
-/** Registers Clear Agent Bookmarks and Keep as My Bookmark. Takes the log like the other sections, though nothing here logs yet. */
-export function activateAgent(context: ExtensionContext, store: BookmarkStore, _log: Log): SectionActivation {
+/** Registers Clear Agent Bookmarks and Keep as My Bookmark. */
+export function activateAgent(context: ExtensionContext, store: BookmarkStore, log: Log): SectionActivation {
   const ui = createAgentUi();
-  const services: AgentServices = { store, ui };
+  const services: AgentServices = { store, log, ui };
   registerClearAgentCommand(context, services);
   registerKeepAgentCommand(context, services);
   const testHooks: AgentTestHooks = { ui };

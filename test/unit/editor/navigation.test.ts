@@ -1,6 +1,6 @@
 // Jump order and jump targets, inside a file and across files.
 import * as assert from 'node:assert/strict';
-import { compareFiles, navigationList, pickTarget, planJump, type NavPosition, type NavResult } from '../../../src/core/editor/navigation';
+import { compareFiles, cursorProjectIndex, navigationList, pickTarget, planJump, type NavPosition, type NavResult } from '../../../src/core/editor/navigation';
 
 interface Mark {
   id: string;
@@ -20,6 +20,11 @@ function mark(id: string, path: string, line: number, column = 0): Mark {
 
 function at(path: string, line: number): NavPosition {
   return { path, projectIndex: path.startsWith(Q) ? 1 : 0, line };
+}
+
+/** A bookmark of `projectRoot`'s store, wherever its file lies. */
+function owned(id: string, projectRoot: string, path: string, line: number, column = 0): Mark {
+  return { id, path, line, column, projectRoot };
 }
 
 const ACROSS_WRAP = { acrossFiles: true, wrap: true };
@@ -500,5 +505,228 @@ describe('BH-21: planJump reads only what the jump needs', () => {
     const missing = [`${P}/a.ts`, `${P}/c.ts`, `${Q}/b.ts`];
     const result = await planJump({ direction: 'next', current: undefined, roots: ROOTS, options: ACROSS_WRAP, ...source(all, missing) });
     assert.deepEqual(result, { kind: 'none' });
+  });
+});
+
+// BH-39: a file keeps the owner of its bookmarks when the folders change. `${Q}/ext.ts` was bookmarked while it was outside
+// every folder, so P's store holds its marks; Q's folder now contains it, so the folder layout says project 1.
+const EXT = `${Q}/ext.ts`;
+
+/** The index of the folder that contains `path` in `roots`, the way the window's folder layout gives it; 0 outside all. */
+function layoutIndex(path: string, roots: readonly string[]): number {
+  return Math.max(
+    0,
+    roots.findIndex((root) => path.startsWith(`${root}/`)),
+  );
+}
+
+/** Where the cursor is by the folder layout, not by the owner of the file's bookmarks. */
+function byLayout(path: string, line: number, roots: readonly string[] = ROOTS): NavPosition {
+  return { path, projectIndex: layoutIndex(path, roots), line };
+}
+
+/** A planner input over `bookmarks`, every file present. */
+function jumpSource(bookmarks: readonly Mark[]) {
+  return {
+    fileBookmarks: (path: string): readonly Mark[] => bookmarks.filter((bookmark) => bookmark.path === path),
+    allBookmarks: (): readonly Mark[] => bookmarks,
+    existing: async (paths: readonly string[]): Promise<ReadonlySet<string>> => new Set(paths),
+  };
+}
+
+describe('BH-39: cursorProjectIndex', () => {
+  const X = `${Q}/shared.ts`;
+
+  it('gives the owner of the mark on the cursor line', () => {
+    const marks = [owned('p2', P, X, 2), owned('q5', Q, X, 5)];
+    assert.equal(cursorProjectIndex(marks, ROOTS, 5, 0), 1);
+    assert.equal(cursorProjectIndex(marks, ROOTS, 2, 1), 0);
+  });
+
+  it('gives the owner of the file marks when the folder layout names another project', () => {
+    const marks = [owned('e1', P, EXT, 1), owned('e4', P, EXT, 4)];
+    assert.equal(cursorProjectIndex(marks, ROOTS, 3, 1), 0);
+  });
+
+  it('gives the first owner in project order when no mark is on the cursor line', () => {
+    const marks = [owned('q5', Q, X, 5), owned('p9', P, X, 9)];
+    assert.equal(cursorProjectIndex(marks, ROOTS, 7, 1), 0);
+  });
+
+  it('follows the given project order, not the order of the marks', () => {
+    const marks = [owned('p9', P, X, 9), owned('q5', Q, X, 5)];
+    assert.equal(cursorProjectIndex(marks, [Q, P], 7, 1), 0, 'Q is first in [Q, P]');
+    assert.equal(cursorProjectIndex([...marks].reverse(), [P, Q], 7, 1), 0, 'P is first in [P, Q]');
+  });
+
+  it('gives the first owner in project order when two owners have a mark on the cursor line', () => {
+    const marks = [owned('q4', Q, X, 4, 2), owned('p4', P, X, 4, 6)];
+    assert.equal(cursorProjectIndex(marks, ROOTS, 4, 1), 0);
+    assert.equal(cursorProjectIndex(marks, [Q, P], 4, 1), 0);
+  });
+
+  it('gives the layout index for a file without bookmarks', () => {
+    assert.equal(cursorProjectIndex([], ROOTS, 3, 1), 1);
+    assert.equal(cursorProjectIndex([], ROOTS, 3, 0), 0);
+  });
+});
+
+describe('BH-39: file-only Jump uses the bookmarks of the exact path, whatever their owner', () => {
+  const e1 = owned('e1', P, EXT, 1);
+  const e4 = owned('e4', P, EXT, 4);
+  const q3 = mark('q3', `${Q}/b.ts`, 3);
+  const marks = [e1, e4, q3];
+
+  async function fileJump(direction: 'next' | 'previous', line: number, options = FILE_WRAP): Promise<NavResult<Mark>> {
+    return planJump({ direction, current: byLayout(EXT, line), roots: ROOTS, options, ...jumpSource(marks) });
+  }
+
+  it('pickTarget finds the marks of the file when the cursor position names another project', () => {
+    const ordered = navigationList(marks, ROOTS);
+    assert.deepEqual(pickTarget(ordered, ROOTS, byLayout(EXT, 0), 'next', FILE_WRAP), { kind: 'target', bookmark: e1 });
+    assert.deepEqual(pickTarget(ordered, ROOTS, byLayout(EXT, 9), 'previous', FILE_WRAP), { kind: 'target', bookmark: e4 });
+  });
+
+  it('Next goes to the next mark of the file', async () => {
+    assert.deepEqual(await fileJump('next', 2), { kind: 'target', bookmark: e4 });
+  });
+
+  it('Previous goes to the previous mark of the file', async () => {
+    assert.deepEqual(await fileJump('previous', 2), { kind: 'target', bookmark: e1 });
+  });
+
+  it('Next wraps to the first mark of the file with wrap on', async () => {
+    assert.deepEqual(await fileJump('next', 4), { kind: 'target', bookmark: e1 });
+  });
+
+  it('Previous wraps to the last mark of the file with wrap on', async () => {
+    assert.deepEqual(await fileJump('previous', 1), { kind: 'target', bookmark: e4 });
+  });
+
+  it('Next stops with noMore after the last mark with wrap off', async () => {
+    assert.deepEqual(await fileJump('next', 4, FILE_NO_WRAP), { kind: 'noMore' });
+  });
+
+  it('Previous stops with noMore before the first mark with wrap off', async () => {
+    assert.deepEqual(await fileJump('previous', 1, FILE_NO_WRAP), { kind: 'noMore' });
+  });
+
+  it('still gives none in a file of the same folder without bookmarks', async () => {
+    const result = await planJump({ direction: 'next', current: byLayout(`${Q}/empty.ts`, 0), roots: ROOTS, options: FILE_WRAP, ...jumpSource(marks) });
+    assert.deepEqual(result, { kind: 'none' });
+  });
+
+  it('goes through the marks of a file bookmarked in two projects by line', async () => {
+    const X = `${Q}/shared.ts`;
+    const p7 = owned('p7', P, X, 7);
+    const q5 = owned('q5', Q, X, 5);
+    const both = [p7, q5];
+    const jump = (direction: 'next' | 'previous', line: number) =>
+      planJump({ direction, current: byLayout(X, line), roots: ROOTS, options: FILE_NO_WRAP, ...jumpSource(both) });
+    assert.deepEqual(await jump('next', 3), { kind: 'target', bookmark: q5 });
+    assert.deepEqual(await jump('next', 5), { kind: 'target', bookmark: p7 });
+    assert.deepEqual(await jump('previous', 9), { kind: 'target', bookmark: p7 });
+    assert.deepEqual(await jump('previous', 7), { kind: 'target', bookmark: q5 });
+  });
+});
+
+describe('BH-39: Jump across files from a file whose marks belong to another project than the folder layout says', () => {
+  const a2 = mark('a2', `${P}/a.ts`, 2);
+  const e1 = owned('e1', P, EXT, 1);
+  const e4 = owned('e4', P, EXT, 4);
+  const q3 = mark('q3', `${Q}/b.ts`, 3);
+  const marks = [q3, e4, a2, e1];
+
+  /** One jump from `from`, with the cursor's project given by the folder layout as the window gives it. */
+  async function jumpFrom(from: Mark, direction: 'next' | 'previous', roots: readonly string[], wrap: boolean): Promise<NavResult<Mark>> {
+    return planJump({
+      direction,
+      current: byLayout(from.path, from.line, roots),
+      roots,
+      options: { acrossFiles: true, wrap },
+      ...jumpSource(marks),
+    });
+  }
+
+  /** The ids in jump order for `direction`. */
+  function order(roots: readonly string[], direction: 'next' | 'previous'): string[] {
+    const ids = navigationList(marks, roots).map((m) => m.id);
+    return direction === 'next' ? ids : ids.reverse();
+  }
+
+  for (const roots of [ROOTS, [Q, P]]) {
+    const rootsName = roots === ROOTS ? '[P, Q]' : '[Q, P]';
+    for (const direction of ['next', 'previous'] as const) {
+      const name = direction === 'next' ? 'Next' : 'Previous';
+
+      it(`repeated ${name} with wrap on visits each mark once per cycle, projects ${rootsName}`, async () => {
+        const ids = order(roots, direction);
+        for (const start of marks) {
+          const index = ids.indexOf(start.id);
+          const expected = [...ids.slice(index + 1), ...ids.slice(0, index + 1)];
+          const visited: string[] = [];
+          let from = start;
+          for (let step = 0; step < marks.length; step += 1) {
+            const result = await jumpFrom(from, direction, roots, true);
+            if (result.kind !== 'target') {
+              assert.fail(`from ${start.id}, step ${step}: ${result.kind}, visited ${visited.join(', ')}`);
+            }
+            visited.push(result.bookmark.id);
+            from = result.bookmark;
+          }
+          assert.deepEqual(visited, expected, `from ${start.id}`);
+        }
+      });
+
+      it(`repeated ${name} with wrap off visits each further mark once and ends with noMore, projects ${rootsName}`, async () => {
+        const ids = order(roots, direction);
+        for (const start of marks) {
+          const expected = ids.slice(ids.indexOf(start.id) + 1);
+          const visited: string[] = [];
+          let from = start;
+          let last: NavResult<Mark> = { kind: 'none' };
+          for (let step = 0; step <= marks.length; step += 1) {
+            last = await jumpFrom(from, direction, roots, false);
+            if (last.kind !== 'target') {
+              break;
+            }
+            visited.push(last.bookmark.id);
+            from = last.bookmark;
+          }
+          assert.deepEqual(visited, expected, `from ${start.id}`);
+          assert.equal(last.kind, 'noMore', `from ${start.id}`);
+        }
+      });
+    }
+  }
+
+  it('Next from the last mark of the external file goes on to the next project instead of stopping', async () => {
+    assert.deepEqual(await jumpFrom(e4, 'next', ROOTS, false), { kind: 'target', bookmark: q3 });
+  });
+
+  it('Previous from the first mark of the external file goes to the mark before it in its owner group', async () => {
+    assert.deepEqual(await jumpFrom(e1, 'previous', [Q, P], false), { kind: 'target', bookmark: a2 });
+  });
+});
+
+describe('BH-39: Jump across files from a file bookmarked in two projects (known edge)', () => {
+  const X = `${Q}/shared.ts`;
+  const a2 = mark('a2', `${P}/a.ts`, 2);
+  const p7 = owned('p7', P, X, 7);
+  const q3 = mark('q3', `${Q}/b.ts`, 3);
+  const q5 = owned('q5', Q, X, 5);
+  const marks = [a2, p7, q3, q5];
+
+  const jump = (direction: 'next' | 'previous', line: number) =>
+    planJump({ direction, current: byLayout(X, line), roots: ROOTS, options: ACROSS_NO_WRAP, ...jumpSource(marks) });
+
+  it('counts the cursor in the first owner group when it is not on a mark', async () => {
+    assert.deepEqual(await jump('next', 6), { kind: 'target', bookmark: p7 });
+    assert.deepEqual(await jump('previous', 6), { kind: 'target', bookmark: a2 });
+  });
+
+  it('counts the cursor in the other owner group when it sits on that owner mark', async () => {
+    assert.deepEqual(await jump('previous', 5), { kind: 'target', bookmark: q3 });
+    assert.deepEqual(await jump('next', 5), { kind: 'noMore' });
   });
 });

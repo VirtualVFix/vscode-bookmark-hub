@@ -9,8 +9,24 @@ All notable changes to Bookmark Hub are listed here, newest first.
 ## Links
 - [Bookmark Hub repository](https://github.com/VirtualVFix/vscode-bookmark-hub)
 
+## Unreleased
+- Fixed the append example in `docs/agents-bookmark-hub.md`. It no longer picks a storage file of its own: it stops with an error when `FILE` is unset or empty, so it writes to the file you found with the rules for the storage mode and never to a stale copy in `.vscode/`.
+- Fixed the same example adding a second bookmark on a line that has one. It now compares each existing entry's path, resolved against `project.root`, and its line. When the line is taken, it prints a note and writes nothing.
+- Added a command to the guide that prints the absolute path of every bookmark in another project's storage file. Its scenario and rules say a relative `path` resolves against that file's `project.root`, never against your working folder, and that a short entry no window has completed yet has no `lineText`.
+- Changed the package inventory in `docs/release-bookmark-hub.md`. It lists `images/activitybar.svg`.
+- Fixed losing your bookmark when an agent bookmark lands on its line. Yours now stays. When a file opens, a storage file is reloaded or the whole file is replaced (this includes an agent writing an entry onto a line you marked), the agent bookmark moves to the nearest other free line with its text, or is removed when there is none. When an edit puts them on one line, like joining lines or deleting a line with `keepOnLineDelete` on, the agent bookmark is removed, and Undo brings it back. When Undo brings your bookmark back onto a line an agent bookmark holds, the agent bookmark is removed, and Redo brings it back.
+- Fixed Restricted Mode storing line text from files outside the open folders. When Bookmark Hub follows edits there or checks such a file as it opens, the bookmarks still move with their lines, and their stored text stays as it was. Toggle and the side bar's Add Bookmark still store the text of the line you mark. Because that text is not updated, after many edits a bookmark can move to another line that still has its old text when the file is checked again. Trusting the folder avoids it.
+- Fixed Jump to Next and Previous. In a file they go through every bookmark, whichever project holds it. Across files each bookmark comes once per cycle, also for a file outside the open folders after you add a folder or reorder the folders.
+- Fixed Clear Agent Bookmarks run with an argument that is not a project row. It is now refused with a line in the Output channel and clears nothing, so it can't widen to every open project.
+- Fixed Select All and Delete leaving bookmarks behind. They are removed like the bookmarks of deleted lines, or held on the line that is left when `keepOnLineDelete` is on, and Undo brings them back.
+- Fixed checking a heavily changed file when it opens. It is faster.
+- Changed List, List from All Files and List from All Projects. An agent bookmark's description now reads `Ln 12, Col 5 · Added by an agent`, as in the side bar. Typing in a List picker also matches that text, so typing `agent` filters to the agent bookmarks.
+- Fixed Follow cursor selecting a row after you had already changed editor or turned the setting off.
+- Fixed the bookmarks of a file renamed in VS Code. The store moves them to the new name a moment after the file opens under it, and they are now checked against the file's text then, so edits made in between don't leave them on stale lines.
+
 ## 0.2.1
 - Changed the activity bar icon: it is drawn to fill its space, like other icons.
+- Moved the More extensions table to the top of the README, right after Links.
 
 ## 0.2.0
 - Changed the release workflow. The build records the name and SHA-256 of the `.vsix`, the release job checks an earlier attempt's tag against the files the build made, and the GitHub Release is published only once its `.vsix` is verified against the record. The release notes of an existing release are checked too and replaced from `release-notes.md` when they differ.

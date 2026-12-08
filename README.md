@@ -243,8 +243,11 @@ Bookmark Hub runs in Restricted Mode with these limits, because a repository can
 
 - Import skips every file that is outside the open folders once links are resolved, a `bookmarks.json` file included, and reads none of them. The message says how many it skipped.
 - A short entry in a storage file that points outside the open folders, links resolved, gets no line text. Bookmark Hub reads no file there.
+- When it follows your edits in a file outside the open folders, or checks such a file as it opens, Bookmark Hub stores no line text from it. The bookmarks still move with their lines, and their stored text stays as it was. The same holds for a file whose check is still running.
+- Toggle and Add Bookmark in the side bar are your own actions, so they still store the text of the line you mark, also in a file outside the open folders.
 - In `project` mode the storage file is not written when its folder leads outside the project, for example when `.vscode` is a link to another place. The bookmarks stay in memory and one warning shows per project.
 - In `project` mode a storage file that can't be read and is a link to a file outside the project is not copied to `.bak`. The file is left alone, nothing is saved over it, and the warning says no copy of it could be made.
+- Because the stored text of a file outside the open folders is not updated, its bookmarks keep their old text. After many edits, a bookmark can move to another line that still has its old text when the file is checked again, for example when you reopen it or reload the window. Trust the folder to avoid this.
 - Trusting the workspace lifts these limits. Bookmark Hub saves what waited in memory at once. Run Import again to bring in what it skipped.
 
 In `folder` mode the storage folder is yours, so writes there go ahead in Restricted Mode.
@@ -263,7 +266,7 @@ The `folder` mode keeps the files outside your repositories, so there is nothing
 - Toggle works on the active line of every cursor, each line once. A new bookmark stores the cursor's column and the trimmed text of the line. The line number menu puts it at the start of the line (stored column 0, shown as column 1).
 - Only files saved on disk can have bookmarks. Untitled files, the Search Editor, output and `git:` documents get "Bookmarks work only in files saved on disk."
 - A window without a folder gets "Open a folder to keep bookmarks."
-- A line has one bookmark at most. Toggle removes every bookmark on a line it removes.
+- A line has one bookmark at most. Toggle removes every bookmark on a line it removes. When an agent bookmark and yours end up on one line, yours stays and the agent bookmark moves or is removed. See Agent bookmarks.
 - Adding a bookmark, with Toggle or with Add Bookmark in the side bar, turns a preview tab into a normal tab, so the file stays open.
 
 With several cursors, `bookmarkHub.multicursor.toggleMode` decides:
@@ -339,6 +342,8 @@ Jump to Next and Jump to Previous go through the bookmarks of the open projects 
 
 The order is: projects in the order of the workspace folders, then files by path (numbers by value and case ignored, so `file2` comes before `file10`; names that differ only in number padding, like `file2.ts` and `file02.ts`, are two files), then bookmarks by line and column. Files that no longer exist are skipped. The file you are in takes its place in that order even when it has no bookmarks.
 
+Inside a file, a jump goes through all of its bookmarks, whichever project holds them. Across files, a file takes the place of the project that holds its bookmarks, so each bookmark comes once per cycle. This also holds for a file outside the open folders after you add a folder or reorder the folders.
+
 | Situation | Result |
 |-----------|--------|
 | A bookmark lies ahead in the file | Goes to the first bookmark on a line below the cursor line (Next) or the last above it (Previous). The column is ignored for this |
@@ -372,7 +377,7 @@ These commands use the bookmarks of the current file only.
 |---------------|---------|
 | Icon | The bookmark ribbon in the bookmark's color. An agent bookmark shows a bookmark with a star cut out, in the same color |
 | Label | The label, else the text of the line, else "Blank line" for a blank line |
-| Description | `Ln 12, Col 5` |
+| Description | `Ln 12, Col 5`. For an agent bookmark, `Ln 12, Col 5 · Added by an agent` |
 | Detail | Not in List. In the other two: the file's path relative to its project, or the absolute path for a file outside it |
 
 - The placeholder reads "Type a line number or some text to find a bookmark". The search matches the label, the description and, in the two all-files lists, the path, so you can type `12` for line 12.
@@ -437,7 +442,7 @@ Bookmarks stay with their text while you edit. Every open file that has bookmark
 | Replace the whole file (the file reloaded from disk, or a formatter that rewrites it in a way VS Code sends as one big edit) | Goes to the nearest line with its text. When the text is nowhere, it keeps its line number, or the last line when the file got shorter |
 | Edit with several cursors | Each edit counts in turn, so the result is the same as making them one by one, unless the edits reorder lines (next row) |
 | Reorder lines with small edits inside them (a formatter that sorts members or organizes imports) | Goes to the nearest changed line with its old text |
-| Edit a line so that two bookmarks share a line | The upper bookmark stays and the lower one is removed |
+| Edit a line so that two bookmarks share a line | The upper bookmark stays and the lower one is removed. When one of the two is an agent bookmark, yours stays, whichever is upper, and the agent bookmark is removed. Undo brings it back (see Agent bookmarks) |
 
 "Its text" means the text of the line without the whitespace at both ends.
 
@@ -462,14 +467,14 @@ Bookmarks stay with their text while you edit. Every open file that has bookmark
 - Re-indenting formatters and formatters that add blank lines keep their bookmarks on their lines.
 - A formatter that reorders lines (sorting members, organizing imports) moves each bookmark to the nearest changed line that has its old text. VS Code sends such an edit as small changes inside lines, so a bookmark moves only when the edit swapped lines around. Its line must now have the old text of another changed line, and the old texts of the changed lines must pass along from line to line back to the line it leaves.
 - Edits with several cursors that shift values along lines, like `item 1`, `item 2`, `item 3` becoming `item 2`, `item 3`, `item 4`, are not a reorder. The bookmarks stay and take the new text. A bookmark on a blank line never moves this way.
-- Deleting every line of a file is not a rewrite: the bookmarks on the deleted lines are removed, and undo brings them back.
+- Deleting every line of a file is not a rewrite: the bookmarks on the deleted lines are removed, and undo brings them back. Select All and Delete counts the same way, also in a file of one line. With `keepOnLineDelete` on, the bookmarks are held on the line that is left, as for any deleted line, and a line keeps one bookmark.
 
 The cases where this reads differently from what you may expect are listed under Limits.
 
 ## Agent bookmarks
 A coding agent can't click in VS Code, so it adds bookmarks by writing short entries into the storage file. Each has `"source": "agent"`. See The file format, and the agents guide under For AI agents. Bookmark Hub marks these bookmarks so you can tell them from your own:
 
-- The gutter icon, the side bar rows and the List quick picks show a bookmark with a star cut out, in the bookmark's color, for light and dark themes.
+- The gutter icon, the side bar rows and the List quick picks show a bookmark with a star cut out, in the bookmark's color, for light and dark themes. A List row also says "Added by an agent" after the position, so typing `agent` in a List picker finds them.
 - The tooltip of a side bar row has the line "Added by an agent".
 - The side bar search finds them: type `agent`.
 
@@ -481,6 +486,14 @@ Two commands deal with them:
 | Clear Agent Bookmarks | From the palette, removes the agent bookmarks of the open projects. On a project row in the side bar, removes that project's. It asks first when `bookmarkHub.confirmClear` says so. Your own bookmarks stay |
 
 An agent bookmark follows edits like any other. It keeps its mark through edits, merges with changes from outside, file renames, Relocate Project and a switch of the storage mode. Import adds none.
+
+A line has one bookmark, and yours comes first. When an agent bookmark and one of yours meet on a line, yours stays. What happens to the agent bookmark depends on how they met:
+
+- When a file opens, when a storage file is reloaded, or when the whole file is replaced (this includes an agent writing an entry onto a line you marked): the agent bookmark moves to the nearest other free line with its text. It is removed when there is none.
+- When an edit puts them on one line, like joining lines, or deleting a line with `keepOnLineDelete` on: the agent bookmark is removed. Undo brings it back.
+- When Undo brings one of your bookmarks back onto a line an agent bookmark holds: the agent bookmark is removed. Redo brings it back.
+
+Only an agent bookmark is ever moved or removed this way. Two of your own bookmarks, or two agent bookmarks, follow the rule in Following edits.
 
 ## Side bar
 The activity bar has a Bookmark Hub icon. It opens one view, Bookmarks. The view has a Collapse All button, and the icon carries a count badge.
@@ -912,7 +925,7 @@ Agents that can't fetch web pages need the text itself: copy the guide's Scenari
 - Whole-file rewrites are detected by their shape: two or more changes that remove at least 80% of the old text and write at least half of the new text, or leave no old line with text untouched. Two mid-line multi-cursor deletes that together cover the whole file can look like one.
 - A formatter that reorders lines and also rewrites some of them (organize imports that drops a name from one import) can leave the bookmarks of the rewritten lines on their old line numbers, with the new line text.
 - Edits that swap the text of lines in place, like toggling `true` and `false` on two lines with two cursors, move the bookmarks with the text, as a reorder would.
-- A pure delete never matches by text. Select all and Delete removes the bookmarks, and so does a file reloaded empty from disk. Undo brings them back.
+- A pure delete never matches by text. Select all and Delete removes the bookmarks like it removes the bookmarks of deleted lines, unless `keepOnLineDelete` is on. A file reloaded empty from disk removes them too. Undo brings them back.
 - When an earlier edit and the edit that removed a bookmark fall into one undo step, for example holding Backspace through a bookmarked line after deleting other text in the same run, one Undo goes back before both. The text is then not what it was before the removing edit, and the bookmark doesn't come back.
 - In a document above 10,000 lines or 1,000,000 characters, undo brings back no removed bookmarks. The undo history kept for this is limited to the last 200 steps per document, so a bookmark removed longer ago than that does not come back.
 - Undo of a whole-file rewrite moves bookmarks by their text again. A bookmark whose text appears on several lines, or whose text the rewrite changed, can end up on a different line than before.

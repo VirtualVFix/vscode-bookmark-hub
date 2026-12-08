@@ -1,5 +1,6 @@
 // What the List quick picks show: the text of each item, and how bookmarks are grouped and ordered.
-import type { Bookmark, ProjectBookmarks } from '../../model';
+import { isAgentBookmark, type Bookmark, type ProjectBookmarks } from '../../model';
+import { AGENT_TOOLTIP_LINE } from '../agent/text';
 import { relativeFile } from './export';
 import { compareFiles } from './navigation';
 
@@ -15,12 +16,14 @@ export const BLANK_LINE_LABEL = 'Blank line';
 
 /**
  * Label, `Ln 12, Col 5` description and file path detail of a bookmark's list item. A bookmark without a label on a
- * blank line gets `BLANK_LINE_LABEL`, so the row isn't empty.
+ * blank line gets `BLANK_LINE_LABEL`, so the row isn't empty. An agent bookmark's description ends with the side bar's
+ * wording (`Ln 12, Col 5 · Added by an agent`), so it can be told from a user bookmark by text, not only by icon.
  */
 export function bookmarkItemText(b: Bookmark, root: string | undefined): { label: string; description: string; detail: string } {
+  const position = `Ln ${b.line + 1}, Col ${b.column + 1}`;
   return {
     label: b.label ?? (b.lineText === '' ? BLANK_LINE_LABEL : b.lineText),
-    description: `Ln ${b.line + 1}, Col ${b.column + 1}`,
+    description: isAgentBookmark(b) ? `${position} · ${AGENT_TOOLTIP_LINE}` : position,
     detail: root === undefined ? '' : relativeFile(b.path, root),
   };
 }

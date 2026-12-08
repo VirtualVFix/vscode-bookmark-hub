@@ -33,7 +33,7 @@ export const activateSideBar: ActivateSideBar = (context, store, log) => {
     window.registerFileDecorationProvider(createMissingDecorationProvider()),
     window.onDidChangeTextEditorSelection((event) => {
       if (readSettings().sideBarFollowCursor && event.textEditor === window.activeTextEditor) {
-        void revealBookmarkAtCursor(reveal, event.textEditor);
+        void revealBookmarkAtCursor(reveal, event.textEditor, { automatic: true });
       }
     }),
     ...registerSideBarCommands({

@@ -1,14 +1,17 @@
 // Keeps bookmarks on their lines while documents change. A shadow copy of each tracked document's lines gives the engine
 // the old text of every changed range. Bookmarks that edits remove are kept for undo.
+import * as nodePath from 'node:path';
 import { TextDocumentChangeReason, window, workspace, type Disposable, type TextDocument, type TextDocumentChangeEvent } from 'vscode';
 import type { BookmarkStore, BookmarkStoreChange, Log } from '../contracts';
+import type { CaptureGate } from '../core/editor/captureGate';
+import { planCommit } from '../core/editor/commitPlan';
 import { applyChanges, relocateAll, type LineChange, type Moved, type Span, type TrackedBookmark } from '../core/editor/lineMap';
 import type { RelocateOptions } from '../core/editor/relocate';
 import { settleHistory, type EditKind } from '../core/editor/historyStep';
 import { RemovedHistory } from '../core/editor/removedHistory';
 import { isRewrite } from '../core/editor/rewrite';
 import { trimmedLine } from '../core/editor/text';
-import { keyOf, type Bookmark } from '../model';
+import { isAgentBookmark, keyOf, type Bookmark } from '../model';
 import { readSettings } from '../shared/settings';
 import { isBookmarkable, linesOf, openDocumentAt, pathOf, shownFileUri, shownPaths } from './documents';
 
@@ -33,9 +36,17 @@ function toWorking(bookmarks: readonly Bookmark[]): Working[] {
   return bookmarks.map((bookmark) => ({ bookmark, line: bookmark.line, lineText: bookmark.lineText, restored: false }));
 }
 
-/** The bookmarks as the engine sees them. The engine's ids are positions in `items`, since ids are unique per project only. */
+/**
+ * The bookmarks as the engine sees them. The engine's ids are positions in `items`, since ids are unique per project only.
+ * An agent's bookmark yields its line to a user's, so the engine keeps the user's when both want one line.
+ */
 function asTracked(items: readonly Working[]): TrackedBookmark[] {
-  return items.map((item, index) => ({ id: String(index), line: item.line, lineText: item.lineText }));
+  return items.map((item, index) => ({
+    id: String(index),
+    line: item.line,
+    lineText: item.lineText,
+    ...(isAgentBookmark(item.bookmark) ? { yields: true as const } : {}),
+  }));
 }
 
 /** `working` with the engine's answer applied: removed ones dropped, moved ones at their new place. Ids are indexes. */
@@ -89,6 +100,7 @@ function remember(
 ): Working[] {
   const kept = new Set(after.map((item) => item.bookmark));
   const removed = before.filter((item) => !kept.has(item.bookmark)).map((item) => item.bookmark);
+  const agentsAfter = after.filter((item) => isAgentBookmark(item.bookmark));
   const restored = settleHistory(entry.history, {
     before: lines.before,
     after: lines.after,
@@ -98,9 +110,16 @@ function remember(
     kind,
     removed,
     occupied: new Set(after.map((item) => item.line)),
+    yielding: new Set(agentsAfter.map((item) => item.line)),
+    // Each holder as the store has it, before the event: that is what a redo needs to bring an evicted one back.
+    holders: new Map(agentsAfter.map((item) => [item.line, item.bookmark])),
+    yields: isAgentBookmark,
   });
+  // A restored user bookmark that takes a line an agent bookmark holds evicts it. The history keeps the evicted one for a redo.
+  const evicted = new Set(restored.filter((entry) => entry.evicts === true).map((entry) => entry.line));
+  const staying = after.filter((item) => !(isAgentBookmark(item.bookmark) && evicted.has(item.line)));
   return [
-    ...after,
+    ...staying,
     ...restored.map(({ item, line }) => ({ bookmark: item, line, lineText: trimmedLine(lines.after[line] ?? ''), restored: true })),
   ];
 }
@@ -152,12 +171,25 @@ export class FollowingEdits implements Disposable {
   private suppress = false;
   private ready = false;
   private disposed = false;
+  /**
+   * New paths of renamed files that had bookmarks under their old path when the rename happened. The store applies a
+   * rename a moment later than the document opens under its new path, so the store's change for that path is the first
+   * time its bookmarks show. Each path is used once, by that change. An entry the store never confirms (a refused or
+   * failed move) stays until the next whole-project change or dispose, and costs at most one extra validate.
+   */
+  private readonly renamed = new Set<string>();
 
   constructor(
     private readonly store: BookmarkStore,
     private readonly log: Log,
+    private readonly gate: CaptureGate,
   ) {
     this.subscriptions = [
+      workspace.onDidRenameFiles((event) => {
+        for (const { oldUri, newUri } of event.files) {
+          this.noteRename(oldUri.fsPath, newUri.fsPath);
+        }
+      }),
       workspace.onDidOpenTextDocument((document) => this.onOpen(document)),
       workspace.onDidCloseTextDocument((document) => {
         if (isBookmarkable(document)) {
@@ -184,10 +216,31 @@ export class FollowingEdits implements Disposable {
     return this.tracked.get(path)?.history.size ?? 0;
   }
 
+  /** How many renamed paths are still waiting for the store to move their bookmarks. For tests. */
+  pendingRenames(): number {
+    return this.renamed.size;
+  }
+
   dispose(): void {
     this.disposed = true;
     this.subscriptions.forEach((subscription) => subscription.dispose());
     this.tracked.clear();
+    this.renamed.clear();
+  }
+
+  /**
+   * Remembers the new path of each file that has bookmarks under `oldPath`: the file itself, or each bookmarked file
+   * below a renamed folder. When the store has already moved them there is nothing under the old path, so nothing is kept.
+   */
+  private noteRename(oldPath: string, newPath: string): void {
+    const below = `${oldPath}${nodePath.sep}`;
+    for (const { path } of this.store.openBookmarks()) {
+      if (path === oldPath) {
+        this.renamed.add(newPath);
+      } else if (path.startsWith(below)) {
+        this.renamed.add(`${newPath}${nodePath.sep}${path.slice(below.length)}`);
+      }
+    }
   }
 
   private hasBookmarks(document: TextDocument): boolean {
@@ -237,18 +290,24 @@ export class FollowingEdits implements Disposable {
     }
     if (change.paths === undefined) {
       // The projects changed as a whole, like a reload from disk: lines may have moved while nobody watched.
+      this.renamed.clear();
       this.validateOpenDocuments();
       return;
     }
     // Single changes come from other commands that know the lines they mean: only start or stop following.
     for (const path of change.paths) {
+      // Used up here even when the document is closed by now: the store has moved the bookmarks, nothing waits for them.
+      const wasRenamed = this.renamed.delete(path);
       const document = openDocumentAt(path);
       if (!document) {
         continue;
       }
       const entry = this.tracked.get(path);
       if (this.store.bookmarksIn(path).length > 0) {
-        if (!entry) {
+        if (wasRenamed) {
+          // The document opened under this path before the store knew it, so edits since then went unseen.
+          this.validate(document);
+        } else if (!entry) {
           this.tracked.set(path, { lines: linesOf(document), history: new RemovedHistory<Bookmark>() });
         }
       } else if (entry && entry.history.size === 0) {
@@ -264,7 +323,7 @@ export class FollowingEdits implements Disposable {
     const history = this.tracked.get(path)?.history ?? new RemovedHistory<Bookmark>();
     this.tracked.set(path, { lines, history });
     const bookmarks = this.store.bookmarksIn(path);
-    this.commit(bookmarks, relocate(lines, toWorking(bookmarks)));
+    this.commit(path, bookmarks, relocate(lines, toWorking(bookmarks)));
   }
 
   private onChange(event: TextDocumentChangeEvent): void {
@@ -282,7 +341,7 @@ export class FollowingEdits implements Disposable {
     const changes = lineChanges(event);
     const kind = kindOf(event.reason);
     if (isRewrite(entry.lines, changes)) {
-      this.commit(bookmarks, followRewrite(entry, document, working, kind));
+      this.commit(path, bookmarks, followRewrite(entry, document, working, kind));
       return;
     }
     let followed: Working[];
@@ -290,22 +349,22 @@ export class FollowingEdits implements Disposable {
       followed = followEdit(entry, working, changes, kind);
     } catch (error) {
       this.log.warn(`Could not map the bookmarks of ${path} through an edit, checking them against the text: ${String(error)}`);
-      this.commit(bookmarks, recheck(entry, document, working));
+      this.commit(path, bookmarks, recheck(entry, document, working));
       return;
     }
     if (entry.lines.length !== document.lineCount) {
       // The shadow drifted from the document (a change we didn't see): rebuild it and check every bookmark.
       followed = recheck(entry, document, followed);
     }
-    this.commit(bookmarks, followed);
+    this.commit(path, bookmarks, followed);
   }
 
-  /** Sends what differs between `original` and `working` to the store: one remove, one update, one restore at most. */
-  private commit(original: readonly Bookmark[], working: readonly Working[]): void {
-    const alive = new Set(working.filter((item) => !item.restored).map((item) => item.bookmark));
-    const removed = original.filter((bookmark) => !alive.has(bookmark));
-    const updates = working.filter((item) => !item.restored && (item.line !== item.bookmark.line || item.lineText !== item.bookmark.lineText));
-    const restored = working.filter((item) => item.restored);
+  /**
+   * Sends what differs between `original` and `working` to the store: one remove, one update, one restore at most. The
+   * text of the document at `path` goes along only when the capture gate allows it, else the lines move and the text stays.
+   */
+  private commit(path: string, original: readonly Bookmark[], working: readonly Working[]): void {
+    const { removed, updates, restored } = planCommit(original, working, this.gate.allows(path));
     if (removed.length === 0 && updates.length === 0 && restored.length === 0) {
       return;
     }
@@ -323,7 +382,7 @@ export class FollowingEdits implements Disposable {
         );
       }
       if (restored.length > 0) {
-        this.store.restore(restored.map((item) => ({ ...item.bookmark, line: item.line, lineText: item.lineText })));
+        this.store.restore(restored);
       }
     } finally {
       this.suppress = false;

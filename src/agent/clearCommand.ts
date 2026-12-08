@@ -19,10 +19,19 @@ async function agentBookmarksOf(services: AgentServices, target: ProjectTarget):
   return (others.find((entry) => entry.project.root === root)?.bookmarks ?? []).filter(isAgentBookmark);
 }
 
-/** Asks (when the setting says so), then removes the agent bookmarks in one store call. */
+/**
+ * Asks (when the setting says so), then removes the agent bookmarks in one store call. No argument is the palette (or a
+ * keybinding): the open projects. A project row scopes it to that project. Anything else is refused up front, so a bad
+ * argument from another extension or a script never widens to every open project.
+ */
 async function clearAgentBookmarks(services: AgentServices, arg: unknown): Promise<void> {
   const { store, ui } = services;
   const target = isProjectTarget(arg) ? arg : undefined;
+  if (target === undefined && arg !== undefined) {
+    // Only the kind of value is logged, not the value: it could be anything.
+    services.log.warn(`Clear Agent Bookmarks ignored an argument that is not a project row (${arg === null ? 'null' : typeof arg}).`);
+    return;
+  }
   const where = target === undefined ? OPEN_PROJECTS : target.project.name;
   const bookmarks = target === undefined ? store.openBookmarks().filter(isAgentBookmark) : await agentBookmarksOf(services, target);
   if (bookmarks.length === 0) {
