@@ -244,7 +244,7 @@ Bookmark Hub runs in Restricted Mode with these limits, because a repository can
 - Import skips every file that is outside the open folders once links are resolved, a `bookmarks.json` file included, and reads none of them. The message says how many it skipped.
 - A short entry in a storage file that points outside the open folders, links resolved, gets no line text. Bookmark Hub reads no file there.
 - While workspace folders are added or removed, the line text of a short entry is read only from the folders the window is changing to. A removed folder supplies none, so no text from outside the new folders gets in. See Limits for one case.
-- When it follows your edits in a file outside the open folders, or checks such a file as it opens, Bookmark Hub stores no line text from it. The bookmarks still move with their lines, and their stored text stays as it was. The same holds for a file whose check is still running.
+- When it follows your edits in a file outside the open folders, or checks such a file as it opens, Bookmark Hub stores no line text from it. The bookmarks still move with their lines, and their stored text stays as it was. The same holds for a file whose check is still running. Whether a file is inside the open folders is checked again when you reopen it or switch to its tab, when the window gets the focus back, when you save or revert it, and when it or a folder above it changes on disk where VS Code watches for changes. A file that no longer exists on disk, or a link that leads to a place that doesn't exist, counts as outside until the file is saved or checked again. So a link pointed outside the open folders gets no text, also while its file is open. See Limits for one case.
 - Toggle and Add Bookmark in the side bar are your own actions, so they still store the text of the line you mark, also in a file outside the open folders.
 - In `project` mode the storage file is not written when its folder leads outside the project, for example when `.vscode` is a link to another place. The bookmarks stay in memory and one warning shows per project.
 - In `project` mode a storage file that can't be read and is a link to a file outside the project is not copied to `.bak`. The file is left alone, nothing is saved over it, and the warning says no copy of it could be made.
@@ -442,13 +442,23 @@ Bookmarks stay with their text while you edit. Every open file that has bookmark
 | Delete its whole line (Delete Line, or a selection from its start to the start of the next line) | Is removed. With `keepOnLineDelete` it moves to the line that takes its place (the new last line when you delete the end of the file), unless that line has a bookmark. Then it is removed |
 | Join two lines (Backspace at the start of the lower line, Delete at the end of the upper line, Join Lines) | The lower line's bookmark moves up with its text, unless the upper line has one. Then the lower one is removed |
 | Replace several lines with text that contains its line (Move Line Up or Down, paste over a selection, a formatter's block edit) | Goes to the matching line in the new text, the nearest one to where it was. On a tie, the upper one |
-| Replace several lines with text that does not contain its line | Is treated like a deleted line |
-| Replace the whole file (the file reloaded from disk, or a formatter that rewrites it in a way VS Code sends as one big edit) | Goes to the nearest line with its text. When the text is nowhere, it keeps its line number, or the last line when the file got shorter |
+| Replace several lines with text that does not contain its line, when the edit does not replace whole lines with whole lines | Is treated like a deleted line |
+| Replace whole lines with whole lines (Revert File, a reload of a file that changed on disk, or paste over a selection that starts at a line start and ends at the start of a later line) | Goes to the nearest line with its text. When its text is nowhere, it stays on the line that took its place and takes that line's text. See Whole lines replaced by whole lines below |
+| Replace the whole file (a formatter that rewrites it in a way VS Code sends as one big edit, or a reload from disk that changed both the first line and the last line with text) | Goes to the nearest line with its text. When the text is nowhere, it keeps its line number, or the last line when the file got shorter |
 | Edit with several cursors | Each edit counts in turn, so the result is the same as making them one by one, unless the edits reorder lines (next row) |
 | Reorder lines with small edits inside them (a formatter that sorts members or organizes imports) | Goes to the nearest changed line with its old text |
 | Edit a line so that two bookmarks share a line | The upper bookmark stays and the lower one is removed. When one of the two is an agent bookmark, yours stays, whichever is upper, and the agent bookmark is removed. Undo brings it back (see Agent bookmarks) |
 
 "Its text" means the text of the line without the whitespace at both ends.
+
+**Whole lines replaced by whole lines**:
+
+- VS Code reloads a file from disk as one edit that replaces the lines between the unchanged top and the unchanged bottom. This is what Revert File does, and what happens to a clean open file that changed on disk, for example after a `git checkout` or an agent's edit. Pasting over whole selected lines, with their line breaks, is the same kind of edit.
+- Inside such an edit, the old and the new lines are paired. Lines with the same text pair first, exactly and then ignoring whitespace at both ends. Blank lines never pair this way. Between two such lines, the old and new lines pair one by one when both sides have the same number of lines.
+- A bookmark on a paired line stays on its new line and takes its new text. A bookmark whose text is found elsewhere in the block goes there, as before.
+- A bookmark in a stretch whose line count changed follows the rules of the table: it is removed, or held with `keepOnLineDelete`. A very large block is not paired, and all its bookmarks follow those rules.
+- Pairing applies to an edit made of one change. An edit with several changes at once, like a paste with several cursors, keeps the rules of the table, so a bookmark can follow its text from one change into another. VS Code joins an edit of 1000 or more changes, like a large Replace All, into one change, and that one is paired.
+- When the first line and the last line with text both changed, VS Code sends a reload as a replace of the whole file, and the whole-file row of the table applies.
 
 **Undo and redo**:
 
@@ -936,6 +946,8 @@ Agents that can't fetch web pages need the text itself: copy the guide's Scenari
 - A formatter that reorders lines and also rewrites some of them (organize imports that drops a name from one import) can leave the bookmarks of the rewritten lines on their old line numbers, with the new line text.
 - Edits that swap the text of lines in place, like toggling `true` and `false` on two lines with two cursors, move the bookmarks with the text, as a reorder would.
 - A pure delete never matches by text. Select all and Delete removes the bookmarks like it removes the bookmarks of deleted lines, unless `keepOnLineDelete` is on. A file reloaded empty from disk removes them too. Undo brings them back.
+- A revert or a reload from disk that brings back a bookmarked line you had deleted does not restore the bookmark from the undo history. The bookmark stays removed.
+- In a block of lines replaced by a reload or a paste, a stretch between two matching lines can have a different number of lines before and after. A bookmark on a changed line in that stretch is still treated as on a deleted line.
 - When an earlier edit and the edit that removed a bookmark fall into one undo step, for example holding Backspace through a bookmarked line after deleting other text in the same run, one Undo goes back before both. The text is then not what it was before the removing edit, and the bookmark doesn't come back.
 - In a document above 10,000 lines or 1,000,000 characters, undo brings back no removed bookmarks. The undo history kept for this is limited to the last 200 steps per document, so a bookmark removed longer ago than that does not come back.
 - Undo of a whole-file rewrite moves bookmarks by their text again. A bookmark whose text appears on several lines, or whose text the rewrite changed, can end up on a different line than before.
@@ -944,5 +956,7 @@ Agents that can't fetch web pages need the text itself: copy the guide's Scenari
 - A retry from another machine, or one whose new file no longer holds the copies the first run wrote, merges from scratch.
 - When the new project writes its own pending changes between the two runs, for example when its window closes, a bookmark added during the first run whose id clashed can end up twice.
 - When the target edited every bookmark the first run copied before a Relocate Project retry, the retry merges from scratch. Every edit is kept and nothing is lost, but a bookmark can appear twice: once as you edited it, once from the old project.
+- In Restricted Mode, a link that VS Code doesn't watch (in a folder `files.watcherExclude` leaves out, or outside the open folders) and that is pointed elsewhere while its file is open with no unsaved changes isn't checked again when Revert File reloads it. Your edits after that can store line text from the new place until you switch tabs, save, or close the file. Close the file before you point a link elsewhere.
 - In Restricted Mode, a project whose folder is removed and that still has unsaved changes completes its own short entries with empty line text while the folders change. No text from outside the new folders gets in.
+- List opens a bookmark where it is when you highlight it or press Enter. If the bookmark moves or is removed again while its file is still opening, you can end up in the first file at the place found then. List never puts the cursor at coordinates from another file.
 - On VS Code 1.81, deleting the selected row in the side bar moves the selection to the neighbor row.
