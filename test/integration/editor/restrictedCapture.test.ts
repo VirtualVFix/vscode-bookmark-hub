@@ -7,7 +7,7 @@ import { mkdir, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { commands, Position, Range, Uri, window, workspace, WorkspaceEdit, type TextDocument } from 'vscode';
 import type { Bookmark } from '../../../src/model';
-import { closeAllEditors, current, eventually, hasTab, projectRoot, useEditorEnv, waitFor } from './helpers';
+import { activeTextTab, closeAllEditors, current, eventually, hasTab, projectRoot, useEditorEnv, waitFor } from './helpers';
 import { useScratchFiles } from './scratchFiles';
 
 /** Text of the bookmarked line. Unique in the file, so the bookmark finds it on open. */
@@ -127,9 +127,20 @@ describe('editor: following edits in Restricted Mode (BH-07)', () => {
    * Opens `path` in an editor, then waits for the capture gate's check of it to be over. The open checks the file's
    * bookmarks against its text, and that asks the gate, which starts the check.
    */
+  /**
+   * Opens `path` in an editor and waits until its grant is settled. A tab that opens or becomes active renews the
+   * grant, and the tab events can reach the extension after `showTextDocument` resolves (1.81 does this). So this
+   * waits until the document's tab is the active one, which means the event that made it active was handled, and only
+   * then for the check: an edit made earlier would meet the renewed check while it runs and keep the old stored text.
+   */
   async function open(path: string): Promise<TextDocument> {
     const document = await workspace.openTextDocument(Uri.file(path));
     await window.showTextDocument(document, { preview: false });
+    await waitFor(
+      () => activeTextTab()?.uri.toString() === document.uri.toString(),
+      `the tab of ${path} to be the active one`,
+      5000,
+    );
     await env.hooks.captureChecked(path);
     return document;
   }
