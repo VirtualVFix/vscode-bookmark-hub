@@ -478,6 +478,312 @@ describe('applyChanges', () => {
     });
   });
 
+  // VS Code reloads a file from disk (Revert File, a clean file changed on disk) with one change from the start of the first
+  // differing line to the start of the first shared line below, so whole lines are replaced by whole lines.
+  describe('whole lines replaced by whole lines', () => {
+    /** Twenty-one lines as the file has them on disk: "00 line" to "20 line", with line 7 "07 hazel nut". */
+    const DISK = Array.from({ length: 21 }, (_, n) => (n === 7 ? '07 hazel nut' : `${String(n).padStart(2, '0')} line`));
+
+    /** The file with "big " typed into line 7. */
+    function typedIntoLine7(): string[] {
+      const lines = [...DISK];
+      lines[7] = '07 big hazel nut';
+      return lines;
+    }
+
+    it('keeps the bookmark of a reverted line on that line with its text from disk', () => {
+      const bookmarks = [bm('h', 7, '07 big hazel nut')];
+      const outcome = applyChanges(typedIntoLine7(), bookmarks, [change(7, 0, 8, 0, '07 hazel nut\n')], OFF);
+      assert.deepEqual(outcome.lines, DISK);
+      assert.deepEqual(outcome.removed, []);
+      assert.deepEqual(finalState(bookmarks, outcome), { h: [7, '07 hazel nut'] });
+    });
+
+    it('with keepOnLineDelete keeps the bookmark of a reverted line on that line, not on the line below', () => {
+      const bookmarks = [bm('h', 7, '07 big hazel nut')];
+      const outcome = applyChanges(typedIntoLine7(), bookmarks, [change(7, 0, 8, 0, '07 hazel nut\n')], KEEP);
+      assert.deepEqual(outcome.removed, []);
+      assert.deepEqual(finalState(bookmarks, outcome), { h: [7, '07 hazel nut'] });
+    });
+
+    it('keeps both the reverted line\'s bookmark and the one on the shared line below it', () => {
+      const bookmarks = [bm('h', 7, '07 big hazel nut'), bm('n', 8, '08 line')];
+      const outcome = applyChanges(typedIntoLine7(), bookmarks, [change(7, 0, 8, 0, '07 hazel nut\n')], KEEP);
+      assert.deepEqual(outcome.removed, []);
+      assert.deepEqual(finalState(bookmarks, outcome), { h: [7, '07 hazel nut'], n: [8, '08 line'] });
+    });
+
+    it('keeps the bookmark of a line reverted through a CRLF reload', () => {
+      const bookmarks = [bm('h', 7, '07 big hazel nut')];
+      const outcome = applyChanges(typedIntoLine7(), bookmarks, [change(7, 0, 8, 0, '07 hazel nut\r\n')], OFF);
+      assert.deepEqual(outcome.lines, DISK);
+      assert.deepEqual(finalState(bookmarks, outcome), { h: [7, '07 hazel nut'] });
+    });
+
+    it('keeps the bookmark of a line reverted to an empty line, with an empty lineText', () => {
+      const lines = ['top', 'typed', 'bottom'];
+      const bookmarks = [bm('t', 1, 'typed')];
+      const outcome = applyChanges(lines, bookmarks, [change(1, 0, 2, 0, '\n')], OFF);
+      assert.deepEqual(outcome.lines, ['top', '', 'bottom']);
+      assert.deepEqual(outcome.removed, []);
+      assert.deepEqual(finalState(bookmarks, outcome), { t: [1, ''] });
+    });
+
+    it('returns the bookmark to its disk line when the reload also drops a line inserted above it', () => {
+      // On disk lines 3..7; in the editor a line inserted at 3 pushed them to 4..8, and "big " was typed into line 8.
+      const edited = [...DISK.slice(0, 3), 'inserted line', ...DISK.slice(3)];
+      edited[8] = '07 big hazel nut';
+      const bookmarks = [bm('h', 8, '07 big hazel nut')];
+      const diskText = DISK.slice(3, 8).map((line) => `${line}\n`).join('');
+      const outcome = applyChanges(edited, bookmarks, [change(3, 0, 9, 0, diskText)], OFF);
+      assert.deepEqual(outcome.lines, DISK);
+      assert.deepEqual(outcome.removed, []);
+      assert.deepEqual(finalState(bookmarks, outcome), { h: [7, '07 hazel nut'] });
+    });
+
+    describe('gaps between lines that kept their text', () => {
+      // Old lines 1..6 become new lines 1..5. "first anchor" and "second anchor" keep their text, so they split the
+      // region into three gaps: one line for one line, one line for one line, two lines for one line.
+      const lines = ['top', 'old one', 'first anchor', 'old two', 'second anchor', 'old three', 'old four', 'bottom'];
+      const reload = change(1, 0, 7, 0, 'new one\nfirst anchor\nnew two\nsecond anchor\nnew three\n');
+      const after = ['top', 'new one', 'first anchor', 'new two', 'second anchor', 'new three', 'bottom'];
+
+      it('pairs by position a bookmark in the gap before the first anchor when the gap keeps its line count', () => {
+        const bookmarks = [bm('p', 1, 'old one')];
+        const outcome = applyChanges(lines, bookmarks, [reload], OFF);
+        assert.deepEqual(outcome.lines, after);
+        assert.deepEqual(outcome.removed, []);
+        assert.deepEqual(finalState(bookmarks, outcome), { p: [1, 'new one'] });
+      });
+
+      it('pairs by position a bookmark in the gap between two anchors when the gap keeps its line count', () => {
+        const bookmarks = [bm('q', 3, 'old two')];
+        const outcome = applyChanges(lines, bookmarks, [reload], OFF);
+        assert.deepEqual(outcome.removed, []);
+        assert.deepEqual(finalState(bookmarks, outcome), { q: [3, 'new two'] });
+      });
+
+      it('keeps the anchors\' own bookmarks on their lines', () => {
+        const bookmarks = [bm('a1', 2, 'first anchor'), bm('a2', 4, 'second anchor')];
+        const outcome = applyChanges(lines, bookmarks, [reload], OFF);
+        assert.deepEqual(outcome.removed, []);
+        assert.deepEqual(finalState(bookmarks, outcome), { a1: [2, 'first anchor'], a2: [4, 'second anchor'] });
+      });
+
+      it('removes a bookmark in a gap whose line count changed when its text is gone', () => {
+        const bookmarks = [bm('s', 5, 'old three')];
+        const outcome = applyChanges(lines, bookmarks, [reload], OFF);
+        assert.deepEqual(outcome.removed, ['s']);
+      });
+
+      it('with keepOnLineDelete moves a bookmark of a gap whose line count changed to the last line of the region, as for any deleted line', () => {
+        const bookmarks = [bm('s', 5, 'old three')];
+        const outcome = applyChanges(lines, bookmarks, [reload], KEEP);
+        assert.deepEqual(outcome.removed, []);
+        assert.deepEqual(finalState(bookmarks, outcome), { s: [6, 'bottom'] });
+      });
+
+      it('pairs the equal gaps and removes the unequal gap\'s bookmark in one reload', () => {
+        const bookmarks = [bm('p', 1, 'old one'), bm('q', 3, 'old two'), bm('s', 5, 'old three')];
+        const outcome = applyChanges(lines, bookmarks, [reload], OFF);
+        assert.deepEqual(outcome.removed, ['s']);
+        assert.deepEqual(finalState(bookmarks, outcome), { p: [1, 'new one'], q: [3, 'new two'] });
+      });
+    });
+
+    it('counts a line whose text matches only after trimming as an anchor', () => {
+      // Four old lines for three new ones: without the re-indented anchor the gap counts differ and the bookmark would go.
+      const lines = ['top', 'old one', '  anchor', 'old two', 'old three', 'bottom'];
+      const bookmarks = [bm('p', 1, 'old one')];
+      const outcome = applyChanges(lines, bookmarks, [change(1, 0, 5, 0, 'new one\n    anchor\nnew two\n')], OFF);
+      assert.deepEqual(outcome.lines, ['top', 'new one', '    anchor', 'new two', 'bottom']);
+      assert.deepEqual(outcome.removed, []);
+      assert.deepEqual(finalState(bookmarks, outcome), { p: [1, 'new one'] });
+    });
+
+    it('keeps both bookmarks with the new text when two whole lines are pasted over two whole lines', () => {
+      const bookmarks = [bm('g', 2, 'gamma'), bm('d', 3, 'delta'), bm('e', 4, 'epsilon')];
+      const outcome = applyChanges(DOC, bookmarks, [change(2, 0, 4, 0, 'one\ntwo\n')], OFF);
+      assert.deepEqual(outcome.lines, ['alpha', 'beta', 'one', 'two', 'epsilon']);
+      assert.deepEqual(outcome.removed, []);
+      assert.deepEqual(finalState(bookmarks, outcome), { g: [2, 'one'], d: [3, 'two'], e: [4, 'epsilon'] });
+    });
+
+    it('removes the bookmark when whole lines are replaced by fewer lines with none of the old text', () => {
+      const bookmarks = [bm('g', 2, 'gamma')];
+      const outcome = applyChanges(DOC, bookmarks, [change(1, 0, 4, 0, 'one\ntwo\n')], OFF);
+      assert.deepEqual(outcome.lines, ['alpha', 'one', 'two', 'epsilon']);
+      assert.deepEqual(outcome.removed, ['g']);
+    });
+
+    it('with keepOnLineDelete moves the bookmark to the last line of the region when whole lines are replaced by fewer lines with none of the old text', () => {
+      const bookmarks = [bm('g', 2, 'gamma')];
+      const outcome = applyChanges(DOC, bookmarks, [change(1, 0, 4, 0, 'one\ntwo\n')], KEEP);
+      assert.deepEqual(outcome.removed, []);
+      assert.deepEqual(finalState(bookmarks, outcome), { g: [3, 'epsilon'] });
+    });
+
+    it('sends a bookmark to where its text went in the region rather than to the line in its old position', () => {
+      // "keep one" and "keep two" are the anchors; "moved line" went from the gap after them to the gap before them.
+      const lines = ['top', 'old head', 'keep one', 'keep two', 'moved line', 'bottom'];
+      const bookmarks = [bm('m', 4, 'moved line')];
+      const outcome = applyChanges(lines, bookmarks, [change(1, 0, 5, 0, 'moved line\nkeep one\nkeep two\nnew tail\n')], OFF);
+      assert.deepEqual(outcome.lines, ['top', 'moved line', 'keep one', 'keep two', 'new tail', 'bottom']);
+      assert.deepEqual(outcome.removed, []);
+      assert.deepEqual(finalState(bookmarks, outcome), { m: [1, 'moved line'] });
+    });
+
+    it('keeps the bookmarks of whole lines pasted over the last lines of a file with no final line break', () => {
+      // A paste from the start of a line to the end of a file that ends without a line break; the text has no final break either.
+      const lines = ['top', 'typed', 'last typed'];
+      const bookmarks = [bm('l', 2, 'last typed'), bm('t', 1, 'typed')];
+      const outcome = applyChanges(lines, bookmarks, [change(1, 0, 2, 10, 'disk\nlast')], OFF);
+      assert.deepEqual(outcome.lines, ['top', 'disk', 'last']);
+      assert.deepEqual(outcome.removed, []);
+      assert.deepEqual(finalState(bookmarks, outcome), { t: [1, 'disk'], l: [2, 'last'] });
+    });
+
+    // A file with no final line break whose last line changed shares its top lines with the disk but no line at the bottom.
+    // VS Code's reload then runs from the end of the last shared line to the end of the document, and its text starts with
+    // a line break: editor "top\ntyped\nlast typed", disk "top\ndisk\nlast".
+    describe('reload of a file with no final line break whose last line changed', () => {
+      const lines = ['top', 'typed', 'last typed'];
+      const reload = change(0, 3, 2, 10, '\ndisk\nlast');
+      const bookmarks = [bm('top', 0, 'top'), bm('t', 1, 'typed'), bm('l', 2, 'last typed')];
+
+      it('keeps every bookmark on its line, the rewritten ones with their text from disk', () => {
+        const outcome = applyChanges(lines, bookmarks, [reload], OFF);
+        assert.deepEqual(outcome.lines, ['top', 'disk', 'last']);
+        assert.deepEqual(outcome.removed, []);
+        assert.deepEqual(finalState(bookmarks, outcome), { top: [0, 'top'], t: [1, 'disk'], l: [2, 'last'] });
+      });
+
+      it('with keepOnLineDelete keeps every bookmark on its line, the rewritten ones with their text from disk', () => {
+        const outcome = applyChanges(lines, bookmarks, [reload], KEEP);
+        assert.deepEqual(outcome.lines, ['top', 'disk', 'last']);
+        assert.deepEqual(outcome.removed, []);
+        assert.deepEqual(finalState(bookmarks, outcome), { top: [0, 'top'], t: [1, 'disk'], l: [2, 'last'] });
+      });
+
+      it('keeps the bookmark of the last line on that line with its text from disk', () => {
+        const last = [bm('l', 2, 'last typed')];
+        const outcome = applyChanges(lines, last, [reload], OFF);
+        assert.deepEqual(outcome.removed, []);
+        assert.deepEqual(finalState(last, outcome), { l: [2, 'last'] });
+      });
+
+      it('keeps the bookmarks through the same reload with CRLF line breaks', () => {
+        const outcome = applyChanges(lines, bookmarks, [change(0, 3, 2, 10, '\r\ndisk\r\nlast')], OFF);
+        assert.deepEqual(outcome.lines, ['top', 'disk', 'last']);
+        assert.deepEqual(outcome.removed, []);
+        assert.deepEqual(finalState(bookmarks, outcome), { top: [0, 'top'], t: [1, 'disk'], l: [2, 'last'] });
+      });
+
+      it('returns a bookmark to its disk line when the reload also drops a line inserted above it', () => {
+        // On disk "top", "keep", "disk", "last"; in the editor a line was inserted under "top" and the last line typed into.
+        const edited = ['top', 'inserted', 'keep', 'last typed'];
+        const marks = [bm('k', 2, 'keep'), bm('l', 3, 'last typed')];
+        const outcome = applyChanges(edited, marks, [change(0, 3, 3, 10, '\nkeep\nlast')], OFF);
+        assert.deepEqual(outcome.lines, ['top', 'keep', 'last']);
+        assert.deepEqual(outcome.removed, []);
+        assert.deepEqual(finalState(marks, outcome), { k: [1, 'keep'], l: [2, 'last'] });
+      });
+
+      it('keeps the bookmarks on their lines when the last shared line is blank, so the reload covers the whole document', () => {
+        // The shared line has no text, so the range starts at column 0 of line 0 and the whole-document rule decides.
+        const blankTop = ['', 'typed', 'last typed'];
+        const marks = [bm('t', 1, 'typed'), bm('l', 2, 'last typed')];
+        const outcome = applyChanges(blankTop, marks, [change(0, 0, 2, 10, '\ndisk\nlast')], OFF);
+        assert.deepEqual(outcome.lines, ['', 'disk', 'last']);
+        assert.deepEqual(outcome.removed, []);
+        assert.equal(finalLine(marks, outcome, 't'), 1);
+        assert.equal(finalLine(marks, outcome, 'l'), 2);
+      });
+
+      it('keeps every bookmark on its line when the last shared line is a blank line below the first', () => {
+        // Disk "top", "", "disk", "last": the range starts at column 0 of the blank line 1, which is also its end.
+        const blankShared = ['top', '', 'typed', 'last typed'];
+        const marks = [bm('top', 0, 'top'), bm('blank', 1, ''), bm('t', 2, 'typed'), bm('l', 3, 'last typed')];
+        const outcome = applyChanges(blankShared, marks, [change(1, 0, 3, 10, '\ndisk\nlast')], OFF);
+        assert.deepEqual(outcome.lines, ['top', '', 'disk', 'last']);
+        assert.deepEqual(outcome.removed, []);
+        assert.deepEqual(finalState(marks, outcome), { top: [0, 'top'], blank: [1, ''], t: [2, 'disk'], l: [3, 'last'] });
+      });
+    });
+
+    // When only one side ends with a line break, the last lines differ ("c" against ""), so the files share no bottom line.
+    // VS Code's reload then runs from the end of the last shared top line to the end of the document.
+    describe('reload that adds the final line break', () => {
+      // Editor "a\nX\nb\nc", disk "a\nY\nb\nc\n".
+      const lines = ['a', 'X', 'b', 'c'];
+      const reload = change(0, 1, 3, 1, '\nY\nb\nc\n');
+      const marks = [bm('x', 1, 'X'), bm('b', 2, 'b'), bm('c', 3, 'c')];
+
+      it('keeps the bookmark of the rewritten line on that line with its text from disk', () => {
+        const outcome = applyChanges(lines, marks, [reload], OFF);
+        assert.deepEqual(outcome.lines, ['a', 'Y', 'b', 'c', '']);
+        assert.deepEqual(outcome.removed, []);
+        assert.deepEqual(finalState(marks, outcome), { x: [1, 'Y'], b: [2, 'b'], c: [3, 'c'] });
+      });
+
+      it('with keepOnLineDelete keeps the bookmark of the rewritten line on that line with its text from disk', () => {
+        const outcome = applyChanges(lines, marks, [reload], KEEP);
+        assert.deepEqual(outcome.lines, ['a', 'Y', 'b', 'c', '']);
+        assert.deepEqual(outcome.removed, []);
+        assert.deepEqual(finalState(marks, outcome), { x: [1, 'Y'], b: [2, 'b'], c: [3, 'c'] });
+      });
+    });
+
+    describe('reload that drops the final line break', () => {
+      // Editor "a\nX\nb\nc\n", disk "a\nY\nb\nc": the range ends at column 0 of the editor's empty last line.
+      const lines = ['a', 'X', 'b', 'c', ''];
+      const reload = change(0, 1, 4, 0, '\nY\nb\nc');
+      const marks = [bm('x', 1, 'X'), bm('b', 2, 'b'), bm('c', 3, 'c')];
+
+      it('keeps the bookmark of the rewritten line on that line with its text from disk', () => {
+        const outcome = applyChanges(lines, marks, [reload], OFF);
+        assert.deepEqual(outcome.lines, ['a', 'Y', 'b', 'c']);
+        assert.deepEqual(outcome.removed, []);
+        assert.deepEqual(finalState(marks, outcome), { x: [1, 'Y'], b: [2, 'b'], c: [3, 'c'] });
+      });
+
+      it('with keepOnLineDelete keeps the bookmark of the rewritten line on that line with its text from disk', () => {
+        const outcome = applyChanges(lines, marks, [reload], KEEP);
+        assert.deepEqual(outcome.lines, ['a', 'Y', 'b', 'c']);
+        assert.deepEqual(outcome.removed, []);
+        assert.deepEqual(finalState(marks, outcome), { x: [1, 'Y'], b: [2, 'b'], c: [3, 'c'] });
+      });
+    });
+  });
+
+  // Revert File, a reload and a single-cursor paste are one change. Pairing whole lines applies only to those: in an event
+  // with several changes a line's text may come back in another change, which the event-wide retry follows.
+  describe('whole lines replaced in an event with several changes', () => {
+    it('follows a bookmark\'s text into another change of the event rather than pairing it with the line that replaced it', () => {
+      const lines = ['top', 'x', 'mid', 'p', 'bottom'];
+      const bookmarks = [bm('x', 1, 'x')];
+      const outcome = applyChanges(lines, bookmarks, [change(3, 0, 4, 0, 'x\n'), change(1, 0, 2, 0, 'n\n')], OFF);
+      assert.deepEqual(outcome.lines, ['top', 'n', 'mid', 'x', 'bottom']);
+      assert.deepEqual(outcome.removed, []);
+      assert.deepEqual(finalState(bookmarks, outcome), { x: [3, 'x'] });
+    });
+
+    it('removes the bookmark of a line one of two whole-line pastes replaced when its text is gone', () => {
+      const bookmarks = [bm('b', 1, 'beta')];
+      const outcome = applyChanges(DOC, bookmarks, [change(3, 0, 4, 0, 'q\n'), change(1, 0, 2, 0, 'n\n')], OFF);
+      assert.deepEqual(outcome.lines, ['alpha', 'n', 'gamma', 'q', 'epsilon']);
+      assert.deepEqual(outcome.removed, ['b']);
+    });
+
+    it('with keepOnLineDelete moves the bookmark of a line one of two whole-line pastes replaced to the line after it', () => {
+      const bookmarks = [bm('b', 1, 'beta')];
+      const outcome = applyChanges(DOC, bookmarks, [change(3, 0, 4, 0, 'q\n'), change(1, 0, 2, 0, 'n\n')], KEEP);
+      assert.deepEqual(outcome.lines, ['alpha', 'n', 'gamma', 'q', 'epsilon']);
+      assert.deepEqual(outcome.removed, []);
+      assert.deepEqual(finalState(bookmarks, outcome), { b: [2, 'gamma'] });
+    });
+  });
+
   describe('one bookmark per line', () => {
     it('removes the lower bookmark when two text matches want the same line', () => {
       const lines = ['x', 'x', 'y'];

@@ -303,4 +303,150 @@ describe('BH-07: CaptureGate', () => {
       assert.deepEqual(state.checks, []);
     });
   });
+
+  // The host forgets a path when its last tab closes: the file at that path may be another one when it opens again, like
+  // a link retargeted outside the roots.
+  describe('forget', () => {
+    it("BH-07: forget drops a path's grant, so the next ask checks again and says no until that check is done", async () => {
+      const { state, gate } = host();
+      assert.equal(await settledAnswer(gate, INSIDE), true, 'precondition: the path was granted');
+      const again = deferred<boolean>();
+      state.answer = () => again.promise;
+      assert.equal(gate.forget(INSIDE), true, 'forget said it had no answer for a checked path');
+      assert.equal(gate.allows(INSIDE), false, 'the old grant was kept');
+      assert.deepEqual(
+        state.checks.map((check) => check.path),
+        [INSIDE, INSIDE],
+        'no new check started',
+      );
+      again.resolve(true);
+      await gate.whenChecked(INSIDE);
+      assert.equal(gate.allows(INSIDE), true, 'the answer of the new check was not taken');
+    });
+
+    it('BH-07: a check that was running when its path was forgotten does not grant the path afterwards', async () => {
+      const { state, gate } = host();
+      const stale = deferred<boolean>();
+      state.answer = () => stale.promise;
+      gate.allows(INSIDE);
+      gate.forget(INSIDE);
+      const fresh = deferred<boolean>();
+      state.answer = () => fresh.promise;
+      assert.equal(gate.allows(INSIDE), false, 'a new check is pending');
+      stale.resolve(true);
+      // A full turn, so every handler of the stale check has run before the gate is asked again.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(gate.allows(INSIDE), false, 'the stale answer was taken while the new check runs');
+      fresh.resolve(false);
+      await gate.whenChecked(INSIDE);
+      assert.equal(gate.allows(INSIDE), false, 'the stale answer was taken over the new one');
+      assert.equal(state.checks.length, 2);
+    });
+
+    it("BH-07: forget leaves other paths' answers alone", async () => {
+      const { state, gate } = host();
+      assert.equal(await settledAnswer(gate, INSIDE), true);
+      assert.equal(await settledAnswer(gate, OTHER_INSIDE), true);
+      assert.equal(await settledAnswer(gate, OUTSIDE), false);
+      gate.forget(INSIDE);
+      assert.equal(gate.allows(OTHER_INSIDE), true, 'the grant of another path was dropped');
+      assert.equal(gate.allows(OUTSIDE), false);
+      assert.deepEqual(
+        state.checks.map((check) => check.path),
+        [INSIDE, OTHER_INSIDE, OUTSIDE],
+        'another path was checked again',
+      );
+    });
+
+    it('BH-07: forget of a path the gate never checked changes nothing', async () => {
+      const { state, gate } = host();
+      assert.equal(await settledAnswer(gate, INSIDE), true);
+      assert.equal(gate.forget(OUTSIDE), false, 'forget said it dropped an answer the gate never had');
+      assert.equal(gate.allows(INSIDE), true);
+      assert.deepEqual(
+        state.checks.map((check) => check.path),
+        [INSIDE],
+      );
+    });
+  });
+
+  // The host forgets everything at or below a path the watcher saw created or deleted: when a directory link is
+  // retargeted, the files below it are other files now, though their paths stayed the same.
+  describe('forgetUnder', () => {
+    const FOLDER = '/w/alpha/src';
+    const DEEP = '/w/alpha/src/deep/inner.ts';
+    const BESIDE = '/w/alpha/README.md';
+
+    it('BH-07: forgetUnder drops the answers of a folder and every path below it, so they are checked again', async () => {
+      const { state, gate } = host();
+      const under = [FOLDER, INSIDE, OTHER_INSIDE, DEEP];
+      for (const path of [...under, BESIDE]) {
+        assert.equal(await settledAnswer(gate, path), true, `precondition: ${path} was granted`);
+      }
+      const again = deferred<boolean>();
+      state.answer = () => again.promise;
+
+      assert.equal(gate.forgetUnder(FOLDER), true, 'forgetUnder said it dropped nothing');
+      for (const path of under) {
+        assert.equal(gate.allows(path), false, `the old grant of ${path} was kept`);
+      }
+      assert.equal(gate.allows(BESIDE), true, 'the grant of a path outside the folder was dropped');
+      assert.deepEqual(
+        state.checks.slice(5).map((check) => check.path),
+        under,
+        'the paths below the folder were not checked again, or another path was',
+      );
+      again.resolve(true);
+      for (const path of under) {
+        await gate.whenChecked(path);
+        assert.equal(gate.allows(path), true, `the answer of the new check of ${path} was not taken`);
+      }
+    });
+
+    it("BH-07: forgetUnder leaves a sibling whose name only starts with the folder's name", async () => {
+      const { state, gate } = host({ roots: ['/a'] });
+      const siblings = ['/a/bc', '/a/bc/file.txt', '/a/b-x', '/a/b.txt'];
+      for (const path of ['/a/b/c.txt', ...siblings]) {
+        assert.equal(await settledAnswer(gate, path), true, `precondition: ${path} was granted`);
+      }
+      gate.forgetUnder('/a/b');
+      for (const path of siblings) {
+        assert.equal(gate.allows(path), true, `the grant of ${path} was dropped`);
+      }
+      assert.equal(state.checks.length, 1 + siblings.length, 'a sibling was checked again');
+    });
+
+    it('BH-07: forgetUnder of a folder nobody checked returns false and changes nothing', async () => {
+      const { state, gate } = host({ roots: [ALPHA, BETA] });
+      assert.equal(gate.forgetUnder(BETA), false, 'forgetUnder on a gate with no answers said it dropped one');
+      assert.equal(await settledAnswer(gate, INSIDE), true);
+      assert.equal(await settledAnswer(gate, OUTSIDE), false);
+      assert.equal(gate.forgetUnder(BETA), false, 'forgetUnder said it dropped an answer the gate never had');
+      assert.equal(gate.allows(INSIDE), true);
+      assert.equal(gate.allows(OUTSIDE), false);
+      assert.deepEqual(
+        state.checks.map((check) => check.path),
+        [INSIDE, OUTSIDE],
+      );
+    });
+
+    it('BH-07: a check running under a forgotten folder does not grant afterwards', async () => {
+      const { state, gate } = host();
+      const stale = deferred<boolean>();
+      state.answer = () => stale.promise;
+      gate.allows(INSIDE);
+      gate.forgetUnder(FOLDER);
+      const fresh = deferred<boolean>();
+      state.answer = () => fresh.promise;
+      assert.equal(gate.allows(INSIDE), false, 'a new check is pending');
+      stale.resolve(true);
+      // A full turn, so every handler of the stale check has run before the gate is asked again.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(gate.allows(INSIDE), false, 'the stale answer was taken while the new check runs');
+      fresh.resolve(false);
+      await gate.whenChecked(INSIDE);
+      assert.equal(gate.allows(INSIDE), false, 'the stale answer was taken over the new one');
+      assert.equal(state.checks.length, 2);
+    });
+  });
 });

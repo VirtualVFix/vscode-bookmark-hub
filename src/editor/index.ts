@@ -42,7 +42,8 @@ export const activateEditor: ActivateEditor = (context, store, outputLog) => {
   registerExportCommand(context, services);
 
   const setTrustedForTests = capture.setTrustedForTests;
-  if (!testMode || setTrustedForTests === undefined) {
+  const ignoreFileEventsUnder = capture.ignoreFileEventsUnder;
+  if (!testMode || setTrustedForTests === undefined || ignoreFileEventsUnder === undefined) {
     return {};
   }
   const testHooks: EditorTestHooks = {
@@ -56,6 +57,7 @@ export const activateEditor: ActivateEditor = (context, store, outputLog) => {
     removedHistorySize: (path) => following.historySize(path),
     pendingRenames: () => following.pendingRenames(),
     setTrustedForTests,
+    ignoreFileEventsUnder,
     captureChecked: (path) => {
       // Asking first starts the check, so there is one to wait for.
       capture.gate.allows(path);

@@ -164,7 +164,7 @@ function runBottomUp(lines: readonly string[], bookmarks: readonly TrackedBookma
   let lastLine = lines[lines.length - 1] ?? '';
   for (const change of changes) {
     const source: ChangeSource = { lineAt: (line) => lines[line] ?? '', lineCount, lastLine };
-    const step = resolveChange(source, current, change, keepOnLineDelete);
+    const step = resolveChange(source, current, change, keepOnLineDelete, changes.length === 1);
     current = step.bookmarks;
     pushPending(unplaced, step.unplaced, step.span);
     step.held.forEach((id) => held.add(id));
@@ -193,7 +193,7 @@ function runInOrder(lines: readonly string[], bookmarks: readonly TrackedBookmar
       // Read before the change runs, since it overwrites these lines. Lines an earlier change wrote have no pre-event text.
       addUntouchedTexts(replaced, copy, change.start.line, change.end.line, touched);
     }
-    const step = applyChange(copy, current, change, keepOnLineDelete);
+    const step = applyChange(copy, current, change, keepOnLineDelete, changes.length === 1);
     current = step.bookmarks;
     pushPending(unplaced, step.unplaced, step.span);
     step.held.forEach((id) => held.add(id));
