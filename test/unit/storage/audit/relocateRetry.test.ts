@@ -13,6 +13,7 @@ import { relocateBookmarks } from '../../../../src/storage/relocate';
 import { storageFilePath } from '../../../../src/storage/storeCore';
 import { FakeFileSystem } from '../fakeFileSystem';
 import { bookmark, bookmarksInText, plain, storageText, type PlainBookmark } from '../helpers';
+import { PinnedStampFileSystem } from '../pinnedStampFileSystem';
 import { disposeTestStores, journalOf, restartedStore, useJournal, type TestStore } from '../testStore';
 
 const ROOT = '/w/alpha';
@@ -843,6 +844,212 @@ for (const layout of LAYOUTS) {
       await retry(layout, fs);
       const stored = targetBookmarks(layout, fs);
       for (const kept of [A, B, LATE]) {
+        assert.equal(copiesOf(stored, kept.lineText).length, 1, `copies of ${kept.lineText} in the target: ${JSON.stringify(stored)}`);
+      }
+      assert.ok(!fs.exists(sourceFile(layout)), `${sourceFile(layout)} is still there`);
+    });
+  });
+}
+
+// BH-05, the last check looks at the disk: the old project was emptied and its file deleted when the target's file, as this window last
+// read or wrote it, held a copy of every row. The journal's drop is the last await before that check, and another program can rewrite the
+// target's file during it without the window knowing. The old project gets no edit here, so no catch-up save reads the target again and
+// the window's view of its file stays stale. Right before the old project goes, the target's file on disk must hold every row.
+
+/** An entry of a storage file as the rewrites below see it. */
+interface StoredEntry {
+  readonly lineText: string;
+}
+
+/** What a journal that waits in its drop saw, for the checks that the test proves something. */
+interface DropWait {
+  ran: boolean;
+  /** What `during` threw; the store logs a failed drop and goes on, so the test asserts this is undefined. */
+  error: unknown;
+}
+
+/**
+ * A journal that keeps records in memory like the test one. The first `drop` of every record of a source (no target kept), the one a
+ * finished Relocate makes right before it empties the old project, awaits `during` before it drops anything.
+ */
+function journalWaitingOnDrop(during: () => Promise<void>): { journal: RelocateJournal; wait: DropWait } {
+  let stored: unknown;
+  const book = new RelocateJournalBook({
+    read: () => stored,
+    write: (value) => {
+      stored = value;
+    },
+  });
+  const wait: DropWait = { ran: false, error: undefined };
+  const journal: RelocateJournal = {
+    get: (source, target) => book.get(source, target),
+    set: (record) => book.set(record),
+    drop: async (source, keepTarget) => {
+      if (keepTarget === undefined && !wait.ran) {
+        wait.ran = true;
+        try {
+          await during();
+        } catch (error) {
+          wait.error = error;
+        }
+      }
+      return book.drop(source, keepTarget);
+    },
+    prune: (now) => book.prune(now),
+  };
+  return { journal, wait };
+}
+
+/**
+ * Rewrites `file` with `change` applied to its entries, the way another program would. With `keepStamp`, the new text is padded with
+ * spaces to the old byte count and keeps the old stamp: same size, same modification time, other rows.
+ */
+async function rewriteEntries(fs: PinnedStampFileSystem, file: string, change: (entries: StoredEntry[]) => StoredEntry[], keepStamp: boolean): Promise<void> {
+  const text = fs.textOf(file);
+  if (text === undefined) {
+    throw new Error(`${file} does not exist`);
+  }
+  const stamp = await fs.stat(file);
+  const data = JSON.parse(text) as { bookmarks: StoredEntry[] };
+  data.bookmarks = change(data.bookmarks);
+  const rewritten = JSON.stringify(data, null, 2) + '\n';
+  if (!keepStamp) {
+    fs.writeOutside(file, rewritten);
+    return;
+  }
+  if (stamp === undefined || Buffer.byteLength(rewritten) > stamp.size) {
+    throw new Error(`the rewrite of ${file} is longer than the file, so it can't keep the stamp`);
+  }
+  const padded = rewritten.padEnd(stamp.size, ' ');
+  fs.writeOutside(file, padded);
+  fs.pin(file, padded, stamp);
+}
+
+/** One way another program rewrites the target's file during the journal's drop. */
+interface TargetRewrite {
+  readonly name: string;
+  readonly keepStamp: boolean;
+}
+
+const TARGET_REWRITES: readonly TargetRewrite[] = [
+  { name: 'keeping its size and stamp', keepStamp: true },
+  { name: 'with a new stamp', keepStamp: false },
+];
+
+/** A bookmark another program adds to the target's file during the journal's drop. */
+const ADDED_AT_TARGET = bookmark('000000a8', { projectRoot: NEW_ROOT, path: `${NEW_ROOT}/src/other.ts`, line: 3, lineText: 'added by another program' });
+
+/**
+ * Alpha (A, B) and the target (OWN) on disk. Relocate alpha to `/w/moved` with a journal whose final drop awaits `during(fs)`. Returns the
+ * outcome (or what it threw) with the store and the disk.
+ */
+async function relocateWithWaitingDrop(
+  layout: Layout,
+  during: (fs: PinnedStampFileSystem) => Promise<void>,
+): Promise<{ fs: PinnedStampFileSystem; store: TestStore; outcome: unknown }> {
+  const fs = new PinnedStampFileSystem([ROOT, NEW_ROOT, STORE]);
+  fs.writeOutside(sourceFile(layout), storageText(PROJECT, [A, B]));
+  fs.writeOutside(targetFile(layout), storageText(TARGET_PROJECT, [OWN]));
+  const { journal, wait } = journalWaitingOnDrop(() => during(fs));
+  useJournal(fs, journal);
+  const store = await openStore(layout, fs);
+  const outcome = await store.exclusive(() => relocateBookmarks(store, ROOT, NEW_ROOT)).catch((error: unknown) => error);
+  await store.settledFully();
+  assert.ok(wait.ran, 'the journal was never dropped for the old project, so this test proves nothing');
+  assert.equal(wait.error, undefined, `the change during the drop failed, so this test proves nothing: ${String(wait.error)}`);
+  return { fs, store, outcome };
+}
+
+/** `relocateWithWaitingDrop` where another program removes B's copy from the target's file during the drop, as `rewrite` says. */
+async function relocateLosingRowDuringDrop(layout: Layout, rewrite: TargetRewrite): Promise<{ fs: PinnedStampFileSystem; store: TestStore; outcome: unknown }> {
+  let removed = 0;
+  const run = await relocateWithWaitingDrop(layout, (fs) =>
+    rewriteEntries(
+      fs,
+      targetFile(layout),
+      (entries) => {
+        const kept = entries.filter((entry) => entry.lineText !== B.lineText);
+        removed = entries.length - kept.length;
+        return kept;
+      },
+      rewrite.keepStamp,
+    ),
+  );
+  assert.equal(removed, 1, "the target's file had no single copy of B during the drop, so this test proves nothing");
+  return run;
+}
+
+/** Text of an outcome for an assertion message: an error's message, else the outcome as JSON. */
+function describeOutcome(outcome: unknown): string {
+  return outcome instanceof Error ? outcome.message : JSON.stringify(outcome);
+}
+
+for (const layout of LAYOUTS) {
+  for (const rewrite of TARGET_REWRITES) {
+    describe(`BH-05: Relocate whose target's file loses a copied row ${rewrite.name} while the journal is dropped, ${layout.name}`, () => {
+      afterEach(disposeTestStores);
+
+      it('BH-05: reports the Relocate as incomplete when the target lost a copied row during the journal drop', async () => {
+        const { outcome } = await relocateLosingRowDuringDrop(layout, rewrite);
+        assert.equal(incompleteOf(outcome), true, `outcome: ${describeOutcome(outcome)}`);
+      });
+
+      it("BH-05: keeps the old project's file with every one of its rows when the target lost a copied row during the journal drop", async () => {
+        const { fs, store } = await relocateLosingRowDuringDrop(layout, rewrite);
+        await store.flushAll();
+        const text = fs.textOf(sourceFile(layout));
+        assert.ok(text !== undefined, `${sourceFile(layout)} is gone`);
+        assert.deepEqual(
+          bookmarksInText(text).map((row) => row.id),
+          [A.id, B.id],
+        );
+      });
+
+      it('BH-05: keeps the journal record of the move when the target lost a copied row during the journal drop', async () => {
+        const { fs } = await relocateLosingRowDuringDrop(layout, rewrite);
+        assert.notEqual(journalOf(fs).get(sourceFile(layout), targetFile(layout)), undefined);
+      });
+
+      it("BH-05: a second Relocate puts the lost row back in the target and deletes the old project's file", async () => {
+        const { fs, store } = await relocateLosingRowDuringDrop(layout, rewrite);
+        await store.flushAll();
+        store.dispose();
+        await retry(layout, fs);
+        const stored = targetBookmarks(layout, fs);
+        for (const kept of [A, B]) {
+          assert.equal(copiesOf(stored, kept.lineText).length, 1, `copies of ${kept.lineText} in the target: ${JSON.stringify(stored)}`);
+        }
+        assert.deepEqual(
+          stored.filter((found) => found.id === OWN.id),
+          [plain(OWN)],
+        );
+        assert.ok(!fs.exists(sourceFile(layout)), `${sourceFile(layout)} is still there`);
+      });
+    });
+  }
+
+  describe(`BH-05: control, a Relocate whose journal drop waits while the target's file keeps every copied row, ${layout.name}`, () => {
+    afterEach(disposeTestStores);
+
+    it("BH-05: control: finishes and deletes the old project's file when the journal drop only waits", async () => {
+      const { fs, outcome } = await relocateWithWaitingDrop(layout, async () => {
+        await new Promise((resolve) => setImmediate(resolve));
+      });
+      assert.ok(typeof outcome === 'object' && outcome !== null && 'moved' in outcome, `outcome: ${describeOutcome(outcome)}`);
+      assert.equal(incompleteOf(outcome), undefined, `outcome: ${describeOutcome(outcome)}`);
+      assert.deepEqual(
+        targetBookmarks(layout, fs).map((found) => found.id),
+        [A.id, B.id, OWN.id],
+      );
+      assert.ok(!fs.exists(sourceFile(layout)), `${sourceFile(layout)} is still there`);
+    });
+
+    it("BH-05: control: finishes and deletes the old project's file when another program adds an unrelated row to the target during the journal drop", async () => {
+      const added = JSON.parse(storageText(TARGET_PROJECT, [ADDED_AT_TARGET])) as { bookmarks: StoredEntry[] };
+      const { fs, outcome } = await relocateWithWaitingDrop(layout, (disk) => rewriteEntries(disk, targetFile(layout), (entries) => [...entries, ...added.bookmarks], false));
+      assert.equal(incompleteOf(outcome), undefined, `outcome: ${describeOutcome(outcome)}`);
+      const stored = targetBookmarks(layout, fs);
+      for (const kept of [A, B, ADDED_AT_TARGET]) {
         assert.equal(copiesOf(stored, kept.lineText).length, 1, `copies of ${kept.lineText} in the target: ${JSON.stringify(stored)}`);
       }
       assert.ok(!fs.exists(sourceFile(layout)), `${sourceFile(layout)} is still there`);

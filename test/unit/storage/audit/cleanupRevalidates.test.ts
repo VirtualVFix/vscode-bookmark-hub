@@ -13,6 +13,7 @@ import { applyRenames } from '../../../../src/storage/renames';
 import { storageFilePath } from '../../../../src/storage/storeCore';
 import { FakeFileSystem, RecordingLog } from '../fakeFileSystem';
 import { bookmark, storageText } from '../helpers';
+import { PinnedStampFileSystem } from '../pinnedStampFileSystem';
 import { disposeTestStores, testStore, type TestStore } from '../testStore';
 
 const STORE = '/store';
@@ -271,22 +272,6 @@ const LABEL_AFTER = 'after!';
 /** Alpha's bookmark that carries the label. */
 const LABELED = bookmark('0000001a', { line: 5, lineText: 'labeled', label: LABEL_BEFORE });
 
-/** A disk whose `stat` of a pinned file reports a stamp of the test's choice for as long as the file has the pinned text. */
-class PinnedStampFileSystem extends FakeFileSystem {
-  private readonly pins = new Map<string, { readonly text: string; readonly stamp: FileStamp }>();
-
-  /** From now on a `stat` of `filePath` gives `stamp` while the file's text is `text`. */
-  pin(filePath: string, text: string, stamp: FileStamp): void {
-    this.pins.set(filePath, { text, stamp });
-  }
-
-  override async stat(filePath: string): Promise<FileStamp | undefined> {
-    const stamp = await super.stat(filePath);
-    const pinned = this.pins.get(filePath);
-    return stamp !== undefined && pinned !== undefined && this.textOf(filePath) === pinned.text ? pinned.stamp : stamp;
-  }
-}
-
 /** What a swap did, for the checks that the test proves something. */
 interface Swap {
   done: boolean;
@@ -296,11 +281,30 @@ interface Swap {
   after: string | undefined;
 }
 
+/** What another program makes of the file's text: other content of the same byte count. */
+type Replace = (text: string) => string;
+
+/** The text with the label changed to one of the same length: a readable version 1 file with other content. */
+const relabel: Replace = (text) => text.replace(`"label": "${LABEL_BEFORE}"`, `"label": "${LABEL_AFTER}"`);
+
+/** The first half of the text, padded with spaces to its length: a half-written file that can't be read, with the same byte count. */
+const truncateKeepingSize: Replace = (text) => text.slice(0, Math.floor(text.length / 2)).padEnd(text.length, ' ');
+
+/** Whether `text` can't be read as JSON, for the checks that an unreadable swap proves something. */
+function unparsable(text: string): boolean {
+  try {
+    JSON.parse(text);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 /**
- * Right after the first rename onto `destination`, replaces `file` with its own text where the label changed to one of the same length,
- * and pins the replacement's stamp to `stampOf()`, the stamp the store last saw. Same byte count, same stamp, other content.
+ * Right after the first rename onto `destination`, replaces `file` with `replace` of its own text and pins the replacement's stamp to
+ * `stampOf()`, the stamp the store last saw. Same byte count, same stamp, other content.
  */
-function swapLabelKeepingStamp(fs: PinnedStampFileSystem, destination: string, file: string, stampOf: () => FileStamp | undefined): Swap {
+function swapKeepingStamp(fs: PinnedStampFileSystem, destination: string, file: string, stampOf: () => FileStamp | undefined, replace: Replace): Swap {
   const swap: Swap = { done: false, before: undefined, after: undefined };
   fs.afterRename(destination, () => {
     if (swap.done) {
@@ -312,13 +316,48 @@ function swapLabelKeepingStamp(fs: PinnedStampFileSystem, destination: string, f
     if (current === undefined || stamp === undefined) {
       return;
     }
-    const replaced = current.replace(`"label": "${LABEL_BEFORE}"`, `"label": "${LABEL_AFTER}"`);
+    const replaced = replace(current);
     swap.before = current;
     swap.after = replaced;
     fs.writeOutside(file, replaced);
     fs.pin(file, replaced, stamp);
   });
   return swap;
+}
+
+/** What another program does to the old file right after the first rename onto the destination. Returns the record of it. */
+type Disrupt = (fs: PinnedStampFileSystem, destination: string, file: string, stampOf: () => FileStamp | undefined) => Swap;
+
+/** Swaps the file for `replace` of its text under the same stamp. */
+function swapping(replace: Replace): Disrupt {
+  return (fs, destination, file, stampOf) => swapKeepingStamp(fs, destination, file, stampOf, replace);
+}
+
+/** How many reads of the old file fail once the cleanup is near: more than any cleanup makes. */
+const FAILING_READS = 1000;
+
+/**
+ * Leaves the file and its stamp as they are and makes every later read of it fail, the way a file on a disk that stopped answering
+ * reads does: the stat still reports the stamp that was read. `before` and `after` are the file's unchanged text.
+ */
+const failingReads: Disrupt = (fs, destination, file) => {
+  const swap: Swap = { done: false, before: undefined, after: undefined };
+  fs.afterRename(destination, () => {
+    if (swap.done) {
+      return;
+    }
+    swap.done = true;
+    swap.before = fs.textOf(file);
+    swap.after = swap.before;
+    fs.failNextReads(file, FAILING_READS);
+  });
+  return swap;
+};
+
+/** Fails unless reads of the file started failing while its text stayed. Returns that text. */
+function assertReadsFailing(swap: Swap): string {
+  assert.ok(swap.done && swap.before !== undefined && swap.after === swap.before, 'the reads never started failing, so this test proves nothing');
+  return swap.before;
 }
 
 /** Fails unless the swap replaced the file with other content of the same byte count. */
@@ -329,21 +368,21 @@ function assertSwapped(swap: Swap): string {
   return swap.after;
 }
 
-/** Alpha (LABELED, B) open in project mode, loaded; alpha's file is swapped after the new file is written; Relocate to `/w/moved`. */
-async function relocateOntoSwap(): Promise<{ store: TestStore; swap: Swap }> {
+/** Alpha (LABELED, B) open in project mode, loaded; `disrupt` hits alpha's file after the new file is written; Relocate to `/w/moved`. */
+async function relocateOntoSwap(disrupt: Disrupt): Promise<{ store: TestStore; swap: Swap }> {
   const fs = new PinnedStampFileSystem([ALPHA.root, MOVED_ROOT]);
   fs.writeOutside(ALPHA_FILE, storageText(ALPHA, [LABELED, B]));
   const store = testStore({ fs });
   await store.load();
   const alpha = store.openState(ALPHA.root);
-  const swap = swapLabelKeepingStamp(fs, MOVED_FILE, ALPHA_FILE, () => alpha.file.stamp);
+  const swap = disrupt(fs, MOVED_FILE, ALPHA_FILE, () => alpha.file.stamp);
   await store.exclusive(() => relocateBookmarks(store, ALPHA.root, MOVED_ROOT)).catch(() => undefined);
   await store.settledFully();
   return { store, swap };
 }
 
 /** `relocateOntoSwap`, with X moved from alpha into beta first, so alpha's file holds X for beta and the cleanup rewrites it. */
-async function relocateHoldingOntoSwap(): Promise<{ store: TestStore; swap: Swap }> {
+async function relocateHoldingOntoSwap(disrupt: Disrupt): Promise<{ store: TestStore; swap: Swap }> {
   const fs = new PinnedStampFileSystem([ALPHA.root, BETA.root, MOVED_ROOT]);
   fs.writeOutside(ALPHA_FILE, storageText(ALPHA, [LABELED, X]));
   fs.writeOutside(BETA_FILE, storageText(BETA, [B1]));
@@ -351,21 +390,21 @@ async function relocateHoldingOntoSwap(): Promise<{ store: TestStore; swap: Swap
   await store.load();
   applyRenames(store, [{ oldPath: X_OLD_PATH, newPath: X_NEW_PATH }]);
   const alpha = store.openState(ALPHA.root);
-  const swap = swapLabelKeepingStamp(fs, MOVED_FILE, ALPHA_FILE, () => alpha.file.stamp);
+  const swap = disrupt(fs, MOVED_FILE, ALPHA_FILE, () => alpha.file.stamp);
   await store.exclusive(() => relocateBookmarks(store, ALPHA.root, MOVED_ROOT)).catch(() => undefined);
   await store.settledFully();
   return { store, swap };
 }
 
-/** Alpha (LABELED, B) and beta (B1) open in project mode; Move to folder mode in `/store`; alpha's old file is swapped after its new file is written. */
-async function moveOntoSwap(): Promise<{ store: TestStore; swap: Swap }> {
+/** Alpha (LABELED, B) and beta (B1) open in project mode; Move to folder mode in `/store`; `disrupt` hits alpha's old file after its new file is written. */
+async function moveOntoSwap(disrupt: Disrupt): Promise<{ store: TestStore; swap: Swap }> {
   const fs = new PinnedStampFileSystem([ALPHA.root, BETA.root]);
   fs.writeOutside(ALPHA_FILE, storageText(ALPHA, [LABELED, B]));
   fs.writeOutside(BETA_FILE, storageText(BETA, [B1]));
   const store = testStore({ fs, projects: [ALPHA, BETA] });
   await store.load();
   const oldAlpha = store.openState(ALPHA.root);
-  const swap = swapLabelKeepingStamp(fs, ALPHA_DESTINATION, ALPHA_FILE, () => oldAlpha.file.stamp);
+  const swap = disrupt(fs, ALPHA_DESTINATION, ALPHA_FILE, () => oldAlpha.file.stamp);
   store.settings.storageMode = 'folder';
   store.settings.storageFolder = STORE;
   store.ui.moveAnswer = 'move';
@@ -374,7 +413,7 @@ async function moveOntoSwap(): Promise<{ store: TestStore; swap: Swap }> {
   return { store, swap };
 }
 
-const SWAP_RUNS: readonly { readonly name: string; readonly run: () => Promise<{ store: TestStore; swap: Swap }> }[] = [
+const SWAP_RUNS: readonly { readonly name: string; readonly run: (disrupt: Disrupt) => Promise<{ store: TestStore; swap: Swap }> }[] = [
   { name: 'Relocate Project', run: relocateOntoSwap },
   { name: 'Relocate Project of a file that holds a bookmark for another project', run: relocateHoldingOntoSwap },
   { name: 'Move of the storage location', run: moveOntoSwap },
@@ -385,60 +424,117 @@ for (const { name, run } of SWAP_RUNS) {
     afterEach(disposeTestStores);
 
     it("BH-22: keeps the replacement's exact bytes", async () => {
-      const { store, swap } = await run();
+      const { store, swap } = await run(swapping(relabel));
       const replacement = assertSwapped(swap);
       assert.equal(store.disk.textOf(ALPHA_FILE), replacement);
     });
 
     it('BH-22: tells the user the old file stayed, with one warning', async () => {
-      const { store, swap } = await run();
+      const { store, swap } = await run(swapping(relabel));
       assertSwapped(swap);
       assert.equal(store.ui.warnings.length, 1, shown(store));
     });
   });
 }
 
-describe('BH-22: ProjectFile.removeAfterMove when the file was replaced by a version 1 file with the same byte count and stamp', () => {
-  /** Alpha's file with LABELED and B (or X, held for another project), loaded, then swapped for an equal-length label change with the same stamp. */
-  async function loadedThenSwapped(held: boolean): Promise<{ fs: PinnedStampFileSystem; file: ProjectFile; replacement: string }> {
-    const fs = new PinnedStampFileSystem([ALPHA.root]);
-    const original = storageText(ALPHA, held ? [LABELED, X] : [LABELED, B]);
-    fs.writeOutside(ALPHA_FILE, original);
-    const file = new ProjectFile({
-      path: ALPHA_FILE,
-      project: ALPHA,
-      fs,
-      log: new RecordingLog(),
-      rewriteMovedRoot: true,
-      retryDelaysMs: [0, 0, 0],
-      tempSuffix: () => 'abc123',
-    });
-    await file.load();
-    if (held) {
-      file.hold([X]);
-    }
-    const stamp = file.stamp;
-    assert.ok(stamp !== undefined, 'the file was never read, so this test proves nothing');
-    const replacement = original.replace(`"label": "${LABEL_BEFORE}"`, `"label": "${LABEL_AFTER}"`);
-    assert.ok(replacement !== original && Buffer.byteLength(replacement) === Buffer.byteLength(original), 'not an equal-length change, so this test proves nothing');
-    fs.writeOutside(ALPHA_FILE, replacement);
-    fs.pin(ALPHA_FILE, replacement, stamp);
-    return { fs, file, replacement };
-  }
+// BH-22, an unreadable replacement: the cleanup compared the text only when the fresh read parsed. A file another program put there that
+// can't be read, with the byte count and stamp of the good file the move read, went on to the delete, or to the rewrite with the held
+// entries. A file that can't be read, or whose text isn't the one the move last read or wrote, is unverified: it stays, with the one warning.
 
+/** Fails unless the swap replaced the file with an unreadable one of the same byte count. Returns the replacement. */
+function assertSwappedUnreadable(swap: Swap): string {
+  const replacement = assertSwapped(swap);
+  assert.ok(unparsable(replacement), 'the replacement can be read, so this test proves nothing');
+  return replacement;
+}
+
+for (const { name, run } of SWAP_RUNS) {
+  describe(`BH-22: ${name} when a good old file was replaced by an unreadable one with the same byte count and stamp`, function () {
+    // The store reads an unreadable file with the production retry delays before it gives up.
+    this.timeout(10000);
+    afterEach(disposeTestStores);
+
+    it("BH-22: keeps the unreadable replacement's exact bytes", async () => {
+      const { store, swap } = await run(swapping(truncateKeepingSize));
+      const replacement = assertSwappedUnreadable(swap);
+      assert.equal(store.disk.textOf(ALPHA_FILE), replacement);
+    });
+
+    it('BH-22: tells the user the unreadable old file stayed, with one warning', async () => {
+      const { store, swap } = await run(swapping(truncateKeepingSize));
+      assertSwappedUnreadable(swap);
+      assert.equal(store.ui.warnings.length, 1, shown(store));
+    });
+  });
+}
+
+// BH-22, a read failure at cleanup time: the good file the move read is still there under its stamp, but reading it fails (a disk that
+// stopped answering). Nothing tells the cleanup the bytes are the ones it read, so it must leave the file alone, with the one warning.
+
+for (const { name, run } of SWAP_RUNS) {
+  describe(`BH-22: ${name} when reading the good old file fails at cleanup time while its stamp stays`, function () {
+    // The store retries a failed read with the production retry delays before it gives up.
+    this.timeout(10000);
+    afterEach(disposeTestStores);
+
+    it("BH-22: keeps the old file's exact bytes when its reads fail at cleanup time", async () => {
+      const { store, swap } = await run(failingReads);
+      const text = assertReadsFailing(swap);
+      assert.equal(store.disk.textOf(ALPHA_FILE), text);
+    });
+
+    it('BH-22: tells the user the old file stayed, with one warning, when its reads fail at cleanup time', async () => {
+      const { store, swap } = await run(failingReads);
+      assertReadsFailing(swap);
+      assert.equal(store.ui.warnings.length, 1, shown(store));
+    });
+  });
+}
+
+/**
+ * Alpha's file with LABELED and B (or X, held for another project), loaded, then swapped for `replace` of its text under the same stamp.
+ * `replace` must keep the byte count.
+ */
+async function loadedThenSwapped(held: boolean, replace: Replace): Promise<{ fs: PinnedStampFileSystem; file: ProjectFile; replacement: string }> {
+  const fs = new PinnedStampFileSystem([ALPHA.root]);
+  const original = storageText(ALPHA, held ? [LABELED, X] : [LABELED, B]);
+  fs.writeOutside(ALPHA_FILE, original);
+  const file = new ProjectFile({
+    path: ALPHA_FILE,
+    project: ALPHA,
+    fs,
+    log: new RecordingLog(),
+    rewriteMovedRoot: true,
+    retryDelaysMs: [0, 0, 0],
+    tempSuffix: () => 'abc123',
+  });
+  await file.load();
+  if (held) {
+    file.hold([X]);
+  }
+  const stamp = file.stamp;
+  assert.ok(stamp !== undefined, 'the file was never read, so this test proves nothing');
+  const replacement = replace(original);
+  assert.ok(replacement !== original && Buffer.byteLength(replacement) === Buffer.byteLength(original), 'not an equal-length change, so this test proves nothing');
+  fs.writeOutside(ALPHA_FILE, replacement);
+  fs.pin(ALPHA_FILE, replacement, stamp);
+  return { fs, file, replacement };
+}
+
+describe('BH-22: ProjectFile.removeAfterMove when the file was replaced by a version 1 file with the same byte count and stamp', () => {
   it('BH-22: rejects the cleanup', async () => {
-    const { file } = await loadedThenSwapped(false);
+    const { file } = await loadedThenSwapped(false, relabel);
     await assert.rejects(file.removeAfterMove());
   });
 
   it("BH-22: keeps the replacement's exact bytes", async () => {
-    const { fs, file, replacement } = await loadedThenSwapped(false);
+    const { fs, file, replacement } = await loadedThenSwapped(false, relabel);
     await file.removeAfterMove().catch(() => undefined);
     assert.equal(fs.textOf(ALPHA_FILE), replacement);
   });
 
   it("BH-22: keeps the replacement's exact bytes when the file holds a bookmark for another project", async () => {
-    const { fs, file, replacement } = await loadedThenSwapped(true);
+    const { fs, file, replacement } = await loadedThenSwapped(true, relabel);
     await file.removeAfterMove().catch(() => undefined);
     assert.equal(fs.textOf(ALPHA_FILE), replacement);
   });
@@ -450,6 +546,76 @@ describe('BH-22: ProjectFile.removeAfterMove when the file was replaced by a ver
     await file.load();
     await file.removeAfterMove();
     assert.equal(fs.exists(ALPHA_FILE), false, fs.textOf(ALPHA_FILE));
+  });
+});
+
+describe('BH-22: ProjectFile.removeAfterMove when a good file was replaced by an unreadable one with the same byte count and stamp', () => {
+  /** `loadedThenSwapped` with a half-written replacement, checked to be unreadable. */
+  async function loadedThenTruncated(held: boolean): Promise<{ fs: PinnedStampFileSystem; file: ProjectFile; replacement: string }> {
+    const swapped = await loadedThenSwapped(held, truncateKeepingSize);
+    assert.ok(unparsable(swapped.replacement), 'the replacement can be read, so this test proves nothing');
+    return swapped;
+  }
+
+  it('BH-22: rejects the cleanup of an unreadable replacement', async () => {
+    const { file } = await loadedThenTruncated(false);
+    await assert.rejects(file.removeAfterMove());
+  });
+
+  it("BH-22: keeps the unreadable replacement's exact bytes", async () => {
+    const { fs, file, replacement } = await loadedThenTruncated(false);
+    await file.removeAfterMove().catch(() => undefined);
+    assert.equal(fs.textOf(ALPHA_FILE), replacement);
+  });
+
+  it('BH-22: rejects the cleanup of an unreadable replacement when the file holds a bookmark for another project', async () => {
+    const { file } = await loadedThenTruncated(true);
+    await assert.rejects(file.removeAfterMove());
+  });
+
+  it("BH-22: keeps the unreadable replacement's exact bytes when the file holds a bookmark for another project", async () => {
+    const { fs, file, replacement } = await loadedThenTruncated(true);
+    await file.removeAfterMove().catch(() => undefined);
+    assert.equal(fs.textOf(ALPHA_FILE), replacement);
+  });
+});
+
+describe('BH-22: ProjectFile.removeAfterMove when reading a good file fails at cleanup time while its stamp stays', () => {
+  /** Alpha's file with LABELED and B (or X, held for another project), loaded; from then on every read of it fails. Returns its text. */
+  async function loadedThenFailingReads(held: boolean): Promise<{ fs: PinnedStampFileSystem; file: ProjectFile; text: string }> {
+    const fs = new PinnedStampFileSystem([ALPHA.root]);
+    const text = storageText(ALPHA, held ? [LABELED, X] : [LABELED, B]);
+    fs.writeOutside(ALPHA_FILE, text);
+    const file = new ProjectFile({ path: ALPHA_FILE, project: ALPHA, fs, log: new RecordingLog(), rewriteMovedRoot: true, retryDelaysMs: [0, 0, 0], tempSuffix: () => 'abc123' });
+    const loaded = await file.load();
+    assert.equal(loaded.bookmarks.length, 2, 'the good file did not load, so this test proves nothing');
+    if (held) {
+      file.hold([X]);
+    }
+    fs.failNextReads(ALPHA_FILE, FAILING_READS);
+    return { fs, file, text };
+  }
+
+  it('BH-22: rejects the cleanup when reading the file fails', async () => {
+    const { file } = await loadedThenFailingReads(false);
+    await assert.rejects(file.removeAfterMove());
+  });
+
+  it("BH-22: keeps the file's exact bytes when reading it fails at cleanup time", async () => {
+    const { fs, file, text } = await loadedThenFailingReads(false);
+    await file.removeAfterMove().catch(() => undefined);
+    assert.equal(fs.textOf(ALPHA_FILE), text);
+  });
+
+  it('BH-22: rejects the cleanup when reading the file fails and it holds a bookmark for another project', async () => {
+    const { file } = await loadedThenFailingReads(true);
+    await assert.rejects(file.removeAfterMove());
+  });
+
+  it("BH-22: keeps the file's exact bytes when reading it fails at cleanup time and it holds a bookmark for another project", async () => {
+    const { fs, file, text } = await loadedThenFailingReads(true);
+    await file.removeAfterMove().catch(() => undefined);
+    assert.equal(fs.textOf(ALPHA_FILE), text);
   });
 });
 
@@ -513,6 +679,39 @@ describe('BH-22: ProjectFile.removeAfterMove when a file that loaded unreadable 
     await file.load();
     await file.removeAfterMove();
     assert.equal(fs.exists(ALPHA_FILE), false, fs.textOf(ALPHA_FILE));
+  });
+});
+
+/** Another unreadable file of the same byte count as `UNREADABLE`, with other bytes. */
+const OTHER_UNREADABLE = `?${READABLE_REPLACEMENT.slice(1)}`;
+
+describe('BH-22: ProjectFile.removeAfterMove when a file that loaded unreadable was replaced by another unreadable one with the same stamp', () => {
+  /** Alpha's file unreadable, loaded (recovery copy made), then replaced by `OTHER_UNREADABLE` under the stamp of the first broken file. */
+  async function unreadableThenOther(): Promise<{ fs: PinnedStampFileSystem; file: ProjectFile }> {
+    const fs = new PinnedStampFileSystem([ALPHA.root]);
+    fs.writeOutside(ALPHA_FILE, UNREADABLE);
+    const file = new ProjectFile({ path: ALPHA_FILE, project: ALPHA, fs, log: new RecordingLog(), rewriteMovedRoot: true, retryDelaysMs: [0, 0, 0] });
+    const loaded = await file.load();
+    assert.deepEqual(loaded.bookmarks, [], 'the broken file was read, so this test proves nothing');
+    const stamp = file.stamp;
+    assert.ok(
+      stamp !== undefined && OTHER_UNREADABLE !== UNREADABLE && Buffer.byteLength(OTHER_UNREADABLE) === stamp.size && unparsable(OTHER_UNREADABLE),
+      'the replacement is not another unreadable file of the same size, so this test proves nothing',
+    );
+    fs.writeOutside(ALPHA_FILE, OTHER_UNREADABLE);
+    fs.pin(ALPHA_FILE, OTHER_UNREADABLE, stamp);
+    return { fs, file };
+  }
+
+  it('BH-22: rejects the cleanup of an unreadable file with other bytes than the one that was read', async () => {
+    const { file } = await unreadableThenOther();
+    await assert.rejects(file.removeAfterMove());
+  });
+
+  it("BH-22: keeps the other unreadable file's exact bytes", async () => {
+    const { fs, file } = await unreadableThenOther();
+    await file.removeAfterMove().catch(() => undefined);
+    assert.equal(fs.textOf(ALPHA_FILE), OTHER_UNREADABLE);
   });
 });
 

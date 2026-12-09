@@ -48,8 +48,9 @@ type ParsedFile = Extract<ParseResult, { ok: true }>;
 type ReadOutcome =
   | { readonly kind: 'missing' }
   /** Declares a version above the newest this build knows, in a shape it can't read: left alone, with no bookmarks. */
-  | { readonly kind: 'newer'; readonly stamp: FileStamp }
-  | { readonly kind: 'unreadable'; readonly stamp: FileStamp }
+  | { readonly kind: 'newer'; readonly stamp: FileStamp; readonly text: string }
+  /** `text` is what the last try read when the read itself worked but the text didn't parse. Undefined when the read failed. */
+  | { readonly kind: 'unreadable'; readonly stamp: FileStamp; readonly text: string | undefined }
   | { readonly kind: 'ok'; readonly parsed: ParsedFile; readonly stamp: FileStamp; readonly text: string };
 
 /** What a good read means for memory. */
@@ -86,7 +87,7 @@ export class ProjectFile {
   private lastStamp: FileStamp | undefined;
   /**
    * The exact text of the file at `lastStamp`, from this window's last read or write. A stamp can match a file another program wrote (same
-   * size, same time), so `removeAfterMove` compares text too. Undefined when the file was gone or not read as text.
+   * size, same time), so `removeAfterMove` compares text too. Kept even when it doesn't parse. Undefined when the file was gone or the read failed.
    */
   private lastText: string | undefined;
   private isWritable = true;
@@ -152,14 +153,15 @@ export class ProjectFile {
     }
     if (outcome.kind === 'newer') {
       this.base = [];
-      this.remember(outcome.stamp, undefined);
+      this.remember(outcome.stamp, outcome.text);
       return { bookmarks: [], needsSave: false };
     }
     if (outcome.kind === 'unreadable') {
       await this.backUp('Starting with no bookmarks.');
-      // The stamp of the broken file makes the next save overwrite it instead of merging against it.
+      // The stamp of the broken file makes the next save overwrite it instead of merging against it. Its text is kept for `removeAfterMove`:
+      // the copy made above, or the one `deleteFile` makes first when that failed, holds these bytes, so a cleanup of the same bytes loses nothing.
       this.base = [];
-      this.remember(outcome.stamp, undefined);
+      this.remember(outcome.stamp, outcome.text);
       return { bookmarks: [], needsSave: false };
     }
     const { bookmarks, rewritten, completed } = await this.interpret(outcome.parsed);
@@ -248,7 +250,7 @@ export class ProjectFile {
       return { bookmarks: ours, needsSave: false, readable: false };
     }
     if (outcome.kind === 'newer') {
-      this.remember(outcome.stamp, undefined);
+      this.remember(outcome.stamp, outcome.text);
       return { bookmarks: ours, needsSave: false, readable: true };
     }
     const { wanted, heldIds } = this.withHeld(ours);
@@ -303,7 +305,9 @@ export class ProjectFile {
   /**
    * The cleanup of an old file after its bookmarks moved elsewhere: looks at the file on disk again instead of trusting what was read earlier.
    * Throws and touches nothing when the stamp differs from the last read or write (another program replaced it), when a fresh read finds
-   * a newer version, or when it reads fine but its text differs from the one last read or written (or none was read, the file was unreadable) though the stamp matches. Else, with held entries it
+   * a newer version, or when the file's text, read again now, is not exactly the text this window last read or wrote, readable or not, though the
+   * stamp matches. A file whose text can't be read now, or of which no text was ever read, is unverified and stays. A file that was unreadable
+   * when read (and copied to `<path>.bak`) still goes when its bytes are the same now. Else, with held entries it
    * writes only those, so entries for another project's pending move survive; without them it deletes the file, with the recovery-copy
    * rules of `deleteFile`.
    */
@@ -322,9 +326,9 @@ export class ProjectFile {
       if ('stamp' in outcome && !sameStamp(outcome.stamp, this.lastStamp)) {
         throw this.changedSinceReadError();
       }
-      // A stamp is not content: a file of the same size and time can hold other bookmarks. The text must be the one this window last saw.
-      // A file that loaded unreadable has no text to match, so a readable file under its stamp is another file, not the one agreed on.
-      if (outcome.kind === 'ok' && outcome.text !== this.lastText) {
+      // A stamp is not content: a file of the same size and time can hold other bytes, readable or not. The text must be the one this window
+      // last saw. A read that failed (no text) can't show it, so the file stays.
+      if (outcome.kind !== 'missing' && (outcome.text === undefined || this.lastText === undefined || outcome.text !== this.lastText)) {
         throw this.changedSinceReadError();
       }
     }
@@ -335,7 +339,20 @@ export class ProjectFile {
     }
   }
 
-  /** Notes the stamp and the text of the file as this window now knows it. */
+  /**
+   * The ids of the bookmarks the file holds on disk right now, read fresh and parsed. Undefined when the file is missing, can't be read, or is
+   * of a newer version. It only looks: the base, the stamp and the remembered text stay as they were.
+   */
+  async durableIds(): Promise<ReadonlySet<string> | undefined> {
+    try {
+      const parsed = parseStorageFile(await this.fs.readText(this.path));
+      return parsed.ok && parsed.version <= STORAGE_FILE_VERSION ? new Set(parsed.bookmarks.map((bookmark) => bookmark.id)) : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Notes the stamp and the raw text of the file as this window now knows it: the one text kept, replaced by every read and write. */
   private remember(stamp: FileStamp | undefined, text: string | undefined): void {
     this.lastStamp = stamp;
     this.lastText = text;
@@ -359,8 +376,10 @@ export class ProjectFile {
     const { fs } = this;
     const delays = this.options.retryDelaysMs ?? READ_RETRY_DELAYS_MS;
     let stamp: FileStamp | undefined;
+    let unparsed: string | undefined;
     for (let attempt = 0; attempt <= delays.length; attempt++) {
       stamp = await fs.stat(this.path);
+      unparsed = undefined;
       if (stamp === undefined) {
         // A newer-version file that is gone no longer blocks writing: the next save starts a file of our own.
         this.isWritable = true;
@@ -375,8 +394,9 @@ export class ProjectFile {
         if (parsed.newerVersion !== undefined) {
           // No retry: text that parses as JSON isn't half a write.
           this.markNewer(parsed.newerVersion, false);
-          return { kind: 'newer', stamp };
+          return { kind: 'newer', stamp, text };
         }
+        unparsed = text;
       } catch {
         // Fall through to the retry: the file may be in the middle of a write by another program.
       }
@@ -385,7 +405,7 @@ export class ProjectFile {
         await delay(wait);
       }
     }
-    return stamp === undefined ? { kind: 'missing' } : { kind: 'unreadable', stamp };
+    return stamp === undefined ? { kind: 'missing' } : { kind: 'unreadable', stamp, text: unparsed };
   }
 
   /** Not writable from now on, and one warning for the file. `bookmarksShown` tells whether the reader could still take its bookmarks. */
@@ -417,7 +437,7 @@ export class ProjectFile {
       // What a newer file's read left behind is stale: the file is unreadable now, and the copy of it exists.
       this.isWritable = true;
       // The stamp of the broken file makes the save write over it instead of merging against it.
-      this.remember(outcome.stamp, undefined);
+      this.remember(outcome.stamp, outcome.text);
     }
     return 'settled';
   }
