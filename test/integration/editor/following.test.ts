@@ -1,6 +1,7 @@
 // Bookmarks follow real edits in the editor: VS Code's own commands, workspace edits, undo and redo.
 import * as assert from 'node:assert/strict';
-import { commands, Position, Range, Selection, TabInputText, ViewColumn, window, WorkspaceEdit, workspace, type TextDocument } from 'vscode';
+import { writeFile } from 'node:fs/promises';
+import { commands, Position, Range, Selection, TabInputText, Uri, ViewColumn, window, WorkspaceEdit, workspace, type TextDocument } from 'vscode';
 import type { BookmarkStore } from '../../../src/contracts';
 import { keyOf, type Bookmark } from '../../../src/model';
 import {
@@ -23,9 +24,11 @@ import {
   useEditorEnv,
   waitFor,
 } from './helpers';
+import { useScratchFiles } from './scratchFiles';
 
 describe('editor: following edits', () => {
   const env = useEditorEnv();
+  const scratch = useScratchFiles();
 
   it('deleteLines on a bookmarked line removes its bookmark', async () => {
     await addBookmarks(env.store, FILES.lines, [{ line: 5 }, { line: 9 }]);
@@ -147,6 +150,97 @@ describe('editor: following edits', () => {
     await pressKey(editor.document, 'type', { cursors: [[7, 3]], args: { text: 'big ' } });
     await eventually(() => assert.equal(current(env.store, bookmark).lineText, '07 big hazel nut'));
     assert.equal(current(env.store, bookmark).line, 7);
+  });
+
+  /**
+   * Runs Revert File on the editor of `document`, the way the user would, and waits until the document is clean and
+   * shows `text` again. Revert File loads the file on disk and changes the document through edits, which the bookmarks
+   * follow like any other. Nothing here writes the file, so the fixture on disk stays as it was.
+   */
+  async function revertFile(document: TextDocument, text: string): Promise<void> {
+    await window.showTextDocument(document, { preview: false });
+    await waitFor(() => window.activeTextEditor?.document === document, `${document.uri.fsPath} to be the active editor`);
+    await commands.executeCommand('workbench.action.files.revert');
+    await waitFor(() => !document.isDirty && document.getText() === text, `Revert File to bring back the text of ${document.uri.fsPath} on disk`);
+  }
+
+  /** Fails unless `bookmark` is still in the store, on `line`, with `lineText`. */
+  function assertBookmarkAt(bookmark: Bookmark, line: number, lineText: string): void {
+    const found = env.store.get(bookmark);
+    assert.ok(found, 'Revert File removed the bookmark');
+    assert.deepEqual({ line: found.line, lineText: found.lineText }, { line, lineText });
+  }
+
+  it('a bookmark on a line edited and then reverted with Revert File keeps its place', async () => {
+    const [bookmark] = await addBookmarks(env.store, FILES.lines, [{ line: 7 }]);
+    assert.ok(bookmark);
+    const editor = await openFixture(FILES.lines);
+    const document = editor.document;
+    assert.equal(document.isDirty, false, 'precondition: the fixture opens clean');
+    const onDisk = document.getText();
+    await pressKey(document, 'type', { cursors: [[7, 3]], args: { text: 'big ' } });
+    await eventually(() => assert.equal(current(env.store, bookmark).lineText, '07 big hazel nut', 'precondition: the bookmark took the typed text'));
+
+    await revertFile(document, onDisk);
+    await eventually(() => assertBookmarkAt(bookmark, 7, '07 hazel nut'));
+  });
+
+  it('a bookmark moved down by an inserted line goes back up after Revert File', async () => {
+    const [bookmark] = await addBookmarks(env.store, FILES.lines, [{ line: 7 }]);
+    assert.ok(bookmark);
+    const editor = await openFixture(FILES.lines);
+    const document = editor.document;
+    assert.equal(document.isDirty, false, 'precondition: the fixture opens clean');
+    const onDisk = document.getText();
+    const above = new WorkspaceEdit();
+    above.insert(document.uri, new Position(3, 0), 'inserted line above the bookmark\n');
+    assert.ok(await workspace.applyEdit(above), 'the insert above was applied');
+    await eventually(() => assert.equal(current(env.store, bookmark).line, 8, 'precondition: the bookmark moved down with its line'));
+
+    await revertFile(document, onDisk);
+    await eventually(() => assertBookmarkAt(bookmark, 7, '07 hazel nut'));
+  });
+
+  it('a bookmark moved down by an inserted line and then typed into goes back to its line with its disk text after Revert File', async () => {
+    const [bookmark] = await addBookmarks(env.store, FILES.lines, [{ line: 7 }]);
+    assert.ok(bookmark);
+    const editor = await openFixture(FILES.lines);
+    const document = editor.document;
+    assert.equal(document.isDirty, false, 'precondition: the fixture opens clean');
+    const onDisk = document.getText();
+    const above = new WorkspaceEdit();
+    above.insert(document.uri, new Position(3, 0), 'inserted line above the bookmark\n');
+    assert.ok(await workspace.applyEdit(above), 'the insert above was applied');
+    await eventually(() => assert.equal(current(env.store, bookmark).line, 8, 'precondition: the bookmark moved down with its line'));
+    await pressKey(document, 'type', { cursors: [[8, 3]], args: { text: 'big ' } });
+    await eventually(() => assert.equal(current(env.store, bookmark).lineText, '07 big hazel nut', 'precondition: the bookmark took the typed text'));
+    assert.equal(current(env.store, bookmark).line, 8, 'precondition: typing kept the bookmark on its line');
+
+    // The reload replaces the inserted line and the typed line in one change, so the bookmark's text is nowhere in it.
+    await revertFile(document, onDisk);
+    await eventually(() => assertBookmarkAt(bookmark, 7, '07 hazel nut'));
+  });
+
+  it('a bookmark on the edited last line of a file with no final line break keeps that line after Revert File', async () => {
+    const path = scratch.path('alpha', 'revert-no-final-break');
+    const onDisk = 'first line\nsecond line\nlast line on disk';
+    await writeFile(path, onDisk);
+    const [last, shared] = env.store.add([
+      { path, line: 2, column: 0, lineText: 'last line on disk' },
+      { path, line: 1, column: 0, lineText: 'second line' },
+    ]);
+    assert.ok(last && shared, `the store did not add the bookmarks to ${path}`);
+    const document = await workspace.openTextDocument(Uri.file(path));
+    await window.showTextDocument(document, { preview: false });
+    assert.equal(document.isDirty, false, 'precondition: the file opens clean');
+    assert.equal(document.getText(), onDisk, 'precondition: the file has no final line break');
+    await pressKey(document, 'type', { cursors: [[2, 5]], args: { text: 'typed ' } });
+    await eventually(() => assert.equal(current(env.store, last).lineText, 'last typed line on disk', 'precondition: the bookmark took the typed text'));
+
+    // With no shared line below, the reload runs from the end of "second line" to the end of the file.
+    await revertFile(document, onDisk);
+    await eventually(() => assertBookmarkAt(last, 2, 'last line on disk'));
+    assertBookmarkAt(shared, 1, 'second line');
   });
 
   it('joining a bookmarked line into an unmarked upper line moves the bookmark up', async () => {
