@@ -20,16 +20,19 @@ async function agentBookmarksOf(services: AgentServices, target: ProjectTarget):
 }
 
 /**
- * Asks (when the setting says so), then removes the agent bookmarks in one store call. No argument is the palette (or a
- * keybinding): the open projects. A project row scopes it to that project. Anything else is refused up front, so a bad
- * argument from another extension or a script never widens to every open project.
+ * Asks (when the setting says so), then removes the agent bookmarks in one store call. No arguments at all is the palette
+ * (or a keybinding): the open projects. A project row as the first argument scopes it to that project. Anything else is
+ * refused up front, an explicit undefined included: a failed lookup in a script or another extension passes undefined,
+ * and it must never widen to every open project.
  */
-async function clearAgentBookmarks(services: AgentServices, arg: unknown): Promise<void> {
+async function clearAgentBookmarks(services: AgentServices, args: readonly unknown[]): Promise<void> {
   const { store, ui } = services;
+  const [arg] = args;
   const target = isProjectTarget(arg) ? arg : undefined;
-  if (target === undefined && arg !== undefined) {
+  if (target === undefined && args.length > 0) {
     // Only the kind of value is logged, not the value: it could be anything.
-    services.log.warn(`Clear Agent Bookmarks ignored an argument that is not a project row (${arg === null ? 'null' : typeof arg}).`);
+    const kind = arg === null ? 'null' : typeof arg;
+    services.log.warn(`Clear Agent Bookmarks ignored an argument that is not a project row (${kind}).`);
     return;
   }
   const where = target === undefined ? OPEN_PROJECTS : target.project.name;
@@ -55,5 +58,5 @@ async function clearAgentBookmarks(services: AgentServices, arg: unknown): Promi
 
 /** Registers Clear Agent Bookmarks. */
 export function registerClearAgentCommand(context: ExtensionContext, services: AgentServices): void {
-  context.subscriptions.push(commands.registerCommand(COMMANDS.clearAgentBookmarks, afterReady(services.store.ready, (arg: unknown) => clearAgentBookmarks(services, arg))));
+  context.subscriptions.push(commands.registerCommand(COMMANDS.clearAgentBookmarks, afterReady(services.store.ready, (...args: unknown[]) => clearAgentBookmarks(services, args))));
 }
