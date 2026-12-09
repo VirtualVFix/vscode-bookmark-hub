@@ -1,4 +1,5 @@
 // One content change applied to the lines and to the bookmarks, following the plan's "Following edits engine".
+import { pairWholeLines } from './linePairs';
 import { nearestInRanges, type LineRange } from './nearest';
 import { relocate } from './relocate';
 import { lastNewLine, lineDelta, type Span } from './ranges';
@@ -61,6 +62,12 @@ interface Edit {
    * a deleted line may repeat its text (two blank lines, two closing braces) without being the same line.
    */
   readonly matchesText: boolean;
+  /**
+   * Set when whole lines became whole lines (a reload from disk, a paste over complete lines): the whole lines are
+   * `oldCount` lines of `oldRegion` and `newCount` lines of `written`, both starting `offset` lines into the region (the lines
+   * before are unchanged). The line after them, when there is one, is shared and not counted.
+   */
+  readonly wholeLines?: { readonly oldCount: number; readonly newCount: number; readonly offset: number };
 }
 
 /** The bookmarks of the changed lines that found a line, and the ones left for the end-of-event retry. */
@@ -93,6 +100,23 @@ function isWholeDocument(edit: Edit, change: LineChange): boolean {
     change.start.character === 0 &&
     change.end.line === edit.oldLineCount - 1 &&
     change.end.character === edit.oldLastLine.length
+  );
+}
+
+/**
+ * For each replaced line (index from the change's first line), the index of the line that took its place, when the change
+ * wrote whole lines over whole lines. Undefined when it didn't, or when the region is too big to pair: those bookmarks
+ * then follow the plain rules.
+ */
+function pairedLines(edit: Edit): (number | undefined)[] | undefined {
+  const { wholeLines } = edit;
+  if (wholeLines === undefined) {
+    return undefined;
+  }
+  const { offset } = wholeLines;
+  return pairWholeLines(
+    edit.oldRegion.slice(offset, offset + wholeLines.oldCount),
+    edit.written.slice(offset, offset + wholeLines.newCount),
   );
 }
 
@@ -134,10 +158,10 @@ function resolveRegion(inside: readonly TrackedBookmark[], edit: Edit): Resolved
     }
   }
 
-  const deleted: TrackedBookmark[] = [];
+  const unmatched: TrackedBookmark[] = [];
   for (const b of byText) {
     if (!edit.matchesText) {
-      deleted.push(b);
+      unmatched.push(b);
       continue;
     }
     // The text of the line as it was, not the stored lineText, which may be stale.
@@ -148,6 +172,20 @@ function resolveRegion(inside: readonly TrackedBookmark[], edit: Edit): Resolved
       settle(b, free);
     } else if (nearestInRanges([region], b.line, matches) !== undefined) {
       unplaced.push(unplacedFrom(b, edit));
+    } else {
+      unmatched.push(b);
+    }
+  }
+
+  // Text matches come first and keep their lines; only what found no text is paired, onto a line nobody holds yet.
+  const pairs = unmatched.length > 0 ? pairedLines(edit) : undefined;
+  // The pairs count from the first whole line, which is `offset` lines into the region.
+  const offset = edit.wholeLines?.offset ?? 0;
+  const deleted: TrackedBookmark[] = [];
+  for (const b of unmatched) {
+    const paired = pairs?.[b.line - span.first - offset];
+    if (paired !== undefined && claims.isFreeFor(span.first + offset + paired, b)) {
+      settle(b, span.first + offset + paired);
     } else {
       deleted.push(b);
     }
@@ -211,12 +249,57 @@ function spliceLines(lines: string[], span: Span, written: readonly string[]): v
   }
 }
 
-/** Moves `bookmarks` through `change`, made against the document `source` reads. Doesn't touch the document. */
+/**
+ * Which whole lines `change` replaced and wrote, or undefined when it cuts into a line. A reload from disk is one change
+ * from the start of the first differing line to the start of the first shared line (the text ends with a line break), or, when
+ * the file has no final line break, to the end of the document (the text doesn't end with one either). When the files share
+ * their top lines but no bottom line, it starts at the end of the last shared line instead and its text starts with a line
+ * break: the shared line is unchanged and the whole lines begin one line into the region. That form runs to the end of the
+ * document whatever the text ends with, so a reload that also adds or drops the final line break (one side then has an extra
+ * empty last line) is paired too.
+ */
+function wholeLineCounts(
+  change: LineChange,
+  source: ChangeSource,
+  oldRegion: readonly string[],
+  written: readonly string[],
+): Edit['wholeLines'] {
+  const { start, end, text } = change;
+  if (end.line <= start.line || text === '') {
+    return undefined;
+  }
+  const endsInBreak = /[\r\n]$/.test(text);
+  const toEndOfDocument = end.line === source.lineCount - 1 && end.character === source.lastLine.length;
+  if (start.character === source.lineAt(start.line).length && /^\r?\n/.test(text) && toEndOfDocument) {
+    // The start line keeps all its text; the line break in the text is the one that ends it. Either side may end with an
+    // extra empty line (a reload that adds or drops the final line break): it is a trailing gap of unequal size, left unpaired.
+    return { oldCount: oldRegion.length - 1, newCount: written.length - 1, offset: 1 };
+  }
+  const reachesLastLine = toEndOfDocument && !endsInBreak && source.lastLine !== '';
+  if (start.character !== 0) {
+    return undefined;
+  }
+  if (end.character === 0 && endsInBreak) {
+    // The last line of both regions is the shared line the range ends on.
+    return { oldCount: oldRegion.length - 1, newCount: written.length - 1, offset: 0 };
+  }
+  if (reachesLastLine) {
+    return { oldCount: oldRegion.length, newCount: written.length, offset: 0 };
+  }
+  return undefined;
+}
+
+/**
+ * Moves `bookmarks` through `change`, made against the document `source` reads. Doesn't touch the document. `pairsWholeLines`
+ * is true when the change is the only one of its event: with several, a line's text may come back in another change, which
+ * the event-wide retry follows, so a bookmark isn't paired with the line that replaced its own.
+ */
 export function resolveChange(
   source: ChangeSource,
   bookmarks: readonly TrackedBookmark[],
   change: LineChange,
   keepOnLineDelete: boolean,
+  pairsWholeLines: boolean,
 ): Resolution {
   const { start, end } = change;
   const prefix = source.lineAt(start.line).slice(0, start.character);
@@ -237,6 +320,7 @@ export function resolveChange(
     keepsLastLine: hasText(suffix) || end.character === 0,
     keepOnLineDelete,
     matchesText: change.text !== '',
+    wholeLines: pairsWholeLines ? wholeLineCounts(change, source, oldRegion, written) : undefined,
   };
   const delta = lineDelta(span);
 
@@ -257,16 +341,17 @@ export function resolveChange(
 
 /**
  * Applies one change to `lines`, which is changed in place, and moves `bookmarks` through it. The caller owns `lines`.
- * Changes that arrive from the end of the document to its start don't need this: see `resolveChange`.
+ * Changes that arrive from the end of the document to its start don't need this: see `resolveChange` for `pairsWholeLines`.
  */
 export function applyChange(
   lines: string[],
   bookmarks: readonly TrackedBookmark[],
   change: LineChange,
   keepOnLineDelete: boolean,
+  pairsWholeLines: boolean,
 ): StepResult {
   const source: ChangeSource = { lineAt: (line) => lines[line] ?? '', lineCount: lines.length, lastLine: lines[lines.length - 1] ?? '' };
-  const resolution = resolveChange(source, bookmarks, change, keepOnLineDelete);
+  const resolution = resolveChange(source, bookmarks, change, keepOnLineDelete, pairsWholeLines);
   spliceLines(lines, resolution.span, resolution.written);
   return { lines, bookmarks: resolution.bookmarks, unplaced: resolution.unplaced, span: resolution.span, held: resolution.held };
 }
