@@ -68,4 +68,9 @@ export interface EditorTestHooks {
   setTrustedForTests(trusted: boolean | undefined): void;
   /** Resolves when the capture gate's check of `path` is over, starting it when none ran yet. */
   captureChecked(path: string): Promise<void>;
+  /**
+   * While the returned hold is kept, the capture gate's file watcher drops events for `path` and below, standing in for
+   * a folder VS Code doesn't watch. Calling the hold again does nothing.
+   */
+  ignoreFileEventsUnder(path: string): () => void;
 }
