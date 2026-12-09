@@ -183,9 +183,9 @@ describe('Editor test hooks exist only in Test mode', () => {
   });
 
   /** Hooks that only tests may reach: each changes or reads what a window must not expose outside Test mode. */
-  const TEST_ONLY_HOOKS = ['setTrustedForTests', 'pendingRenames', 'captureChecked'];
+  const TEST_ONLY_HOOKS = ['setTrustedForTests', 'pendingRenames', 'captureChecked', 'ignoreFileEventsUnder'];
 
-  it('activateEditor in Production mode returns no test hooks, so setTrustedForTests, pendingRenames and captureChecked don\'t exist', () => {
+  it('activateEditor in Production mode returns no test hooks, so none of the test-only hooks exist', () => {
     const activation = activateIn(ExtensionMode.Production);
 
     assert.equal(activation.testHooks, undefined);
@@ -195,7 +195,7 @@ describe('Editor test hooks exist only in Test mode', () => {
     }
   });
 
-  it('activateEditor in Development mode returns no test hooks, so setTrustedForTests, pendingRenames and captureChecked don\'t exist', () => {
+  it('activateEditor in Development mode returns no test hooks, so none of the test-only hooks exist', () => {
     const activation = activateIn(ExtensionMode.Development);
 
     assert.equal(activation.testHooks, undefined);
