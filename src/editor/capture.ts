@@ -1,4 +1,5 @@
 // The gate that says whether the editor may put a document's text into the store: see `CaptureGate`.
+import { realpathSync } from 'node:fs';
 import { TabInputText, TabInputTextDiff, window, workspace, type Disposable, type TabGroup, type Uri } from 'vscode';
 import type { BookmarkStore } from '../contracts';
 import { CaptureGate } from '../core/editor/captureGate';
@@ -46,8 +47,13 @@ export function createCaptureGate(store: BookmarkStore, forTests = false): Windo
   const fs = createVscodeFileSystem();
   let trustedOverride: boolean | undefined;
   const ignoredPaths = forTests ? new IgnoredPaths() : undefined;
+  const isTrusted = (): boolean => trustedOverride ?? workspace.isTrusted;
+  // The real path each finished check resolved, per path. A grant belongs to that file: `renewIfRetargeted` compares it
+  // with what the path resolves to now. A path with no entry has no settled answer to compare (never checked, forgotten,
+  // or its check hasn't resolved the link yet).
+  const checkedReal = new Map<string, string>();
   const gate = new CaptureGate({
-    isTrusted: () => trustedOverride ?? workspace.isTrusted,
+    isTrusted,
     roots: () => {
       // A project the store still lists after its folder was removed is not inside; an added folder counts once the store lists it.
       const folders = new Set(workspaceProjects().map((project) => project.root));
@@ -61,9 +67,19 @@ export function createCaptureGate(store: BookmarkStore, forTests = false): Windo
       if (real === undefined) {
         return false;
       }
+      checkedReal.set(path, real);
       return isInsideAnyReal(fs, real, roots);
     },
   });
+  // The gate's own forgetting, with the recorded real paths dropped alongside, so a forgotten answer has nothing left to compare.
+  const forgetPath = (path: string): void => {
+    gate.forget(path);
+    checkedReal.delete(path);
+  };
+  const resetGate = (): void => {
+    gate.reset();
+    checkedReal.clear();
+  };
   /**
    * Drops the answers for `path` and everything below it (a directory link that was retargeted changes the files under
    * it), and starts the check again at once for the documents that are still open there, so the window with no grant
@@ -71,6 +87,11 @@ export function createCaptureGate(store: BookmarkStore, forTests = false): Windo
    * Restricted Mode, an edit during the short recheck leaves the old stored text: the safe direction).
    */
   const renew = (path: string): void => {
+    for (const checked of [...checkedReal.keys()]) {
+      if (isSameOrInside(checked, path)) {
+        checkedReal.delete(checked);
+      }
+    }
     if (!gate.forgetUnder(path)) {
       return;
     }
@@ -82,6 +103,29 @@ export function createCaptureGate(store: BookmarkStore, forTests = false): Windo
   };
   const renewAll = (paths: Iterable<string>): void => {
     for (const path of paths) {
+      renew(path);
+    }
+  };
+  /**
+   * Renews the grant of `path` when the path now resolves to another file than its settled check saw. VS Code reports both
+   * a reload of a clean document and a user's first edit as a content change with `isDirty` false, and the reload can come
+   * before the watcher's event; the grant would then cover text of a file it was not decided on. It only asks in
+   * Restricted Mode and only for a path with a recorded real path. It is synchronous because the listener that commits the
+   * change asks the gate in the same dispatch, so an async check would come too late. A throw (the link now points at
+   * nothing) counts as changed.
+   */
+  const renewIfRetargeted = (path: string): void => {
+    const recorded = checkedReal.get(path);
+    if (isTrusted() || recorded === undefined) {
+      return;
+    }
+    let current: string | undefined;
+    try {
+      current = realpathSync.native(path);
+    } catch {
+      current = undefined;
+    }
+    if (current !== recorded) {
       renew(path);
     }
   };
@@ -113,9 +157,6 @@ export function createCaptureGate(store: BookmarkStore, forTests = false): Windo
     return result;
   };
   let lastActiveTabs = activeTabFiles();
-  // The window's last known focus. Since VS Code 1.89 the window state event also fires when only `active` changes with
-  // `focused` still true, and that reloads nothing, so only a change from not focused to focused renews.
-  let lastFocused = window.state.focused;
   // One watcher for every folder of the window: forgetting a path nobody asked about costs a scan of the gate's answers.
   // A delete renews too: VS Code merges the unlink and the create of one path (a link replaced by a new link) into one
   // change event, and a retargeted directory link may arrive as a delete of the old one.
@@ -141,7 +182,7 @@ export function createCaptureGate(store: BookmarkStore, forTests = false): Windo
       const stillShown = tabPaths(window.tabGroups.all.flatMap((group) => group.tabs.map((tab) => tab.input)));
       for (const path of tabPaths(event.closed.map((tab) => tab.input))) {
         if (!stillShown.has(path)) {
-          gate.forget(path);
+          forgetPath(path);
         }
       }
       const activeNow = activeTabFiles();
@@ -154,15 +195,6 @@ export function createCaptureGate(store: BookmarkStore, forTests = false): Windo
       lastActiveTabs = activeNow;
       renewAll(toRenew);
     }),
-    // VS Code reloads the visible editors from disk when the window gets focus, and a link outside the watched folders
-    // sends no file event for it.
-    window.onDidChangeWindowState((state) => {
-      const gainedFocus = state.focused && !lastFocused;
-      lastFocused = state.focused;
-      if (gainedFocus) {
-        renewAll(window.visibleTextEditors.filter((editor) => isBookmarkable(editor.document)).map((editor) => pathOf(editor.document)));
-      }
-    }),
     workspace.onDidOpenTextDocument((document) => {
       if (document.isDirty && isBookmarkable(document)) {
         lastSeenDirty.add(pathOf(document));
@@ -171,7 +203,7 @@ export function createCaptureGate(store: BookmarkStore, forTests = false): Windo
     workspace.onDidCloseTextDocument((document) => {
       if (isBookmarkable(document)) {
         lastSeenDirty.delete(pathOf(document));
-        gate.forget(pathOf(document));
+        forgetPath(pathOf(document));
       }
     }),
     // A document that goes from dirty to clean is about to show the disk's text, or is already saved. A revert sends its
@@ -180,14 +212,19 @@ export function createCaptureGate(store: BookmarkStore, forTests = false): Windo
     // empty clean event renews for a save (it can't tell a save from a revert, and a save renews for nothing, which is
     // cheap; so does an undo back to the saved text). This listener is registered before the following one (see
     // `index.ts`), so the grant is gone, and answers no until the new check settles, when that one asks. A reload of a
-    // clean document with no file event has no such hint; the tab and window focus listeners cover it. The first real
-    // edit after an open or a save comes from a document last seen clean, so it is left alone.
+    // clean document looks the same as a user's first edit after an open or a save (content changes, isDirty false, from
+    // a document last seen clean), so those events can't be told apart by the flags. In Restricted Mode they check at
+    // once whether the path still resolves to the file its grant was decided on, and renew if not; the tab and file
+    // watcher listeners cover the reloads that change no text.
     workspace.onDidChangeTextDocument((event) => {
       const { document } = event;
       if (!isBookmarkable(document)) {
         return;
       }
       const path = pathOf(document);
+      if (event.contentChanges.length > 0 && !document.isDirty) {
+        renewIfRetargeted(path);
+      }
       const wasDirty = lastSeenDirty.has(path);
       if (document.isDirty) {
         lastSeenDirty.add(path);
@@ -198,13 +235,13 @@ export function createCaptureGate(store: BookmarkStore, forTests = false): Windo
         }
       }
     }),
-    workspace.onDidChangeWorkspaceFolders(() => gate.reset()),
-    workspace.onDidGrantWorkspaceTrust(() => gate.reset()),
+    workspace.onDidChangeWorkspaceFolders(resetGate),
+    workspace.onDidGrantWorkspaceTrust(resetGate),
     // The folder event fires before the store installs the new projects, so a check started right after it can still read
     // the old roots. The store's whole-project change comes after the swap: reset again, with the new roots in place.
     store.onDidChange((change) => {
       if (change.paths === undefined) {
-        gate.reset();
+        resetGate();
       }
     }),
   ];
@@ -214,7 +251,7 @@ export function createCaptureGate(store: BookmarkStore, forTests = false): Windo
       ? {
           setTrustedForTests: (trusted: boolean | undefined) => {
             trustedOverride = trusted;
-            gate.reset();
+            resetGate();
           },
           ignoreFileEventsUnder: (path: string) => ignoredPaths?.add(path) ?? (() => undefined),
         }
