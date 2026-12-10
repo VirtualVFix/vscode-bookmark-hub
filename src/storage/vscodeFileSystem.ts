@@ -3,6 +3,7 @@ import { lstat, realpath, rename as nodeRename, stat as nodeStat } from 'node:fs
 import { setTimeout as delay } from 'node:timers/promises';
 import { TextDecoder, TextEncoder } from 'node:util';
 import { FileSystemError, FileType, Uri, workspace } from 'vscode';
+import { sha256Hex } from '../core/storage/digest';
 import type { StorageFileSystem } from '../core/storage/fileSystem';
 import { RENAME_RETRY_DELAYS_MS, renameFailureAction } from '../core/storage/renamePolicy';
 
@@ -34,6 +35,8 @@ export function createVscodeFileSystem(): StorageFileSystem {
   const fs = workspace.fs;
   const decoder = new TextDecoder('utf-8');
   const encoder = new TextEncoder();
+  /** UTF-8 with U+FFFD for each invalid sequence, a leading byte order mark dropped. */
+  const decodeText = (bytes: Uint8Array): string => decoder.decode(bytes).replace(/^\u{FEFF}/u, '');
   return {
     async stat(path) {
       try {
@@ -47,11 +50,18 @@ export function createVscodeFileSystem(): StorageFileSystem {
       }
     },
     async readText(path) {
+      return decodeText(await fs.readFile(Uri.file(path)));
+    },
+    async readTextAndDigest(path) {
+      // One read: the digest and the text come from the same bytes, so a file that changes meanwhile can't give a digest for other text.
       const bytes = await fs.readFile(Uri.file(path));
-      return decoder.decode(bytes).replace(/^\uFEFF/, '');
+      return { text: decodeText(bytes), digest: sha256Hex(bytes) };
     },
     async writeText(path, text) {
-      await fs.writeFile(Uri.file(path), encoder.encode(text));
+      // The bytes that are hashed are the bytes that are written.
+      const bytes = encoder.encode(text);
+      await fs.writeFile(Uri.file(path), bytes);
+      return sha256Hex(bytes);
     },
     async rename(from, to) {
       // Storage paths are always local `file:` paths: this adapter takes string paths and builds `Uri.file`, and the

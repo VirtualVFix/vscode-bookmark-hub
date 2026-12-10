@@ -73,6 +73,9 @@ export async function relocateBookmarks(core: StoreCore, oldRoot: string, newRoo
   }
   let copied = rebaseBookmarks(source.list(), oldRoot, newRoot, newRoot);
   let copiedVersion = source.version;
+  // Taken with the rows, no await between: a read of the old file that replaces its remembered digest after this point is a file the rows
+  // above don't come from, and the cleanup at the end leaves such a file alone.
+  const mark = source.file.markMove();
   const existing = core.stateOf(newRoot);
   const target = existing ?? core.newState({ name: targetName, root: newRoot }, false, core.mode, core.folder);
   if (!existing) {
@@ -173,7 +176,11 @@ export async function relocateBookmarks(core: StoreCore, oldRoot: string, newRoo
     // Entries held for a bookmark that moved to another project are in no other file yet: deleting the file would lose them, so the file
     // keeps only those until the move ends and a save leaves them out. The file is read again first: one that changed or turned newer
     // since the last read is not ours to delete or rewrite.
-    await core.enqueue(source, () => source.file.removeAfterMove());
+    // The mark lets this window's own saves since it pass and refuses a file that a reload took in. That is right because nothing awaits
+    // between the last catch-up (the final `source.version !== copiedVersion` check of the loop above) and this enqueue: every own save
+    // that started before the check writes rows of memory that the check already took, or none once the source is emptied, and an edit after the
+    // emptying saves after this cleanup in the source's queue, into a new file.
+    await core.enqueue(source, () => source.file.removeAfterMove(mark));
   } catch (error) {
     // The move itself succeeded, so it isn't reported as a failure: the user only needs to know the old file stayed behind.
     core.logError(`Could not delete ${source.file.path} after moving its bookmarks`, error);

@@ -12,8 +12,10 @@ export interface StorageFileSystem {
   stat(path: string): Promise<FileStamp | undefined>;
   /** The file's text as UTF-8. Rejects when it can't be read. */
   readText(path: string): Promise<string>;
-  /** Writes the file as UTF-8, replacing it. */
-  writeText(path: string, text: string): Promise<void>;
+  /** The file's text as `readText` gives it, and the SHA-256 (hex) of the exact bytes that one read returned. Rejects when it can't be read. */
+  readTextAndDigest(path: string): Promise<{ text: string; digest: string }>;
+  /** Writes the file as UTF-8, replacing it. Resolves to the SHA-256 (hex) of the exact bytes written. */
+  writeText(path: string, text: string): Promise<string>;
   /** Overwrites `to` in one step: a reader sees the old file or the new one, never none. */
   rename(from: string, to: string): Promise<void>;
   /** No error when missing. */

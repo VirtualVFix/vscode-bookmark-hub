@@ -1,4 +1,5 @@
 // A change of `storage.mode` or `storage.folder`: ask whether to move the bookmarks, write them to the new location, switch over.
+import type { MoveMark } from '../core/storage/projectFile';
 import { sameStorageFile } from '../core/storage/realPaths';
 import { mergeById, sameBookmark } from '../core/storage/merge';
 import { errorMessage } from '../core/storage/messages';
@@ -14,6 +15,8 @@ interface Destination {
   readonly state: ProjectState;
   readonly snapshot: readonly Bookmark[];
   readonly version: number;
+  /** What the old file had been read as when the snapshot was taken: the cleanup of the old file refuses a file a later read took in. */
+  readonly mark: MoveMark;
 }
 
 /**
@@ -149,6 +152,8 @@ async function writeDestination(core: StoreCore, old: ProjectState, mode: Storag
   const state = core.newState(old.info, true, mode, folder);
   const snapshot = old.list();
   const version = old.version;
+  // Taken with the snapshot, no await between.
+  const mark = old.file.markMove();
   await core.enqueue(state, async () => {
     if (answer === undefined) {
       await core.readInto(state);
@@ -177,7 +182,7 @@ async function writeDestination(core: StoreCore, old: ProjectState, mode: Storag
       throw new Error(`${state.file.path} was written by a newer version and does not hold the bookmarks of ${old.info.name}, so they were not moved to it.`);
     }
   });
-  return { old, state, snapshot, version };
+  return { old, state, snapshot, version, mark };
 }
 
 /** Whether `held` has every bookmark of `wanted` equal in every stored field, the label, color, text and who made it included. A bookmark with the same id and other content doesn't count. */
@@ -220,13 +225,16 @@ function carryMoves(core: StoreCore, destinations: readonly Destination[]): void
  */
 async function deleteSources(core: StoreCore, destinations: readonly Destination[]): Promise<void> {
   const results = await Promise.allSettled(
-    destinations.map(async ({ old, state }) => {
+    destinations.map(async ({ old, state, mark }) => {
       if (state.file.writable && old.file.writable && !(await sameStorageFile(core.fs, old.file.path, state.file.path))) {
         if (old.file.held.length > 0) {
           await releaseHeldIfDurable(core, old, state);
         }
-        // The file is read again first: one that changed or turned newer since the last read stays as it is.
-        await core.enqueue(old, () => old.file.removeAfterMove());
+        // The file is read again first: one that changed or turned newer since the last read stays as it is, and so does one that a reload
+        // took in after the snapshot. This window's own saves since then pass: they run on the queue of `old`, so each one is over (its rows
+        // are in memory) before this cleanup runs, and `finishDestination` then takes `old.list()` whole, with no await between it and the
+        // switch of `core.open`, so no row of an own save misses the new state.
+        await core.enqueue(old, () => old.file.removeAfterMove(mark));
       }
     }),
   );

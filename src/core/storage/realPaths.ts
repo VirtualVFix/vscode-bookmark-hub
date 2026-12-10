@@ -96,6 +96,7 @@ export function guardWrites(fs: StorageFileSystem, boundary: () => string | unde
   return {
     stat: (path) => fs.stat(path),
     readText: (path) => fs.readText(path),
+    readTextAndDigest: (path) => fs.readTextAndDigest(path),
     listFiles: (path) => fs.listFiles(path),
     realPath: (path) => fs.realPath(path),
     fileId: (path) => fs.fileId(path),

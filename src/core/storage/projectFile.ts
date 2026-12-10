@@ -44,14 +44,22 @@ export interface LoadResult {
 
 type ParsedFile = Extract<ParseResult, { ok: true }>;
 
-/** The outcome of reading the file once, with its retry. */
+/**
+ * What a move takes from the old file when it takes the rows (`ProjectFile.markMove`), and gives back to `removeAfterMove`. Small on
+ * purpose: a count of the reads that changed what the window remembers of the file, not the digests themselves.
+ */
+export interface MoveMark {
+  readonly reads: number;
+}
+
+/** The outcome of reading the file once, with its retry. `digest` is the SHA-256 of the exact bytes of the read the outcome came from. */
 type ReadOutcome =
   | { readonly kind: 'missing' }
   /** Declares a version above the newest this build knows, in a shape it can't read: left alone, with no bookmarks. */
-  | { readonly kind: 'newer'; readonly stamp: FileStamp; readonly text: string }
-  /** `text` is what the last try read when the read itself worked but the text didn't parse. Undefined when the read failed. */
-  | { readonly kind: 'unreadable'; readonly stamp: FileStamp; readonly text: string | undefined }
-  | { readonly kind: 'ok'; readonly parsed: ParsedFile; readonly stamp: FileStamp; readonly text: string };
+  | { readonly kind: 'newer'; readonly stamp: FileStamp; readonly digest: string }
+  /** `digest` is that of the last try when the read itself worked but the text didn't parse. Undefined when the read failed. */
+  | { readonly kind: 'unreadable'; readonly stamp: FileStamp; readonly digest: string | undefined }
+  | { readonly kind: 'ok'; readonly parsed: ParsedFile; readonly stamp: FileStamp; readonly digest: string };
 
 /** What a good read means for memory. */
 interface Interpreted {
@@ -86,10 +94,14 @@ export class ProjectFile {
   private base: readonly Bookmark[] = [];
   private lastStamp: FileStamp | undefined;
   /**
-   * The exact text of the file at `lastStamp`, from this window's last read or write. A stamp can match a file another program wrote (same
-   * size, same time), so `removeAfterMove` compares text too. Kept even when it doesn't parse. Undefined when the file was gone or the read failed.
+   * The SHA-256 of the exact bytes of the file at `lastStamp`, from this window's last read or write: the digest the port gave for the bytes
+   * it read, or for the bytes it wrote (never one taken from decoded or re-encoded text, which can't tell two byte contents apart that
+   * decode alike). A stamp can match a file another program wrote (same size, same time), so `removeAfterMove` compares digests too. Kept
+   * even when the file doesn't parse. Undefined when the file was gone or the read failed.
    */
-  private lastText: string | undefined;
+  private lastDigest: string | undefined;
+  /** How many reads replaced `lastDigest` with another one. Writes of this window don't count: see `markMove`. */
+  private digestChanges = 0;
   private isWritable = true;
   private warnedNewerVersion = false;
   /** True after a failed recovery copy: the file on disk may hold what we couldn't read, so nothing is written over it until a copy works or it reads. */
@@ -148,25 +160,25 @@ export class ProjectFile {
     const outcome = await this.read();
     if (outcome.kind === 'missing') {
       this.base = [];
-      this.remember(undefined, undefined);
+      this.rememberRead(undefined, undefined);
       return { bookmarks: [], needsSave: false };
     }
     if (outcome.kind === 'newer') {
       this.base = [];
-      this.remember(outcome.stamp, outcome.text);
+      this.rememberRead(outcome.stamp, outcome.digest);
       return { bookmarks: [], needsSave: false };
     }
     if (outcome.kind === 'unreadable') {
       await this.backUp('Starting with no bookmarks.');
-      // The stamp of the broken file makes the next save overwrite it instead of merging against it. Its text is kept for `removeAfterMove`:
+      // The stamp of the broken file makes the next save overwrite it instead of merging against it. Its digest is kept for `removeAfterMove`:
       // the copy made above, or the one `deleteFile` makes first when that failed, holds these bytes, so a cleanup of the same bytes loses nothing.
       this.base = [];
-      this.remember(outcome.stamp, outcome.text);
+      this.rememberRead(outcome.stamp, outcome.digest);
       return { bookmarks: [], needsSave: false };
     }
     const { bookmarks, rewritten, completed } = await this.interpret(outcome.parsed);
     this.base = bookmarks;
-    this.remember(outcome.stamp, outcome.text);
+    this.rememberRead(outcome.stamp, outcome.digest);
     return { bookmarks: this.without(bookmarks, new Set(this.heldById.keys())), needsSave: rewritten || completed > 0 };
   }
 
@@ -225,7 +237,8 @@ export class ProjectFile {
         continue;
       }
       this.base = merged;
-      this.remember(written.stamp, text);
+      // The digest `writeText` returned for the temp file, whose bytes the rename put in place: not one taken from `text` again.
+      this.remember(written.stamp, written.digest);
       // The file is now one this build wrote at version 1, whatever the flag said about the file it replaced.
       this.isWritable = true;
       return this.without(merged, heldIds);
@@ -250,7 +263,7 @@ export class ProjectFile {
       return { bookmarks: ours, needsSave: false, readable: false };
     }
     if (outcome.kind === 'newer') {
-      this.remember(outcome.stamp, outcome.text);
+      this.rememberRead(outcome.stamp, outcome.digest);
       return { bookmarks: ours, needsSave: false, readable: true };
     }
     const { wanted, heldIds } = this.withHeld(ours);
@@ -260,9 +273,9 @@ export class ProjectFile {
     const merged = mergeById(this.base, wanted, theirs);
     this.base = theirs;
     if (outcome.kind === 'ok') {
-      this.remember(outcome.stamp, outcome.text);
+      this.rememberRead(outcome.stamp, outcome.digest);
     } else {
-      this.remember(undefined, undefined);
+      this.rememberRead(undefined, undefined);
     }
     const completed = (interpreted?.completed ?? 0) > 0;
     return {
@@ -303,15 +316,29 @@ export class ProjectFile {
   }
 
   /**
+   * What a move takes from this file at the moment it takes the rows, to give back to `removeAfterMove`. Take it with no await between it and
+   * the copy of the rows (`list()`), so the rows and the mark describe the same read.
+   */
+  markMove(): MoveMark {
+    return { reads: this.digestChanges };
+  }
+
+  /**
    * The cleanup of an old file after its bookmarks moved elsewhere: looks at the file on disk again instead of trusting what was read earlier.
    * Throws and touches nothing when the stamp differs from the last read or write (another program replaced it), when a fresh read finds
-   * a newer version, or when the file's text, read again now, is not exactly the text this window last read or wrote, readable or not, though the
-   * stamp matches. A file whose text can't be read now, or of which no text was ever read, is unverified and stays. A file that was unreadable
-   * when read (and copied to `<path>.bak`) still goes when its bytes are the same now. Else, with held entries it
-   * writes only those, so entries for another project's pending move survive; without them it deletes the file, with the recovery-copy
-   * rules of `deleteFile`.
+   * a newer version, or when the digest of the file's bytes, read again now, is not the digest this window last read or wrote, readable or
+   * not, though the stamp matches. A file whose bytes can't be read now, or of which no digest was ever taken, is unverified and stays.
+   * A file that was unreadable when read (and copied to `<path>.bak`) still goes when its bytes are the same now.
+   * With the `mark` the move took (`markMove`), it also throws when a read replaced the remembered digest since: a reload that took in a file
+   * another program wrote after the move copied its rows would make the fresh read match, though those rows never moved. This window's own
+   * saves since the mark don't count: the move catches up with their rows before it decides (see the callers). Without a mark only the
+   * checks above apply. Else, with held entries it writes only those, so entries for another project's pending move survive; without
+   * them it deletes the file, with the recovery-copy rules of `deleteFile`.
    */
-  async removeAfterMove(): Promise<void> {
+  async removeAfterMove(mark?: MoveMark): Promise<void> {
+    if (mark !== undefined && mark.reads !== this.digestChanges) {
+      throw this.changedSinceReadError();
+    }
     const current = await this.fs.stat(this.path);
     if (!sameStamp(current, this.lastStamp)) {
       throw this.changedSinceReadError();
@@ -326,9 +353,9 @@ export class ProjectFile {
       if ('stamp' in outcome && !sameStamp(outcome.stamp, this.lastStamp)) {
         throw this.changedSinceReadError();
       }
-      // A stamp is not content: a file of the same size and time can hold other bytes, readable or not. The text must be the one this window
-      // last saw. A read that failed (no text) can't show it, so the file stays.
-      if (outcome.kind !== 'missing' && (outcome.text === undefined || this.lastText === undefined || outcome.text !== this.lastText)) {
+      // A stamp is not content: a file of the same size and time can hold other bytes, readable or not. The digest of the bytes must be the
+      // one this window last saw. A read that failed (no digest) can't show it, so the file stays.
+      if (outcome.kind !== 'missing' && (outcome.digest === undefined || this.lastDigest === undefined || outcome.digest !== this.lastDigest)) {
         throw this.changedSinceReadError();
       }
     }
@@ -341,7 +368,7 @@ export class ProjectFile {
 
   /**
    * The ids of the bookmarks the file holds on disk right now, read fresh and parsed. Undefined when the file is missing, can't be read, or is
-   * of a newer version. It only looks: the base, the stamp and the remembered text stay as they were.
+   * of a newer version. It only looks: the base, the stamp and the remembered digest stay as they were.
    */
   async durableIds(): Promise<ReadonlySet<string> | undefined> {
     try {
@@ -352,10 +379,21 @@ export class ProjectFile {
     }
   }
 
-  /** Notes the stamp and the raw text of the file as this window now knows it: the one text kept, replaced by every read and write. */
-  private remember(stamp: FileStamp | undefined, text: string | undefined): void {
+  /** Notes the stamp and the digest of the bytes of the file as this window now knows it: the one digest kept, replaced by every read and write. */
+  private remember(stamp: FileStamp | undefined, digest: string | undefined): void {
     this.lastStamp = stamp;
-    this.lastText = text;
+    this.lastDigest = digest;
+  }
+
+  /**
+   * `remember` for what a read found. A read that finds other bytes than the ones remembered is counted for `markMove`; a read of a missing
+   * file or one that gave no digest is not (a file back after it was missing has another stamp, which `removeAfterMove` refuses on its own).
+   */
+  private rememberRead(stamp: FileStamp | undefined, digest: string | undefined): void {
+    if (digest !== undefined && digest !== this.lastDigest) {
+      this.digestChanges += 1;
+    }
+    this.remember(stamp, digest);
   }
 
   /** The error `removeAfterMove` throws when another program replaced the file since it was last read or written. */
@@ -376,27 +414,28 @@ export class ProjectFile {
     const { fs } = this;
     const delays = this.options.retryDelaysMs ?? READ_RETRY_DELAYS_MS;
     let stamp: FileStamp | undefined;
-    let unparsed: string | undefined;
+    let unparsedDigest: string | undefined;
     for (let attempt = 0; attempt <= delays.length; attempt++) {
       stamp = await fs.stat(this.path);
-      unparsed = undefined;
+      unparsedDigest = undefined;
       if (stamp === undefined) {
         // A newer-version file that is gone no longer blocks writing: the next save starts a file of our own.
         this.isWritable = true;
         return { kind: 'missing' };
       }
       try {
-        const text = await fs.readText(this.path);
+        // One read gives the text and the digest of the very bytes it was decoded from.
+        const { text, digest } = await fs.readTextAndDigest(this.path);
         const parsed = parseStorageFile(text);
         if (parsed.ok) {
-          return { kind: 'ok', parsed, stamp, text };
+          return { kind: 'ok', parsed, stamp, digest };
         }
         if (parsed.newerVersion !== undefined) {
           // No retry: text that parses as JSON isn't half a write.
           this.markNewer(parsed.newerVersion, false);
-          return { kind: 'newer', stamp, text };
+          return { kind: 'newer', stamp, digest };
         }
-        unparsed = text;
+        unparsedDigest = digest;
       } catch {
         // Fall through to the retry: the file may be in the middle of a write by another program.
       }
@@ -405,7 +444,7 @@ export class ProjectFile {
         await delay(wait);
       }
     }
-    return stamp === undefined ? { kind: 'missing' } : { kind: 'unreadable', stamp, text: unparsed };
+    return stamp === undefined ? { kind: 'missing' } : { kind: 'unreadable', stamp, digest: unparsedDigest };
   }
 
   /** Not writable from now on, and one warning for the file. `bookmarksShown` tells whether the reader could still take its bookmarks. */
@@ -437,7 +476,7 @@ export class ProjectFile {
       // What a newer file's read left behind is stale: the file is unreadable now, and the copy of it exists.
       this.isWritable = true;
       // The stamp of the broken file makes the save write over it instead of merging against it.
-      this.remember(outcome.stamp, outcome.text);
+      this.rememberRead(outcome.stamp, outcome.digest);
     }
     return 'settled';
   }
@@ -555,22 +594,26 @@ export class ProjectFile {
   /**
    * Writes a temp file next to the target and renames it over the target, so readers never see half a file.
    * When `isStale` says the target changed since the caller looked, the temp file is dropped and this returns undefined.
-   * Else returns the stamp the target has from now on. It is taken from the temp file before the rename, because a rename in the
-   * same folder keeps the stamp: a stat of the target afterwards could count another program's write as ours.
+   * Else returns the stamp the target has from now on and the digest of the bytes written to the temp file, which the rename puts in place.
+   * The stamp is taken from the temp file before the rename, because a rename in the same folder keeps the stamp: a stat of the target
+   * afterwards could count another program's write as ours.
    */
-  private async writeAtomically(text: string, isStale: (() => Promise<boolean>) | undefined): Promise<{ stamp: FileStamp | undefined } | undefined> {
+  private async writeAtomically(
+    text: string,
+    isStale: (() => Promise<boolean>) | undefined,
+  ): Promise<{ stamp: FileStamp | undefined; digest: string } | undefined> {
     const { fs } = this;
     const suffix = this.options.tempSuffix?.() ?? randomBytes(4).toString('hex');
     const temp = `${this.path}.${suffix}.tmp`;
     try {
-      await fs.writeText(temp, text);
+      const digest = await fs.writeText(temp, text);
       if (await isStale?.()) {
         await fs.delete(temp);
         return undefined;
       }
       const stamp = await fs.stat(temp);
       await fs.rename(temp, this.path);
-      return { stamp };
+      return { stamp, digest };
     } catch (error) {
       await fs.delete(temp).catch(() => undefined);
       throw error;
