@@ -1089,11 +1089,18 @@ interface MoveOn {
   written: Uint8Array | undefined;
   /** Whether the old project's file, after the reload, knows the stamp the file has on disk. */
   reloaded: boolean;
+  /** How many reads of the old file the reload made. */
+  reads: number;
   error: unknown;
 }
 
 function newMoveOn(): MoveOn {
-  return { ran: false, written: undefined, reloaded: false, error: undefined };
+  return { ran: false, written: undefined, reloaded: false, reads: 0, error: undefined };
+}
+
+/** How many reads of `file` the fake has logged so far (`readTextAndDigest` logs as `readText`). */
+function readsOf(fs: FakeFileSystem, file: string): number {
+  return fs.callsOf('readText').filter((call) => call.real === file).length;
 }
 
 /** The storage file's text laid out with another indent: the same rows, other bytes, another size. */
@@ -1102,25 +1109,39 @@ function relaidOut(text: string): string {
 }
 
 /**
- * With `rewrite`, another program writes `file` again laid out differently, rows unchanged (new stamp); then the window reloads `state`
- * from disk the way it does on a watcher event. Notes what happened in `record`.
+ * Another program writes `file` again under a new stamp: with `rewrite` laid out differently, rows unchanged; without it, the very same
+ * bytes. Then the window reloads `state` from disk the way it does on a watcher event, which reads the file since its stamp changed.
+ * Notes what happened in `record`.
  */
 async function moveOnAndReload(store: TestStore, fs: FakeFileSystem, state: ProjectState, file: string, rewrite: boolean, record: MoveOn): Promise<void> {
   record.ran = true;
   try {
-    if (rewrite) {
-      const text = fs.textOf(file);
-      if (text === undefined) {
-        return;
-      }
-      fs.writeOutside(file, relaidOut(text));
-      record.written = fs.bytesOf(file);
+    const text = fs.textOf(file);
+    const bytes = fs.bytesOf(file);
+    if (text === undefined || bytes === undefined) {
+      return;
     }
+    if (rewrite) {
+      fs.writeOutside(file, relaidOut(text));
+    } else {
+      fs.writeBytesOutside(file, bytes);
+    }
+    record.written = fs.bytesOf(file);
+    const readsBefore = readsOf(fs, file);
     await store.enqueue(state, () => store.reloadFromDisk(state));
+    record.reads = readsOf(fs, file) - readsBefore;
     record.reloaded = sameStamp(state.file.stamp, await fs.stat(file));
   } catch (error) {
     record.error = error;
   }
+}
+
+/** Fails unless the old file got the same bytes again under a new stamp and the old project read them in a reload during the move. */
+function assertSameBytesReloaded(record: MoveOn): void {
+  assert.equal(record.error, undefined, `the write or the reload failed, so this test proves nothing: ${String(record.error)}`);
+  assert.ok(record.ran && record.written !== undefined, 'the old file was never written again, so this test proves nothing');
+  assert.ok(record.reads > 0, 'the reload read nothing, so this test proves nothing');
+  assert.ok(record.reloaded, 'the old project never took in the new stamp, so this test proves nothing');
 }
 
 /** Fails unless the old file was rewritten and the old project reloaded it during the move. Returns the rewrite's bytes. */
@@ -1244,15 +1265,15 @@ for (const held of [false, true]) {
     });
 
     if (held) {
-      it('BH-22 moved on: control: rewrites the old file with the held bookmark only when a reload during the move found it unchanged', async () => {
+      it('BH-22 moved on: control: rewrites the old file with the held bookmark only when a reload during the move read the same bytes again under a new stamp', async () => {
         const { store, record } = await relocate(false);
-        assert.ok(record.ran && record.reloaded, 'the reload never ran, so this test proves nothing');
+        assertSameBytesReloaded(record);
         assert.deepEqual(idsInAlphaFile(store.disk), [X.id]);
       });
     } else {
-      it('BH-22 moved on: control: deletes the old file, with no warning, when a reload during the move found it unchanged', async () => {
+      it('BH-22 moved on: control: deletes the old file, with no warning, when a reload during the move read the same bytes again under a new stamp', async () => {
         const { store, record } = await relocate(false);
-        assert.ok(record.ran && record.reloaded, 'the reload never ran, so this test proves nothing');
+        assertSameBytesReloaded(record);
         assert.deepEqual([store.disk.exists(ALPHA_FILE), store.ui.warnings.length], [false, 0], shown(store));
       });
     }
@@ -1301,9 +1322,61 @@ describe('BH-22 moved on: Move of the storage location when another program rewr
     assert.equal(store.disk.exists(BETA_FILE), false);
   });
 
-  it('BH-22 moved on: control: deletes both old files, with no warning, when a reload during the move found them unchanged', async () => {
+  it('BH-22 moved on: control: deletes both old files, with no warning, when a reload during the move read the same bytes again under a new stamp', async () => {
     const { store, record } = await moveMovingOn(false);
-    assert.ok(record.ran && record.reloaded, 'the reload never ran, so this test proves nothing');
+    assertSameBytesReloaded(record);
     assert.deepEqual([store.disk.exists(ALPHA_FILE), store.disk.exists(BETA_FILE), store.ui.warnings.length], [false, false, 0], shown(store));
+  });
+});
+
+describe("BH-22 moved on: Move of the storage location when the old project's own save lands during the move (control)", () => {
+  afterEach(disposeTestStores);
+
+  /**
+   * Alpha (A, B) and beta (B1) open in project mode; Move to folder mode in `/store`. Right after alpha's new file is written, the user adds
+   * a bookmark to alpha and the store saves alpha's old file. Returns whether that save wrote the bookmark to the old file.
+   */
+  async function moveWithOwnSave(): Promise<{ store: TestStore; saved: boolean; error: unknown }> {
+    const fs = new FakeFileSystem([ALPHA.root, BETA.root]);
+    fs.writeOutside(ALPHA_FILE, storageText(ALPHA, [A, B]));
+    fs.writeOutside(BETA_FILE, storageText(BETA, [B1]));
+    const store = testStore({ fs, projects: [ALPHA, BETA] });
+    await store.load();
+    const oldAlpha = store.openState(ALPHA.root);
+    const result: { saved: boolean; error: unknown } = { saved: false, error: undefined };
+    let pending: Promise<void> | undefined;
+    fs.afterRename(ALPHA_DESTINATION, () => {
+      if (pending === undefined) {
+        store.addBookmarks(ALPHA.root, [EDITED_DURING_MOVE]);
+        pending = store.flushState(oldAlpha).catch((error: unknown) => {
+          result.error = error;
+        });
+      }
+    });
+    fs.afterRename(ALPHA_FILE, () => {
+      const text = fs.textOf(ALPHA_FILE);
+      result.saved ||= text !== undefined && bookmarksInText(text).some((entry) => entry.id === EDITED_DURING_MOVE.id);
+    });
+    store.settings.storageMode = 'folder';
+    store.settings.storageFolder = STORE;
+    store.ui.moveAnswer = 'move';
+    await store.exclusive(() => applySettings(store)).catch(() => undefined);
+    await store.settledFully();
+    await pending;
+    await store.flushEverything();
+    await store.settledFully();
+    return { store, ...result };
+  }
+
+  it('BH-22 moved on: control: Move deletes the old file after the old project saved an edit made during the move', async () => {
+    const { store, saved, error } = await moveWithOwnSave();
+    assert.equal(error, undefined, `the old project's save failed, so this test proves nothing: ${String(error)}`);
+    assert.ok(saved, 'the old project never saved the edit to its old file during the move, so this test proves nothing');
+    const destination = store.disk.textOf(ALPHA_DESTINATION);
+    assert.ok(
+      destination !== undefined && bookmarksInText(destination).some((entry) => entry.id === EDITED_DURING_MOVE.id),
+      `the edit is not in the new file: ${destination ?? 'missing'}`,
+    );
+    assert.deepEqual([store.disk.exists(ALPHA_FILE), store.ui.warnings.length], [false, 0], shown(store));
   });
 });
