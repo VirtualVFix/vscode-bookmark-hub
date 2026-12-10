@@ -1,5 +1,7 @@
 // An in-memory `StorageFileSystem` and a recording `Log` for the storage unit tests. Posix paths only.
+import { createHash } from 'node:crypto';
 import * as path from 'node:path';
+import { TextDecoder } from 'node:util';
 import type { Log } from '../../../src/contracts';
 import type { FileStamp, StorageFileSystem } from '../../../src/core/storage/fileSystem';
 import { isSameOrInside } from '../../../src/core/paths';
@@ -42,8 +44,39 @@ export interface FakeFileSystemOptions {
 interface FakeFile {
   /** The file's path as it was created: its spelling on a case-insensitive fake. */
   readonly path: string;
+  /** What a read gives: the text written, or the decoded `bytes`. */
   readonly text: string;
+  /** The raw bytes of a file written with `writeBytesOutside`. Undefined: the file's bytes are the UTF-8 of `text`. */
+  readonly bytes?: Uint8Array;
   readonly mtime: number;
+}
+
+/** What `readTextAndDigest` gives: the text, and the SHA-256 (hex) of the exact bytes it was decoded from. */
+export interface TextAndDigest {
+  readonly text: string;
+  readonly digest: string;
+}
+
+/** U+FEFF, which the adapter drops from the start of a file's text. */
+const BYTE_ORDER_MARK = String.fromCharCode(0xfeff);
+
+/** The SHA-256 of `bytes`, as lower-case hex. */
+export function sha256Hex(bytes: Uint8Array): string {
+  return createHash('sha256').update(bytes).digest('hex');
+}
+
+/**
+ * `bytes` as text, the way the VS Code adapter reads a file: UTF-8, each invalid sequence replaced by U+FFFD, a leading byte order
+ * mark dropped. Two byte contents can give the same text.
+ */
+export function decodeUtf8(bytes: Uint8Array): string {
+  const text = new TextDecoder('utf-8').decode(bytes);
+  return text.startsWith(BYTE_ORDER_MARK) ? text.slice(1) : text;
+}
+
+/** The bytes a file holds: its raw bytes, or the UTF-8 of its text. */
+function bytesOfFile(file: FakeFile): Uint8Array {
+  return file.bytes ?? new Uint8Array(Buffer.from(file.text, 'utf8'));
 }
 
 interface FakeLink {
@@ -77,6 +110,9 @@ function accessDenied(op: FsOperation, target: string): Error {
  * Links (`link`) make a path stand for another, like a symlink: every operation, logged or not, through a path at or under a link
  * acts on its target, also at the last segment. The call log records the path given and the resolved one (`real`, `toReal`).
  * Failed calls are logged too: the log says what was tried.
+ *
+ * A file holds text (`writeText`, `writeOutside`) or raw bytes (`writeBytesOutside`). Raw bytes read as the adapter decodes them
+ * (`decodeUtf8`), and their stat size is their byte count. `readTextAndDigest` and the digest `writeText` returns hash the exact bytes.
  */
 export class FakeFileSystem implements StorageFileSystem {
   /** Every call through the port, in order. */
@@ -125,6 +161,17 @@ export class FakeFileSystem implements StorageFileSystem {
     const real = this.resolve(filePath);
     this.addFolder(path.posix.dirname(real));
     this.files.set(this.key(real), { path: real, text, mtime: this.tick() });
+  }
+
+  /**
+   * Writes raw bytes as another window would: new mtime, parent folders created, not logged. They need not be valid UTF-8: a read gives
+   * them decoded with U+FFFD for each invalid sequence, and a stat gives their byte count.
+   */
+  writeBytesOutside(filePath: string, bytes: Uint8Array): void {
+    const real = this.resolve(filePath);
+    this.addFolder(path.posix.dirname(real));
+    const copy = new Uint8Array(bytes);
+    this.files.set(this.key(real), { path: real, text: decodeUtf8(copy), bytes: copy, mtime: this.tick() });
   }
 
   /** Deletes a file as another window would. Not logged. */
@@ -196,9 +243,15 @@ export class FakeFileSystem implements StorageFileSystem {
     this.renameListeners.set(this.key(this.resolve(filePath)), listener);
   }
 
-  /** The file's text, or undefined when it doesn't exist. Not logged. */
+  /** The file's text (raw bytes decoded as a read gives them), or undefined when it doesn't exist. Not logged. */
   textOf(filePath: string): string | undefined {
     return this.files.get(this.key(this.resolve(filePath)))?.text;
+  }
+
+  /** A copy of the file's exact bytes (the UTF-8 of a text file), or undefined when it doesn't exist. Not logged. */
+  bytesOf(filePath: string): Uint8Array | undefined {
+    const file = this.files.get(this.key(this.resolve(filePath)));
+    return file === undefined ? undefined : new Uint8Array(bytesOfFile(file));
   }
 
   /** Whether the file exists. Not logged. */
@@ -244,7 +297,7 @@ export class FakeFileSystem implements StorageFileSystem {
   async stat(filePath: string): Promise<FileStamp | undefined> {
     const real = this.record('stat', filePath);
     const file = this.files.get(this.key(real));
-    const stamp = file === undefined ? undefined : { mtime: file.mtime, size: Buffer.byteLength(file.text, 'utf8') };
+    const stamp = file === undefined ? undefined : { mtime: file.mtime, size: file.bytes?.length ?? Buffer.byteLength(file.text, 'utf8') };
     const hook = this.statListeners.get(this.key(real));
     if (hook !== undefined) {
       hook.count += 1;
@@ -254,18 +307,19 @@ export class FakeFileSystem implements StorageFileSystem {
   }
 
   async readText(filePath: string): Promise<string> {
-    const real = this.record('readText', filePath);
-    const key = this.key(real);
-    const readCount = (this.readCounts.get(key) ?? 0) + 1;
-    this.readCounts.set(key, readCount);
-    try {
-      return this.readNow(real);
-    } finally {
-      this.readListeners.get(key)?.(readCount);
-    }
+    return (await this.readOnce(filePath)).text;
   }
 
-  async writeText(filePath: string, text: string): Promise<void> {
+  /**
+   * The text as `readText` gives it and the SHA-256 of the exact bytes it came from, taken in one read. Logged as `readText`, and counted,
+   * failed and listened to like one, so a test of reads sees one read whichever of the two a caller uses.
+   */
+  async readTextAndDigest(filePath: string): Promise<TextAndDigest> {
+    return this.readOnce(filePath);
+  }
+
+  /** Writes the text as UTF-8 and returns the SHA-256 of those bytes. */
+  async writeText(filePath: string, text: string): Promise<string> {
     const real = this.record('writeText', filePath);
     this.refuseBlocked('writeText', real, this.writeBlocks);
     const hold = this.holds.find((candidate) => !candidate.used && this.isAtOrUnder(real, candidate.key));
@@ -274,7 +328,9 @@ export class FakeFileSystem implements StorageFileSystem {
       await hold.released;
     }
     this.requireFolder(path.posix.dirname(real));
-    this.files.set(this.key(real), { path: real, text, mtime: this.tick() });
+    const file: FakeFile = { path: real, text, mtime: this.tick() };
+    this.files.set(this.key(real), file);
+    return sha256Hex(bytesOfFile(file));
   }
 
   async rename(from: string, to: string): Promise<void> {
@@ -306,7 +362,7 @@ export class FakeFileSystem implements StorageFileSystem {
       throw new Error(`ENOENT: no such file: ${from}`);
     }
     this.requireFolder(path.posix.dirname(toReal));
-    this.files.set(this.key(toReal), { path: toReal, text: file.text, mtime: this.tick() });
+    this.files.set(this.key(toReal), { path: toReal, text: file.text, bytes: file.bytes, mtime: this.tick() });
   }
 
   async createDirectory(folderPath: string): Promise<void> {
@@ -373,8 +429,21 @@ export class FakeFileSystem implements StorageFileSystem {
     return { real, toReal };
   }
 
-  /** What `readText` returns or throws, before any listener runs. */
-  private readNow(real: string): string {
+  /** One logged read: the text and the digest of its bytes, taken before the `afterRead` listener runs. */
+  private async readOnce(filePath: string): Promise<TextAndDigest> {
+    const real = this.record('readText', filePath);
+    const key = this.key(real);
+    const readCount = (this.readCounts.get(key) ?? 0) + 1;
+    this.readCounts.set(key, readCount);
+    try {
+      return this.readNow(real);
+    } finally {
+      this.readListeners.get(key)?.(readCount);
+    }
+  }
+
+  /** What a read returns or throws, before any listener runs. */
+  private readNow(real: string): TextAndDigest {
     const key = this.key(real);
     const failures = this.readFailures.get(key) ?? 0;
     if (failures > 0) {
@@ -385,7 +454,7 @@ export class FakeFileSystem implements StorageFileSystem {
     if (file === undefined) {
       throw new Error(`ENOENT: no such file: ${real}`);
     }
-    return file.text;
+    return { text: file.text, digest: sha256Hex(bytesOfFile(file)) };
   }
 
   /** Throws the injected EACCES when `real` is at or under one of `blocks`. */

@@ -1,8 +1,8 @@
 // A fake disk whose reads of one file wait for the test, and a wait for a condition, for tests of work that lands during a slow read.
 import * as assert from 'node:assert/strict';
-import { FakeFileSystem } from './fakeFileSystem';
+import { FakeFileSystem, type TextAndDigest } from './fakeFileSystem';
 
-/** A `FakeFileSystem` whose `readText` of one file waits until the test lets it go, and that counts the reads waiting. */
+/** A `FakeFileSystem` whose reads (`readText`, `readTextAndDigest`) of one file wait until the test lets it go, and that counts the reads waiting. */
 export class HeldReadFileSystem extends FakeFileSystem {
   /** Reads of the held file that are waiting now. */
   waiting = 0;
@@ -22,13 +22,23 @@ export class HeldReadFileSystem extends FakeFileSystem {
   }
 
   override async readText(filePath: string): Promise<string> {
+    await this.waitIfHeld(filePath);
+    return super.readText(filePath);
+  }
+
+  /** Held like `readText`: both are one read of the file. */
+  override async readTextAndDigest(filePath: string): Promise<TextAndDigest> {
+    await this.waitIfHeld(filePath);
+    return super.readTextAndDigest(filePath);
+  }
+
+  private async waitIfHeld(filePath: string): Promise<void> {
     const held = this.held;
     if (held !== undefined && held.path === filePath) {
       this.waiting++;
       await held.released;
       this.waiting--;
     }
-    return super.readText(filePath);
   }
 }
 
