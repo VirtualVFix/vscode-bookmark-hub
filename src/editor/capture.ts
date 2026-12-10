@@ -48,10 +48,6 @@ export function createCaptureGate(store: BookmarkStore, forTests = false): Windo
   let trustedOverride: boolean | undefined;
   const ignoredPaths = forTests ? new IgnoredPaths() : undefined;
   const isTrusted = (): boolean => trustedOverride ?? workspace.isTrusted;
-  // The real path each finished check resolved, per path. A grant belongs to that file: `renewIfRetargeted` compares it
-  // with what the path resolves to now. A path with no entry has no settled answer to compare (never checked, forgotten,
-  // or its check hasn't resolved the link yet).
-  const checkedReal = new Map<string, string>();
   const gate = new CaptureGate({
     isTrusted,
     roots: () => {
@@ -63,23 +59,14 @@ export function createCaptureGate(store: BookmarkStore, forTests = false): Windo
       // `isInsideAnyReal` falls back to the existing parent of a path that doesn't resolve, which would put a link to a
       // missing outside file inside the root. A document's text must come from a file we can place, so no real path is no.
       // The check goes on with the real path, so a link retargeted to a missing path in between can't bring the fallback back.
+      // The real path goes back to the gate with the answer: a grant belongs to that file, and `renewIfRetargeted` compares it.
       const real = await fs.realPath(path);
       if (real === undefined) {
-        return false;
+        return { inside: false, real: undefined };
       }
-      checkedReal.set(path, real);
-      return isInsideAnyReal(fs, real, roots);
+      return { inside: await isInsideAnyReal(fs, real, roots), real };
     },
   });
-  // The gate's own forgetting, with the recorded real paths dropped alongside, so a forgotten answer has nothing left to compare.
-  const forgetPath = (path: string): void => {
-    gate.forget(path);
-    checkedReal.delete(path);
-  };
-  const resetGate = (): void => {
-    gate.reset();
-    checkedReal.clear();
-  };
   /**
    * Drops the answers for `path` and everything below it (a directory link that was retargeted changes the files under
    * it), and starts the check again at once for the documents that are still open there, so the window with no grant
@@ -87,11 +74,6 @@ export function createCaptureGate(store: BookmarkStore, forTests = false): Windo
    * Restricted Mode, an edit during the short recheck leaves the old stored text: the safe direction).
    */
   const renew = (path: string): void => {
-    for (const checked of [...checkedReal.keys()]) {
-      if (isSameOrInside(checked, path)) {
-        checkedReal.delete(checked);
-      }
-    }
     if (!gate.forgetUnder(path)) {
       return;
     }
@@ -110,12 +92,12 @@ export function createCaptureGate(store: BookmarkStore, forTests = false): Windo
    * Renews the grant of `path` when the path now resolves to another file than its settled check saw. VS Code reports both
    * a reload of a clean document and a user's first edit as a content change with `isDirty` false, and the reload can come
    * before the watcher's event; the grant would then cover text of a file it was not decided on. It only asks in
-   * Restricted Mode and only for a path with a recorded real path. It is synchronous because the listener that commits the
-   * change asks the gate in the same dispatch, so an async check would come too late. A throw (the link now points at
-   * nothing) counts as changed.
+   * Restricted Mode and only for a path whose current check has settled with a real path (`gate.settledReal`; a dropped or
+   * running lookup gives none). It is synchronous because the listener that commits the change asks the gate in the same
+   * dispatch, so an async check would come too late. A throw (the link now points at nothing) counts as changed.
    */
   const renewIfRetargeted = (path: string): void => {
-    const recorded = checkedReal.get(path);
+    const recorded = gate.settledReal(path);
     if (isTrusted() || recorded === undefined) {
       return;
     }
@@ -182,7 +164,7 @@ export function createCaptureGate(store: BookmarkStore, forTests = false): Windo
       const stillShown = tabPaths(window.tabGroups.all.flatMap((group) => group.tabs.map((tab) => tab.input)));
       for (const path of tabPaths(event.closed.map((tab) => tab.input))) {
         if (!stillShown.has(path)) {
-          forgetPath(path);
+          gate.forget(path);
         }
       }
       const activeNow = activeTabFiles();
@@ -203,7 +185,7 @@ export function createCaptureGate(store: BookmarkStore, forTests = false): Windo
     workspace.onDidCloseTextDocument((document) => {
       if (isBookmarkable(document)) {
         lastSeenDirty.delete(pathOf(document));
-        forgetPath(pathOf(document));
+        gate.forget(pathOf(document));
       }
     }),
     // A document that goes from dirty to clean is about to show the disk's text, or is already saved. A revert sends its
@@ -235,13 +217,13 @@ export function createCaptureGate(store: BookmarkStore, forTests = false): Windo
         }
       }
     }),
-    workspace.onDidChangeWorkspaceFolders(resetGate),
-    workspace.onDidGrantWorkspaceTrust(resetGate),
+    workspace.onDidChangeWorkspaceFolders(() => gate.reset()),
+    workspace.onDidGrantWorkspaceTrust(() => gate.reset()),
     // The folder event fires before the store installs the new projects, so a check started right after it can still read
     // the old roots. The store's whole-project change comes after the swap: reset again, with the new roots in place.
     store.onDidChange((change) => {
       if (change.paths === undefined) {
-        resetGate();
+        gate.reset();
       }
     }),
   ];
@@ -251,7 +233,7 @@ export function createCaptureGate(store: BookmarkStore, forTests = false): Windo
       ? {
           setTrustedForTests: (trusted: boolean | undefined) => {
             trustedOverride = trusted;
-            resetGate();
+            gate.reset();
           },
           ignoreFileEventsUnder: (path: string) => ignoredPaths?.add(path) ?? (() => undefined),
         }

@@ -10,13 +10,24 @@ export interface CaptureHost {
   isTrusted(): boolean;
   /** The roots of the open projects, read when a check starts. */
   roots(): readonly string[];
-  /** Whether the real path of `path` is inside the real path of one of `roots`. */
-  isInside(path: string, roots: readonly string[]): Promise<boolean>;
+  /** Whether the real path of `path` is inside the real path of one of `roots`, and the real path the lookup resolved. */
+  isInside(path: string, roots: readonly string[]): Promise<InsideAnswer>;
 }
 
-/** One path's check: its answer so far (no until it says yes) and the promise that settles when the check is over. */
+/** What a lookup brings back: the answer, and the real path it was decided on (undefined when the path doesn't resolve). */
+export interface InsideAnswer {
+  readonly inside: boolean;
+  readonly real: string | undefined;
+}
+
+/**
+ * One path's check: its answer and real path so far (no and undefined until the lookup says), whether the lookup has
+ * settled, and the promise that settles when the check is over.
+ */
 interface Check {
   inside: boolean;
+  real: string | undefined;
+  done: boolean;
   settled: Promise<void>;
 }
 
@@ -41,6 +52,16 @@ export class CaptureGate {
   /** Resolves when the check of `path` has finished, whatever its outcome. Never rejects. */
   whenChecked(path: string): Promise<void> {
     return this.checks.get(path)?.settled ?? Promise.resolve();
+  }
+
+  /**
+   * The real path the current check of `path` resolved, only once that check has settled: undefined for a path with no
+   * check, a check still running, a lookup that rejected, or one that resolved no real path. A settled check that answered
+   * outside still gives its real path. A lookup that was dropped (forgotten, reset) never lands here.
+   */
+  settledReal(path: string): string | undefined {
+    const check = this.checks.get(path);
+    return check?.done === true ? check.real : undefined;
   }
 
   /** Forgets every answer: the open folders or the trust changed, so the next ask checks again. */
@@ -75,19 +96,25 @@ export class CaptureGate {
   }
 
   private start(path: string): Check {
-    const check: Check = { inside: false, settled: Promise.resolve() };
+    const check: Check = { inside: false, real: undefined, done: false, settled: Promise.resolve() };
     this.checks.set(path, check);
-    let running: Promise<boolean>;
+    // The lookup writes only to the check it started, which a drop took out of the map, so a late result can't reach the
+    // check that replaced it.
+    let running: Promise<InsideAnswer>;
     try {
       running = this.host.isInside(path, this.host.roots());
     } catch (error) {
       running = Promise.reject(error);
     }
     check.settled = running.then(
-      (inside) => {
-        check.inside = inside;
+      (answer) => {
+        check.inside = answer.inside;
+        check.real = answer.real;
+        check.done = true;
       },
-      () => undefined,
+      () => {
+        check.done = true;
+      },
     );
     return check;
   }
