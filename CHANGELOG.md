@@ -9,7 +9,7 @@ All notable changes to Bookmark Hub are listed here, newest first.
 ## Links
 - [Bookmark Hub repository](https://github.com/VirtualVFix/vscode-bookmark-hub)
 
-## Unreleased
+## 0.2.2
 - Fixed Revert File and reloads from disk removing a bookmark whose line changed. VS Code reloads a file as one edit that replaces whole lines between the unchanged top and bottom, and a bookmark on a line of that block whose text changed was removed, or held with `keepOnLineDelete`. Inside an edit that replaces whole lines with whole lines, old and new lines are now paired: lines with the same text first, then the stretches between them line by line when both sides have the same number of lines. A bookmark on a paired line stays on its new line and takes its new text. A bookmark whose text is found elsewhere in the block still goes there. A stretch whose line count changed, and a very large block, follow the old rules.
 - Changed pasting over whole selected lines, with their line breaks, when you paste the same number of different lines. The bookmarks now stay on their lines and take the new text. Before, they were treated like the bookmarks of deleted lines.
 - README: Limits lines for a revert or reload that brings back a deleted bookmarked line, which does not restore the bookmark from the undo history, and for a changed line in a stretch whose line count changed. The Following edits table and a new part describe how whole lines are paired.
