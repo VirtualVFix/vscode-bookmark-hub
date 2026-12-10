@@ -5,7 +5,7 @@
 import * as assert from 'node:assert/strict';
 import { mkdir, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { commands, Position, Range, Uri, window, workspace, WorkspaceEdit, type TextDocument } from 'vscode';
+import { commands, Position, Range, Uri, window, workspace, WorkspaceEdit, type Disposable, type TextDocument } from 'vscode';
 import type { Bookmark } from '../../../src/model';
 import { activeTextTab, closeAllEditors, current, eventually, hasTab, projectRoot, useEditorEnv, waitFor } from './helpers';
 import { useScratchFiles } from './scratchFiles';
@@ -103,6 +103,14 @@ describe('editor: following edits in Restricted Mode (BH-07)', () => {
   const scratch = useScratchFiles();
   const outside = useOutsideFiles();
 
+  /** Listeners a test started to watch the window's tabs, disposed after it. */
+  const tabListeners: Disposable[] = [];
+  afterEach(() => {
+    while (tabListeners.length > 0) {
+      tabListeners.pop()?.dispose();
+    }
+  });
+
   afterEach(() => {
     // Guarded so that a missing hook fails the tests, not this cleanup (which would skip the rest of the suite).
     const hooks = env.hooks;
@@ -186,14 +194,18 @@ describe('editor: following edits in Restricted Mode (BH-07)', () => {
 
   /**
    * A symbolic link to a new file of alpha with `LINES`: at a new path of alpha, or named `capture-link.txt` in `folder`
-   * when given. Skips the test where no link can be made.
+   * when given, a folder hidden from the gate's watcher (see `hideFromCaptureWatcher`). Skips the test where no link can
+   * be made. The target, and a link in alpha, are reported by the watchers before this returns (see `madeWatched`);
+   * nothing waits for a link in `folder`, whose events the gate drops.
    */
   async function linkToInRootFile(context: Mocha.Context, folder?: string): Promise<string> {
     const target = scratch.path('alpha', 'capture-link-target');
-    await scratch.write(target, LINES);
+    await writeWatched(target, textOf(LINES));
     return linkOrSkip(context, async () => {
       if (folder === undefined) {
-        return scratch.link('alpha', 'capture-link', target);
+        const link = scratch.path('alpha', 'capture-link');
+        await madeWatched(link, () => symlink(target, link));
+        return link;
       }
       // Inside a scratch folder, so the folder's removal after the test takes the link with it.
       const link = join(folder, 'capture-link.txt');
@@ -232,6 +244,21 @@ describe('editor: following edits in Restricted Mode (BH-07)', () => {
         await waitFor(() => seen.has(path), `a file watcher to report ${path} after ${what} (setup not reached)`, 15000);
       },
     );
+  }
+
+  /**
+   * Runs `make`, which puts something at `path` in a folder the gate's watcher reports, and waits until a watcher has
+   * reported it. A setup that opens the path sooner can have the late event of its own write reach the gate during the
+   * test's first edit: the event renews the grant, the edit meets the check still running, and keeps the old stored text.
+   * Not for paths in a folder hidden from the gate's watcher or outside the folders, which it never reports.
+   */
+  async function madeWatched(path: string, make: () => Promise<void>): Promise<void> {
+    await afterWatcherSees(path, make, `making ${path}`);
+  }
+
+  /** Writes `text` to `path`, a file in a folder the gate's watcher reports, and waits until a watcher reported it. */
+  async function writeWatched(path: string, text: string): Promise<void> {
+    await madeWatched(path, () => writeFile(path, text));
   }
 
   /**
@@ -375,9 +402,16 @@ describe('editor: following edits in Restricted Mode (BH-07)', () => {
    * until it shows the outside text with the bookmark still there and the gate's check of the file over.
    */
   async function fileUnderDirectoryLinkRetargeted(context: Mocha.Context): Promise<Retargeted> {
-    const inRootFolder = await scratch.directory('alpha', 'capture-dir-target');
-    await scratch.write(join(inRootFolder, LINKED_FILE), LINES);
-    const directoryLink = await linkOrSkip(context, () => scratch.link('alpha', 'capture-dir-link', inRootFolder));
+    // One step at a time, each reported before the next: a file written into a folder the watcher has not seen yet can
+    // go unreported.
+    const inRootFolder = scratch.path('alpha', 'capture-dir-target');
+    await madeWatched(inRootFolder, () => mkdir(inRootFolder));
+    await writeWatched(join(inRootFolder, LINKED_FILE), textOf(LINES));
+    const directoryLink = await linkOrSkip(context, async () => {
+      const path = scratch.path('alpha', 'capture-dir-link');
+      await madeWatched(path, () => symlink(inRootFolder, path));
+      return path;
+    });
     const path = join(directoryLink, LINKED_FILE);
     const bookmarked = bookmark(path, NEEDLE_LINE, NEEDLE);
     const document = await openWithGrant(path, bookmarked);
@@ -441,7 +475,7 @@ describe('editor: following edits in Restricted Mode (BH-07)', () => {
    */
   async function oneLineDirtyLinkRevertedAfterUnseenRetarget(context: Mocha.Context, folder: string): Promise<Retargeted> {
     const target = scratch.path('alpha', 'capture-one-line-target');
-    await writeFile(target, NEEDLE);
+    await writeWatched(target, NEEDLE);
     const link = await linkOrSkip(context, async () => {
       // Inside the scratch folder, so the folder's removal after the test takes the link with it.
       const path = join(folder, 'capture-one-line-link.txt');
@@ -499,7 +533,7 @@ describe('editor: following edits in Restricted Mode (BH-07)', () => {
     const before = current(env.store, bookmarked).lineText;
 
     const other = scratch.path('alpha', 'capture-other-tab');
-    await scratch.write(other, ['another file']);
+    await writeWatched(other, textOf(['another file']));
     await window.showTextDocument(await workspace.openTextDocument(Uri.file(other)), { preview: false });
     assert.equal(window.activeTextEditor?.document.uri.fsPath, other, 'precondition: the other file has the active tab');
     assert.ok(hasTab(Uri.file(link)), 'precondition: the link keeps its inactive tab');
@@ -518,6 +552,81 @@ describe('editor: following edits in Restricted Mode (BH-07)', () => {
     assertSetupKeptBookmark(bookmarked, 'the reload on activating the tab');
     await env.hooks.captureChecked(link);
     return { bookmarked, document, before };
+  }
+
+  /** Says whether the active tab stayed on one document since `watchActiveTab` started. */
+  interface ActiveTabWatch {
+    /** Fails with a setup message when the active tab showed anything else, up to `step`. */
+    assertKept(step: string): void;
+  }
+
+  /**
+   * Starts watching the window's active tab, which must show `document` now, until the test ends. A tab that becomes
+   * active has its grant checked again, which would stop the outside text by itself: the tests that watch need the
+   * document's own change to be the gate's only sign of a new target.
+   */
+  function watchActiveTab(document: TextDocument): ActiveTabWatch {
+    const showsDocument = (): boolean => activeTextTab()?.uri.toString() === document.uri.toString();
+    assert.ok(showsDocument(), `setup not reached: the tab of ${document.uri.fsPath} is not the active one`);
+    const others: string[] = [];
+    const check = (): void => {
+      if (!showsDocument()) {
+        others.push(activeTextTab()?.uri.fsPath ?? 'no text tab');
+      }
+    };
+    tabListeners.push(window.tabGroups.onDidChangeTabs(check), window.tabGroups.onDidChangeTabGroups(check));
+    return {
+      assertKept(step) {
+        check();
+        assert.deepEqual(others, [], `setup not reached: the active tab left ${document.uri.fsPath} before ${step}`);
+      },
+    };
+  }
+
+  /** How the clean document of a retargeted link gets the outside text in `cleanLinkReloadedInActiveTab`. */
+  type ReloadBy = 'VS Code' | 'Revert File';
+
+  /**
+   * A bookmarked link to an in-root file, made in `folder`, whose events the gate's watcher drops (see
+   * `hideFromCaptureWatcher`). It is opened, granted and saved, so its document is clean, and its tab stays the active
+   * one from then on: the returned `tab` says whether it did. The link is pointed at a new file of the fixtures'
+   * `outside/` folder. VS Code still sees the link change and reloads the clean document from the new target on its
+   * own; with `Revert File`, that command runs on the link's editor right after the retarget as well. Waits until the
+   * document shows the outside text, clean, with the bookmark still there, then until the gate's check of the link is
+   * over. So the reload's content change is the gate's only sign that the file behind the link changed.
+   */
+  async function cleanLinkReloadedInActiveTab(
+    context: Mocha.Context,
+    folder: string,
+    reloadBy: ReloadBy,
+  ): Promise<Retargeted & { readonly tab: ActiveTabWatch }> {
+    const link = await linkToInRootFile(context, folder);
+    const bookmarked = bookmark(link, NEEDLE_LINE, NEEDLE);
+    const document = await openWithGrant(link, bookmarked);
+    await saveClean(document);
+    assertSetupKeptBookmark(bookmarked, 'the save');
+    const before = current(env.store, bookmarked).lineText;
+    const tab = watchActiveTab(document);
+
+    const target = await outside.write(OUTSIDE_LINES);
+    assertOutsideEveryFolder(target);
+    await retarget(link, target);
+    if (reloadBy === 'Revert File') {
+      // Revert File acts on the active editor, which is still the link's. No showTextDocument: see `watchActiveTab`.
+      assert.ok(window.activeTextEditor?.document === document, 'precondition: the link has the active editor');
+      await commands.executeCommand('workbench.action.files.revert');
+    }
+    try {
+      await waitFor(() => document.getText() === textOf(OUTSIDE_LINES), `the link ${link} to show the outside file`, 15000);
+    } catch {
+      assert.fail(`setup not reached: ${reloadBy} did not reload the clean ${link} from its new target`);
+    }
+    assert.equal(document.isDirty, false, `setup not reached: ${link} is dirty after the reload`);
+    assert.equal(document.isClosed, false, 'precondition: the document stayed open');
+    assertSetupKeptBookmark(bookmarked, `the reload by ${reloadBy}`);
+    tab.assertKept('the reload');
+    await env.hooks.captureChecked(link);
+    return { bookmarked, document, before, tab };
   }
 
   /**
@@ -613,7 +722,7 @@ describe('editor: following edits in Restricted Mode (BH-07)', () => {
   it('restricted: an edited and moved bookmark of a file inside a project takes the new text of its line (control)', async () => {
     env.hooks.setTrustedForTests(false);
     const path = scratch.path('alpha', 'capture-inside');
-    await scratch.write(path, LINES);
+    await writeWatched(path, textOf(LINES));
     assert.ok(workspace.getWorkspaceFolder(Uri.file(path)), 'precondition: a workspace folder contains the file');
     const bookmarked = bookmark(path, NEEDLE_LINE, NEEDLE);
     const document = await open(path);
@@ -627,7 +736,7 @@ describe('editor: following edits in Restricted Mode (BH-07)', () => {
   it('BH-07: in Restricted Mode, the first edit after a save of a file inside a project still takes the new text of its line', async () => {
     env.hooks.setTrustedForTests(false);
     const path = scratch.path('alpha', 'capture-saved');
-    await scratch.write(path, LINES);
+    await writeWatched(path, textOf(LINES));
     assert.ok(workspace.getWorkspaceFolder(Uri.file(path)), 'precondition: a workspace folder contains the file');
     const bookmarked = bookmark(path, NEEDLE_LINE, NEEDLE);
     const document = await open(path);
@@ -793,6 +902,62 @@ describe('editor: following edits in Restricted Mode (BH-07)', () => {
     const { bookmarked, document } = await linkReloadedOnTabActivateAfterUnseenRetarget(this, folder);
 
     const typed = await appendToBookmarkedLineThenInsertAbove(document, bookmarked);
+    assert.ok(typed.includes(OUTSIDE_MARK), `precondition: the bookmark is on a line of the outside file, not on "${typed}"`);
+    await eventually(() => assert.equal(current(env.store, bookmarked).lineText, typed));
+  });
+
+  // VS Code reloads the clean document when it sees the link change, and the gate's watcher never reports it: the
+  // reload's content change, with the document clean before and after, is the gate's only sign of the new target. The
+  // tab stays active, so no tab event checks the link again either. This forces the order a watched link can also take,
+  // when the reload reaches the extension before the watcher's event does.
+  it('BH-07: in Restricted Mode, a clean link whose folder no file watcher reports, reloaded by VS Code in its active tab after it was retargeted outside, gets no capture of the outside text', async function () {
+    env.hooks.setTrustedForTests(false);
+    const folder = await scratch.directory('alpha', 'capture-unwatched');
+    hideFromCaptureWatcher(folder);
+    const { bookmarked, document, before, tab } = await cleanLinkReloadedInActiveTab(this, folder, 'VS Code');
+
+    await appendToBookmarkedLineThenInsertAbove(document, bookmarked);
+    tab.assertKept('the edit was followed');
+    assertNoOutsideText(bookmarked, before);
+  });
+
+  it('BH-07: trusted, a clean link whose folder no file watcher reports, reloaded by VS Code in its active tab after it was retargeted outside, takes the outside text on an edit (control)', async function () {
+    env.hooks.setTrustedForTests(undefined);
+    assert.equal(workspace.isTrusted, true, 'precondition: the test window is trusted');
+    const folder = await scratch.directory('alpha', 'capture-unwatched');
+    hideFromCaptureWatcher(folder);
+    const { bookmarked, document, tab } = await cleanLinkReloadedInActiveTab(this, folder, 'VS Code');
+
+    const typed = await appendToBookmarkedLineThenInsertAbove(document, bookmarked);
+    tab.assertKept('the edit was followed');
+    assert.ok(typed.includes(OUTSIDE_MARK), `precondition: the bookmark is on a line of the outside file, not on "${typed}"`);
+    await eventually(() => assert.equal(current(env.store, bookmarked).lineText, typed));
+  });
+
+  // The case of an unwatched link pointed elsewhere while its file is open with no unsaved changes, then reloaded with
+  // Revert File. VS Code may have reloaded the document on its own before the revert runs, as in the test above; the
+  // revert then brings nothing new, and the test pins the same rule: a reload of a clean document whose real path
+  // changed takes the grant back.
+  it('BH-07: in Restricted Mode, a clean link whose folder no file watcher reports, retargeted outside while open and then reloaded with Revert File, gets no capture of the outside text', async function () {
+    env.hooks.setTrustedForTests(false);
+    const folder = await scratch.directory('alpha', 'capture-unwatched');
+    hideFromCaptureWatcher(folder);
+    const { bookmarked, document, before, tab } = await cleanLinkReloadedInActiveTab(this, folder, 'Revert File');
+
+    await appendToBookmarkedLineThenInsertAbove(document, bookmarked);
+    tab.assertKept('the edit was followed');
+    assertNoOutsideText(bookmarked, before);
+  });
+
+  it('BH-07: trusted, a clean link whose folder no file watcher reports, retargeted outside while open and then reloaded with Revert File, takes the outside text on an edit (control)', async function () {
+    env.hooks.setTrustedForTests(undefined);
+    assert.equal(workspace.isTrusted, true, 'precondition: the test window is trusted');
+    const folder = await scratch.directory('alpha', 'capture-unwatched');
+    hideFromCaptureWatcher(folder);
+    const { bookmarked, document, tab } = await cleanLinkReloadedInActiveTab(this, folder, 'Revert File');
+
+    const typed = await appendToBookmarkedLineThenInsertAbove(document, bookmarked);
+    tab.assertKept('the edit was followed');
     assert.ok(typed.includes(OUTSIDE_MARK), `precondition: the bookmark is on a line of the outside file, not on "${typed}"`);
     await eventually(() => assert.equal(current(env.store, bookmarked).lineText, typed));
   });
