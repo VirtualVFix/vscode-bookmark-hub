@@ -5,7 +5,7 @@
 // The unit store has no watcher, so "the watcher hasn't delivered the change" is simply: nothing calls `reloadFromDisk`.
 import * as assert from 'node:assert/strict';
 import { sameStamp, type FileStamp } from '../../../../src/core/storage/fileSystem';
-import { ProjectFile } from '../../../../src/core/storage/projectFile';
+import { ProjectFile, type MoveMark } from '../../../../src/core/storage/projectFile';
 import { RelocateJournalBook, type RelocateJournal } from '../../../../src/core/storage/relocateJournal';
 import type { Bookmark, ProjectInfo } from '../../../../src/model';
 import { applySettings } from '../../../../src/storage/locationSwitch';
@@ -214,7 +214,7 @@ describe('BH-22 residual: cleanup when nothing replaced the old file (control)',
 // writes between those two looks is neither older-stamped (the first stat matched) nor newer (it is version 1), and was deleted or rewritten.
 describe('BH-22 residual: ProjectFile.removeAfterMove when another version 1 file lands between its stat and its read', () => {
   /** Alpha's file with A and B, loaded; `OTHER_VERSION_1` replaces it right after the first stat of the cleanup, when `swap` is set. */
-  async function loadedAlphaFile(swap: boolean, held = false): Promise<{ fs: FakeFileSystem; file: ProjectFile }> {
+  async function loadedAlphaFile(swap: boolean, held = false): Promise<{ fs: FakeFileSystem; file: ProjectFile; mark: MoveMark }> {
     const fs = new FakeFileSystem([ALPHA.root]);
     fs.writeOutside(ALPHA_FILE, storageText(ALPHA, held ? [A, X] : [A, B]));
     const file = new ProjectFile({
@@ -227,6 +227,7 @@ describe('BH-22 residual: ProjectFile.removeAfterMove when another version 1 fil
       tempSuffix: () => 'abc123',
     });
     await file.load();
+    const mark = file.markMove();
     if (held) {
       file.hold([X]);
     }
@@ -237,29 +238,29 @@ describe('BH-22 residual: ProjectFile.removeAfterMove when another version 1 fil
         }
       });
     }
-    return { fs, file };
+    return { fs, file, mark };
   }
 
   it('rejects the cleanup', async () => {
-    const { file } = await loadedAlphaFile(true);
-    await assert.rejects(file.removeAfterMove());
+    const { file, mark } = await loadedAlphaFile(true);
+    await assert.rejects(file.removeAfterMove(mark));
   });
 
   it("keeps the swapped file's exact bytes", async () => {
-    const { fs, file } = await loadedAlphaFile(true);
-    await file.removeAfterMove().catch(() => undefined);
+    const { fs, file, mark } = await loadedAlphaFile(true);
+    await file.removeAfterMove(mark).catch(() => undefined);
     assert.equal(fs.textOf(ALPHA_FILE), OTHER_VERSION_1.text);
   });
 
   it("keeps the swapped file's exact bytes when the file holds a bookmark for another project", async () => {
-    const { fs, file } = await loadedAlphaFile(true, true);
-    await file.removeAfterMove().catch(() => undefined);
+    const { fs, file, mark } = await loadedAlphaFile(true, true);
+    await file.removeAfterMove(mark).catch(() => undefined);
     assert.equal(fs.textOf(ALPHA_FILE), OTHER_VERSION_1.text);
   });
 
   it('control: deletes the file when nothing replaced it', async () => {
-    const { fs, file } = await loadedAlphaFile(false);
-    await file.removeAfterMove();
+    const { fs, file, mark } = await loadedAlphaFile(false);
+    await file.removeAfterMove(mark);
     assert.equal(fs.exists(ALPHA_FILE), false, fs.textOf(ALPHA_FILE));
   });
 });
@@ -497,7 +498,7 @@ for (const { name, run } of SWAP_RUNS) {
  * Alpha's file with LABELED and B (or X, held for another project), loaded, then swapped for `replace` of its text under the same stamp.
  * `replace` must keep the byte count.
  */
-async function loadedThenSwapped(held: boolean, replace: Replace): Promise<{ fs: PinnedStampFileSystem; file: ProjectFile; replacement: string }> {
+async function loadedThenSwapped(held: boolean, replace: Replace): Promise<{ fs: PinnedStampFileSystem; file: ProjectFile; mark: MoveMark; replacement: string }> {
   const fs = new PinnedStampFileSystem([ALPHA.root]);
   const original = storageText(ALPHA, held ? [LABELED, X] : [LABELED, B]);
   fs.writeOutside(ALPHA_FILE, original);
@@ -511,6 +512,7 @@ async function loadedThenSwapped(held: boolean, replace: Replace): Promise<{ fs:
     tempSuffix: () => 'abc123',
   });
   await file.load();
+  const mark = file.markMove();
   if (held) {
     file.hold([X]);
   }
@@ -520,24 +522,24 @@ async function loadedThenSwapped(held: boolean, replace: Replace): Promise<{ fs:
   assert.ok(replacement !== original && Buffer.byteLength(replacement) === Buffer.byteLength(original), 'not an equal-length change, so this test proves nothing');
   fs.writeOutside(ALPHA_FILE, replacement);
   fs.pin(ALPHA_FILE, replacement, stamp);
-  return { fs, file, replacement };
+  return { fs, file, mark, replacement };
 }
 
 describe('BH-22: ProjectFile.removeAfterMove when the file was replaced by a version 1 file with the same byte count and stamp', () => {
   it('BH-22: rejects the cleanup', async () => {
-    const { file } = await loadedThenSwapped(false, relabel);
-    await assert.rejects(file.removeAfterMove());
+    const { file, mark } = await loadedThenSwapped(false, relabel);
+    await assert.rejects(file.removeAfterMove(mark));
   });
 
   it("BH-22: keeps the replacement's exact bytes", async () => {
-    const { fs, file, replacement } = await loadedThenSwapped(false, relabel);
-    await file.removeAfterMove().catch(() => undefined);
+    const { fs, file, mark, replacement } = await loadedThenSwapped(false, relabel);
+    await file.removeAfterMove(mark).catch(() => undefined);
     assert.equal(fs.textOf(ALPHA_FILE), replacement);
   });
 
   it("BH-22: keeps the replacement's exact bytes when the file holds a bookmark for another project", async () => {
-    const { fs, file, replacement } = await loadedThenSwapped(true, relabel);
-    await file.removeAfterMove().catch(() => undefined);
+    const { fs, file, mark, replacement } = await loadedThenSwapped(true, relabel);
+    await file.removeAfterMove(mark).catch(() => undefined);
     assert.equal(fs.textOf(ALPHA_FILE), replacement);
   });
 
@@ -546,77 +548,79 @@ describe('BH-22: ProjectFile.removeAfterMove when the file was replaced by a ver
     fs.writeOutside(ALPHA_FILE, storageText(ALPHA, [LABELED, B]));
     const file = new ProjectFile({ path: ALPHA_FILE, project: ALPHA, fs, log: new RecordingLog(), rewriteMovedRoot: true, retryDelaysMs: [0, 0, 0] });
     await file.load();
-    await file.removeAfterMove();
+    const mark = file.markMove();
+    await file.removeAfterMove(mark);
     assert.equal(fs.exists(ALPHA_FILE), false, fs.textOf(ALPHA_FILE));
   });
 });
 
 describe('BH-22: ProjectFile.removeAfterMove when a good file was replaced by an unreadable one with the same byte count and stamp', () => {
   /** `loadedThenSwapped` with a half-written replacement, checked to be unreadable. */
-  async function loadedThenTruncated(held: boolean): Promise<{ fs: PinnedStampFileSystem; file: ProjectFile; replacement: string }> {
+  async function loadedThenTruncated(held: boolean): Promise<{ fs: PinnedStampFileSystem; file: ProjectFile; mark: MoveMark; replacement: string }> {
     const swapped = await loadedThenSwapped(held, truncateKeepingSize);
     assert.ok(unparsable(swapped.replacement), 'the replacement can be read, so this test proves nothing');
     return swapped;
   }
 
   it('BH-22: rejects the cleanup of an unreadable replacement', async () => {
-    const { file } = await loadedThenTruncated(false);
-    await assert.rejects(file.removeAfterMove());
+    const { file, mark } = await loadedThenTruncated(false);
+    await assert.rejects(file.removeAfterMove(mark));
   });
 
   it("BH-22: keeps the unreadable replacement's exact bytes", async () => {
-    const { fs, file, replacement } = await loadedThenTruncated(false);
-    await file.removeAfterMove().catch(() => undefined);
+    const { fs, file, mark, replacement } = await loadedThenTruncated(false);
+    await file.removeAfterMove(mark).catch(() => undefined);
     assert.equal(fs.textOf(ALPHA_FILE), replacement);
   });
 
   it('BH-22: rejects the cleanup of an unreadable replacement when the file holds a bookmark for another project', async () => {
-    const { file } = await loadedThenTruncated(true);
-    await assert.rejects(file.removeAfterMove());
+    const { file, mark } = await loadedThenTruncated(true);
+    await assert.rejects(file.removeAfterMove(mark));
   });
 
   it("BH-22: keeps the unreadable replacement's exact bytes when the file holds a bookmark for another project", async () => {
-    const { fs, file, replacement } = await loadedThenTruncated(true);
-    await file.removeAfterMove().catch(() => undefined);
+    const { fs, file, mark, replacement } = await loadedThenTruncated(true);
+    await file.removeAfterMove(mark).catch(() => undefined);
     assert.equal(fs.textOf(ALPHA_FILE), replacement);
   });
 });
 
 describe('BH-22: ProjectFile.removeAfterMove when reading a good file fails at cleanup time while its stamp stays', () => {
   /** Alpha's file with LABELED and B (or X, held for another project), loaded; from then on every read of it fails. Returns its text. */
-  async function loadedThenFailingReads(held: boolean): Promise<{ fs: PinnedStampFileSystem; file: ProjectFile; text: string }> {
+  async function loadedThenFailingReads(held: boolean): Promise<{ fs: PinnedStampFileSystem; file: ProjectFile; mark: MoveMark; text: string }> {
     const fs = new PinnedStampFileSystem([ALPHA.root]);
     const text = storageText(ALPHA, held ? [LABELED, X] : [LABELED, B]);
     fs.writeOutside(ALPHA_FILE, text);
     const file = new ProjectFile({ path: ALPHA_FILE, project: ALPHA, fs, log: new RecordingLog(), rewriteMovedRoot: true, retryDelaysMs: [0, 0, 0], tempSuffix: () => 'abc123' });
     const loaded = await file.load();
     assert.equal(loaded.bookmarks.length, 2, 'the good file did not load, so this test proves nothing');
+    const mark = file.markMove();
     if (held) {
       file.hold([X]);
     }
     fs.failNextReads(ALPHA_FILE, FAILING_READS);
-    return { fs, file, text };
+    return { fs, file, mark, text };
   }
 
   it('BH-22: rejects the cleanup when reading the file fails', async () => {
-    const { file } = await loadedThenFailingReads(false);
-    await assert.rejects(file.removeAfterMove());
+    const { file, mark } = await loadedThenFailingReads(false);
+    await assert.rejects(file.removeAfterMove(mark));
   });
 
   it("BH-22: keeps the file's exact bytes when reading it fails at cleanup time", async () => {
-    const { fs, file, text } = await loadedThenFailingReads(false);
-    await file.removeAfterMove().catch(() => undefined);
+    const { fs, file, mark, text } = await loadedThenFailingReads(false);
+    await file.removeAfterMove(mark).catch(() => undefined);
     assert.equal(fs.textOf(ALPHA_FILE), text);
   });
 
   it('BH-22: rejects the cleanup when reading the file fails and it holds a bookmark for another project', async () => {
-    const { file } = await loadedThenFailingReads(true);
-    await assert.rejects(file.removeAfterMove());
+    const { file, mark } = await loadedThenFailingReads(true);
+    await assert.rejects(file.removeAfterMove(mark));
   });
 
   it("BH-22: keeps the file's exact bytes when reading it fails at cleanup time and it holds a bookmark for another project", async () => {
-    const { fs, file, text } = await loadedThenFailingReads(true);
-    await file.removeAfterMove().catch(() => undefined);
+    const { fs, file, mark, text } = await loadedThenFailingReads(true);
+    await file.removeAfterMove(mark).catch(() => undefined);
     assert.equal(fs.textOf(ALPHA_FILE), text);
   });
 });
@@ -632,7 +636,7 @@ const UNREADABLE = `!${READABLE_REPLACEMENT.slice(1)}`;
 
 describe('BH-22: ProjectFile.removeAfterMove when a file that loaded unreadable was replaced by a readable one with the same stamp', () => {
   /** Alpha's file unreadable, loaded (recovery copy made), then replaced by `READABLE_REPLACEMENT` under the stamp of the broken file. */
-  async function unreadableThenReplaced(held: boolean): Promise<{ fs: PinnedStampFileSystem; file: ProjectFile }> {
+  async function unreadableThenReplaced(held: boolean): Promise<{ fs: PinnedStampFileSystem; file: ProjectFile; mark: MoveMark }> {
     const fs = new PinnedStampFileSystem([ALPHA.root]);
     fs.writeOutside(ALPHA_FILE, UNREADABLE);
     const file = new ProjectFile({
@@ -647,6 +651,7 @@ describe('BH-22: ProjectFile.removeAfterMove when a file that loaded unreadable 
     const loaded = await file.load();
     assert.deepEqual(loaded.bookmarks, [], 'the broken file was read, so this test proves nothing');
     assert.ok(fs.exists(`${ALPHA_FILE}.bak`), 'no recovery copy was made, so this test proves nothing');
+    const mark = file.markMove();
     if (held) {
       file.hold([X]);
     }
@@ -654,23 +659,23 @@ describe('BH-22: ProjectFile.removeAfterMove when a file that loaded unreadable 
     assert.ok(stamp !== undefined && Buffer.byteLength(READABLE_REPLACEMENT) === stamp.size, 'the stamp does not fit the replacement, so this test proves nothing');
     fs.writeOutside(ALPHA_FILE, READABLE_REPLACEMENT);
     fs.pin(ALPHA_FILE, READABLE_REPLACEMENT, stamp);
-    return { fs, file };
+    return { fs, file, mark };
   }
 
   it('BH-22: rejects the cleanup', async () => {
-    const { file } = await unreadableThenReplaced(false);
-    await assert.rejects(file.removeAfterMove());
+    const { file, mark } = await unreadableThenReplaced(false);
+    await assert.rejects(file.removeAfterMove(mark));
   });
 
   it("BH-22: keeps the readable replacement's exact bytes", async () => {
-    const { fs, file } = await unreadableThenReplaced(false);
-    await file.removeAfterMove().catch(() => undefined);
+    const { fs, file, mark } = await unreadableThenReplaced(false);
+    await file.removeAfterMove(mark).catch(() => undefined);
     assert.equal(fs.textOf(ALPHA_FILE), READABLE_REPLACEMENT);
   });
 
   it("BH-22: keeps the readable replacement's exact bytes when the file holds a bookmark for another project", async () => {
-    const { fs, file } = await unreadableThenReplaced(true);
-    await file.removeAfterMove().catch(() => undefined);
+    const { fs, file, mark } = await unreadableThenReplaced(true);
+    await file.removeAfterMove(mark).catch(() => undefined);
     assert.equal(fs.textOf(ALPHA_FILE), READABLE_REPLACEMENT);
   });
 
@@ -679,7 +684,8 @@ describe('BH-22: ProjectFile.removeAfterMove when a file that loaded unreadable 
     fs.writeOutside(ALPHA_FILE, UNREADABLE);
     const file = new ProjectFile({ path: ALPHA_FILE, project: ALPHA, fs, log: new RecordingLog(), rewriteMovedRoot: true, retryDelaysMs: [0, 0, 0] });
     await file.load();
-    await file.removeAfterMove();
+    const mark = file.markMove();
+    await file.removeAfterMove(mark);
     assert.equal(fs.exists(ALPHA_FILE), false, fs.textOf(ALPHA_FILE));
   });
 });
@@ -689,12 +695,13 @@ const OTHER_UNREADABLE = `?${READABLE_REPLACEMENT.slice(1)}`;
 
 describe('BH-22: ProjectFile.removeAfterMove when a file that loaded unreadable was replaced by another unreadable one with the same stamp', () => {
   /** Alpha's file unreadable, loaded (recovery copy made), then replaced by `OTHER_UNREADABLE` under the stamp of the first broken file. */
-  async function unreadableThenOther(): Promise<{ fs: PinnedStampFileSystem; file: ProjectFile }> {
+  async function unreadableThenOther(): Promise<{ fs: PinnedStampFileSystem; file: ProjectFile; mark: MoveMark }> {
     const fs = new PinnedStampFileSystem([ALPHA.root]);
     fs.writeOutside(ALPHA_FILE, UNREADABLE);
     const file = new ProjectFile({ path: ALPHA_FILE, project: ALPHA, fs, log: new RecordingLog(), rewriteMovedRoot: true, retryDelaysMs: [0, 0, 0] });
     const loaded = await file.load();
     assert.deepEqual(loaded.bookmarks, [], 'the broken file was read, so this test proves nothing');
+    const mark = file.markMove();
     const stamp = file.stamp;
     assert.ok(
       stamp !== undefined && OTHER_UNREADABLE !== UNREADABLE && Buffer.byteLength(OTHER_UNREADABLE) === stamp.size && unparsable(OTHER_UNREADABLE),
@@ -702,17 +709,17 @@ describe('BH-22: ProjectFile.removeAfterMove when a file that loaded unreadable 
     );
     fs.writeOutside(ALPHA_FILE, OTHER_UNREADABLE);
     fs.pin(ALPHA_FILE, OTHER_UNREADABLE, stamp);
-    return { fs, file };
+    return { fs, file, mark };
   }
 
   it('BH-22: rejects the cleanup of an unreadable file with other bytes than the one that was read', async () => {
-    const { file } = await unreadableThenOther();
-    await assert.rejects(file.removeAfterMove());
+    const { file, mark } = await unreadableThenOther();
+    await assert.rejects(file.removeAfterMove(mark));
   });
 
   it("BH-22: keeps the other unreadable file's exact bytes", async () => {
-    const { fs, file } = await unreadableThenOther();
-    await file.removeAfterMove().catch(() => undefined);
+    const { fs, file, mark } = await unreadableThenOther();
+    await file.removeAfterMove(mark).catch(() => undefined);
     assert.equal(fs.textOf(ALPHA_FILE), OTHER_UNREADABLE);
   });
 });
@@ -1005,7 +1012,7 @@ const BYTE_FILES: readonly ByteFile[] = [
 ];
 
 /** Alpha's file as `byteFile` gives it, loaded (holding X for another project when `held`); with `swapIt`, swapped for other bytes that read the same under the same stamp. */
-async function loadedBytes(byteFile: ByteFile, held: boolean, swapIt: boolean): Promise<{ fs: PinnedStampFileSystem; file: ProjectFile; swap: ByteSwap }> {
+async function loadedBytes(byteFile: ByteFile, held: boolean, swapIt: boolean): Promise<{ fs: PinnedStampFileSystem; file: ProjectFile; mark: MoveMark; swap: ByteSwap }> {
   const fs = new PinnedStampFileSystem([ALPHA.root]);
   fs.writeBytesOutside(ALPHA_FILE, byteFile.bytes(held));
   const file = new ProjectFile({
@@ -1024,6 +1031,7 @@ async function loadedBytes(byteFile: ByteFile, held: boolean, swapIt: boolean): 
     assert.deepEqual(loaded.bookmarks, [], 'the broken file was read, so this test proves nothing');
     assert.ok(fs.exists(`${ALPHA_FILE}.bak`), 'no recovery copy was made, so this test proves nothing');
   }
+  const mark = file.markMove();
   if (held) {
     file.hold([X]);
   }
@@ -1031,7 +1039,7 @@ async function loadedBytes(byteFile: ByteFile, held: boolean, swapIt: boolean): 
   if (swapIt) {
     swapBytesKeepingStamp(fs, ALPHA_FILE, () => file.stamp, swap);
   }
-  return { fs, file, swap };
+  return { fs, file, mark, swap };
 }
 
 for (const byteFile of BYTE_FILES) {
@@ -1039,28 +1047,28 @@ for (const byteFile of BYTE_FILES) {
     const holding = held ? ' that holds a bookmark for another project' : '';
     describe(`BH-22 bytes: ProjectFile.removeAfterMove of ${byteFile.name}${holding}, replaced by other bytes that read the same, with the same size and stamp`, () => {
       it('BH-22 bytes: rejects the cleanup', async () => {
-        const { file, swap } = await loadedBytes(byteFile, held, true);
+        const { file, mark, swap } = await loadedBytes(byteFile, held, true);
         assertBytesSwapped(swap);
-        await assert.rejects(file.removeAfterMove());
+        await assert.rejects(file.removeAfterMove(mark));
       });
 
       it("BH-22 bytes: keeps the replacement's exact bytes", async () => {
-        const { fs, file, swap } = await loadedBytes(byteFile, held, true);
+        const { fs, file, mark, swap } = await loadedBytes(byteFile, held, true);
         const replacement = assertBytesSwapped(swap);
-        await file.removeAfterMove().catch(() => undefined);
+        await file.removeAfterMove(mark).catch(() => undefined);
         assert.deepEqual(fs.bytesOf(ALPHA_FILE), replacement);
       });
 
       if (held) {
         it('BH-22 bytes: control: writes the held bookmark only when the bytes are the ones that were read', async () => {
-          const { fs, file } = await loadedBytes(byteFile, held, false);
-          await file.removeAfterMove();
+          const { fs, file, mark } = await loadedBytes(byteFile, held, false);
+          await file.removeAfterMove(mark);
           assert.deepEqual(idsInAlphaFile(fs), [X.id]);
         });
       } else {
         it('BH-22 bytes: control: deletes the file when its bytes are the ones that were read', async () => {
-          const { fs, file } = await loadedBytes(byteFile, held, false);
-          await file.removeAfterMove();
+          const { fs, file, mark } = await loadedBytes(byteFile, held, false);
+          await file.removeAfterMove(mark);
           assert.equal(fs.exists(ALPHA_FILE), false, fs.textOf(ALPHA_FILE));
         });
       }

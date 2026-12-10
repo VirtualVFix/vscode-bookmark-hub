@@ -329,14 +329,14 @@ export class ProjectFile {
    * a newer version, or when the digest of the file's bytes, read again now, is not the digest this window last read or wrote, readable or
    * not, though the stamp matches. A file whose bytes can't be read now, or of which no digest was ever taken, is unverified and stays.
    * A file that was unreadable when read (and copied to `<path>.bak`) still goes when its bytes are the same now.
-   * With the `mark` the move took (`markMove`), it also throws when a read replaced the remembered digest since: a reload that took in a file
-   * another program wrote after the move copied its rows would make the fresh read match, though those rows never moved. This window's own
-   * saves since the mark don't count: the move catches up with their rows before it decides (see the callers). Without a mark only the
-   * checks above apply. Else, with held entries it writes only those, so entries for another project's pending move survive; without
+   * It also throws when a read replaced the remembered digest since the `mark` the move took (`markMove`): a reload that took in a file
+   * another program wrote after the move copied its rows would make the fresh read match, though those rows never moved. A save that
+   * merged in such a file counts too. This window's own saves since the mark that merged nothing don't count: the move catches up with
+   * their rows before it decides (see the callers). Else, with held entries it writes only those, so entries for another project's pending move survive; without
    * them it deletes the file, with the recovery-copy rules of `deleteFile`.
    */
-  async removeAfterMove(mark?: MoveMark): Promise<void> {
-    if (mark !== undefined && mark.reads !== this.digestChanges) {
+  async removeAfterMove(mark: MoveMark): Promise<void> {
+    if (mark.reads !== this.digestChanges) {
       throw this.changedSinceReadError();
     }
     const current = await this.fs.stat(this.path);
@@ -390,10 +390,15 @@ export class ProjectFile {
    * file or one that gave no digest is not (a file back after it was missing has another stamp, which `removeAfterMove` refuses on its own).
    */
   private rememberRead(stamp: FileStamp | undefined, digest: string | undefined): void {
+    this.noteRead(digest);
+    this.remember(stamp, digest);
+  }
+
+  /** Counts a read that found bytes other than the ones remembered, for `markMove`. Call it before `remember` replaces the digest. */
+  private noteRead(digest: string | undefined): void {
     if (digest !== undefined && digest !== this.lastDigest) {
       this.digestChanges += 1;
     }
-    this.remember(stamp, digest);
   }
 
   /** The error `removeAfterMove` throws when another program replaced the file since it was last read or written. */
@@ -469,7 +474,10 @@ export class ProjectFile {
       return 'newer';
     }
     if (outcome.kind === 'ok') {
-      // Forget the stamp, so the save reads the file and merges with what it holds.
+      // Forget the stamp, so the save reads the file and merges with what it holds. The digest is forgotten with it, so the read of the
+      // merge counts anyway; counting this read as well is the safe direction (a cleanup after a move refuses more, never less) and keeps
+      // the rule simple: every read that finds other bytes than the remembered ones is counted.
+      this.noteRead(outcome.digest);
       this.remember(undefined, undefined);
     } else if (outcome.kind === 'unreadable') {
       await this.backUpOrThrow('Writing the bookmarks in memory over it.');
@@ -494,13 +502,19 @@ export class ProjectFile {
       return [];
     }
     if (outcome.kind === 'unreadable') {
-      // The write that follows replaces the file, so what it holds is kept in a copy first.
+      // The write that follows replaces the file, so what it holds is kept in a copy first. It is bytes another program wrote that this
+      // window never loaded, and the write overwrites `lastDigest` with its own: counted like a good read of other bytes (see below).
+      this.noteRead(outcome.digest);
       await this.backUpOrThrow('Writing the bookmarks in memory over it.');
       return this.base;
     }
     if (outcome.kind === 'newer') {
       return undefined;
     }
+    // This save takes the rows another program wrote into its own file and then overwrites `lastDigest` with its own write, so a cleanup
+    // after a move would see its own digest and take the file for one the move copied from. Those rows reach memory only after the save,
+    // which may be after the move's last catch-up. Counting the read here makes `removeAfterMove(mark)` leave such a file alone.
+    this.noteRead(outcome.digest);
     const { bookmarks } = await this.interpret(outcome.parsed);
     return this.isWritable ? bookmarks : undefined;
   }

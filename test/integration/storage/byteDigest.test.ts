@@ -5,20 +5,8 @@ import * as assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { StorageFileSystem } from '../../../src/core/storage/fileSystem';
 import { createVscodeFileSystem } from '../../../src/storage/vscodeFileSystem';
 import { cleanupStorage, tempDir } from './helpers';
-
-/** The read the cleanup compares with: the text, and the SHA-256 (hex) of the exact bytes it was decoded from. */
-interface DigestReads {
-  readTextAndDigest(path: string): Promise<{ text: string; digest: string }>;
-}
-
-/** The adapter with its digest read. Fails the test, with a message that says so, when the adapter has none. */
-function withDigestReads(fs: StorageFileSystem): StorageFileSystem & DigestReads {
-  assert.ok('readTextAndDigest' in fs && typeof fs.readTextAndDigest === 'function', 'the VS Code file system has no readTextAndDigest');
-  return fs as StorageFileSystem & DigestReads;
-}
 
 /** The SHA-256 of `bytes`, as lower-case hex. */
 function sha256Hex(bytes: Uint8Array): string {
@@ -51,7 +39,7 @@ describe('storage: digests of the exact bytes in the VS Code file system', () =>
     const second = join(folder, 'second.json');
     writeFileSync(first, withInvalidByte(0xff));
     writeFileSync(second, withInvalidByte(0xfe));
-    const fs = withDigestReads(createVscodeFileSystem());
+    const fs = createVscodeFileSystem();
     const firstRead = await fs.readTextAndDigest(first);
     const secondRead = await fs.readTextAndDigest(second);
     assert.equal(firstRead.text, secondRead.text, 'the two files read differently, so this test proves nothing');
@@ -63,7 +51,7 @@ describe('storage: digests of the exact bytes in the VS Code file system', () =>
     const folder = tempDir('digest');
     const file = join(folder, 'file.json');
     writeFileSync(file, withInvalidByte(0xff));
-    const fs = withDigestReads(createVscodeFileSystem());
+    const fs = createVscodeFileSystem();
     assert.equal((await fs.readTextAndDigest(file)).text, await fs.readText(file));
   });
 
@@ -71,8 +59,7 @@ describe('storage: digests of the exact bytes in the VS Code file system', () =>
     const folder = tempDir('digest');
     const file = join(folder, 'written.json');
     const fs = createVscodeFileSystem();
-    // Typed as the port's result, so this compiles whether or not the port returns a digest yet.
-    const digest: unknown = await fs.writeText(file, '{\n  "label": "café ✓"\n}\n');
+    const digest = await fs.writeText(file, '{\n  "label": "café ✓"\n}\n');
     assert.equal(typeof digest, 'string', 'writeText returned no digest');
     assert.equal(digest, sha256Hex(readFileSync(file)));
   });

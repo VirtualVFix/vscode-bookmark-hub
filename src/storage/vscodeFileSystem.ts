@@ -58,10 +58,11 @@ export function createVscodeFileSystem(): StorageFileSystem {
       return { text: decodeText(bytes), digest: sha256Hex(bytes) };
     },
     async writeText(path, text) {
-      // The bytes that are hashed are the bytes that are written.
+      // The bytes that are hashed are the bytes that are written, hashed before the write starts.
       const bytes = encoder.encode(text);
+      const digest = sha256Hex(bytes);
       await fs.writeFile(Uri.file(path), bytes);
-      return sha256Hex(bytes);
+      return digest;
     },
     async rename(from, to) {
       // Storage paths are always local `file:` paths: this adapter takes string paths and builds `Uri.file`, and the
