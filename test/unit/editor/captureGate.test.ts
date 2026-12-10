@@ -38,7 +38,16 @@ function deferred<T>(): Deferred<T> {
   return { promise, resolve, reject };
 }
 
-/** Trust, roots and a recording `isInside` the test can change. Answers by spelling, at once, unless `answer` is replaced. */
+/** What the host's real-path check brings back: whether the file is inside, and the real path it resolved (none when it couldn't). */
+interface InsideAnswer {
+  readonly inside: boolean;
+  readonly real: string | undefined;
+}
+
+/**
+ * Trust, roots and a recording `isInside` the test can change. Answers by spelling, at once, unless `answer` is replaced.
+ * The real path it reports is the path itself: these tests are about the answer, not about where a link leads.
+ */
 function host(options: { trusted?: boolean; roots?: readonly string[] } = {}) {
   const state = {
     trusted: options.trusted ?? false,
@@ -49,12 +58,45 @@ function host(options: { trusted?: boolean; roots?: readonly string[] } = {}) {
   const gate = new CaptureGate({
     isTrusted: () => state.trusted,
     roots: () => state.roots,
-    isInside: (path: string, roots: readonly string[]) => {
+    isInside: (path: string, roots: readonly string[]): Promise<InsideAnswer> => {
       state.checks.push({ path, roots: [...roots] });
-      return state.answer(path, roots);
+      return state.answer(path, roots).then((inside) => ({ inside, real: path }));
     },
   });
   return { state, gate };
+}
+
+/** One `isInside` call of a manual host, with the answer the test settles by hand. */
+interface Lookup extends Check {
+  readonly answer: Deferred<InsideAnswer>;
+}
+
+/** A restricted gate whose every real-path lookup stays open until the test settles it. */
+function manualHost() {
+  const lookups: Lookup[] = [];
+  const gate = new CaptureGate({
+    isTrusted: () => false,
+    roots: () => [ALPHA],
+    isInside: (path: string, roots: readonly string[]): Promise<InsideAnswer> => {
+      const answer = deferred<InsideAnswer>();
+      lookups.push({ path, roots: [...roots], answer });
+      return answer.promise;
+    },
+  });
+  /** The `index`-th lookup the gate started; fails the test when it never started. */
+  const lookup = (index: number): Lookup => {
+    const found = lookups[index];
+    if (found === undefined) {
+      throw new Error(`lookup ${index} never started (${lookups.length} started)`);
+    }
+    return found;
+  };
+  return { lookups, lookup, gate };
+}
+
+/** A full turn, so every handler of a settled lookup has run before the gate is asked again. */
+function fullTurn(): Promise<void> {
+  return new Promise<void>((resolve) => setImmediate(resolve));
 }
 
 /** Asks once, waits for the check, and gives the answer after it. */
@@ -448,5 +490,134 @@ describe('BH-07: CaptureGate', () => {
       assert.equal(gate.allows(INSIDE), false, 'the stale answer was taken over the new one');
       assert.equal(state.checks.length, 2);
     });
+  });
+
+  // The editor compares the real path a grant was decided on with what the path resolves to now, to notice a link that was
+  // retargeted. That real path must come from the gate's current check of the path and from no other.
+  describe('settledReal', () => {
+    it('BH-07: settledReal is undefined for a path the gate never checked', () => {
+      const { gate } = manualHost();
+      assert.equal(gate.settledReal(INSIDE), undefined);
+    });
+
+    it('BH-07: settledReal is undefined while the only check of the path is still running', async () => {
+      const { lookups, gate } = manualHost();
+      gate.allows(INSIDE);
+      await fullTurn();
+      assert.equal(lookups.length, 1, 'precondition: one check started');
+      assert.equal(gate.settledReal(INSIDE), undefined, 'a real path was given before the check settled');
+    });
+
+    it('BH-07: settledReal gives the real path the check resolved once it settled', async () => {
+      const { lookup, gate } = manualHost();
+      gate.allows(INSIDE);
+      lookup(0).answer.resolve({ inside: true, real: '/real/main.ts' });
+      await gate.whenChecked(INSIDE);
+      assert.equal(gate.settledReal(INSIDE), '/real/main.ts');
+    });
+
+    it('BH-07: settledReal gives the real path of a settled check that answered outside', async () => {
+      const { lookup, gate } = manualHost();
+      gate.allows(OUTSIDE);
+      lookup(0).answer.resolve({ inside: false, real: '/real/secret.ts' });
+      await gate.whenChecked(OUTSIDE);
+      assert.equal(gate.allows(OUTSIDE), false, 'precondition: the path was not granted');
+      assert.equal(gate.settledReal(OUTSIDE), '/real/secret.ts');
+    });
+
+    it('BH-07: settledReal is undefined when the settled check resolved no real path', async () => {
+      const { lookup, gate } = manualHost();
+      gate.allows(INSIDE);
+      lookup(0).answer.resolve({ inside: false, real: undefined });
+      await gate.whenChecked(INSIDE);
+      assert.equal(gate.settledReal(INSIDE), undefined);
+    });
+
+    it('BH-07: settledReal is undefined when the check of the path rejected', async () => {
+      const { lookup, gate } = manualHost();
+      gate.allows(INSIDE);
+      lookup(0).answer.reject(new Error('realpath failed'));
+      await gate.whenChecked(INSIDE);
+      assert.equal(gate.settledReal(INSIDE), undefined);
+    });
+
+    it("BH-07: settledReal keeps each path's real path apart", async () => {
+      const { lookup, gate } = manualHost();
+      gate.allows(INSIDE);
+      gate.allows(OTHER_INSIDE);
+      lookup(1).answer.resolve({ inside: true, real: '/real/util.ts' });
+      await gate.whenChecked(OTHER_INSIDE);
+      assert.equal(gate.settledReal(INSIDE), undefined, "another path's real path was given for a running check");
+      assert.equal(gate.settledReal(OTHER_INSIDE), '/real/util.ts');
+      lookup(0).answer.resolve({ inside: true, real: '/real/main.ts' });
+      await gate.whenChecked(INSIDE);
+      assert.equal(gate.settledReal(INSIDE), '/real/main.ts');
+      assert.equal(gate.settledReal(OTHER_INSIDE), '/real/util.ts');
+    });
+  });
+
+  // A lookup the gate started can still settle after its check was dropped (forgotten, under a forgotten folder, or reset)
+  // and after the check that replaced it started or even settled. Neither its answer nor its real path may reach the gate.
+  describe('a lookup that settles after its check was dropped', () => {
+    const invalidations: readonly { readonly kind: string; readonly invalidate: (gate: CaptureGate) => void }[] = [
+      { kind: 'forget', invalidate: (gate) => gate.forget(INSIDE) },
+      { kind: 'forgetUnder', invalidate: (gate) => gate.forgetUnder('/w/alpha/src') },
+      { kind: 'reset', invalidate: (gate) => gate.reset() },
+    ];
+
+    for (const { kind, invalidate } of invalidations) {
+      it(`BH-07: after ${kind}, a dropped lookup that settles after the replacement keeps the replacement's grant and real path`, async () => {
+        const { lookups, lookup, gate } = manualHost();
+        gate.allows(INSIDE);
+        invalidate(gate);
+        gate.allows(INSIDE);
+        assert.equal(lookups.length, 2, `precondition: ${kind} made the next ask start a new check`);
+        lookup(1).answer.resolve({ inside: true, real: '/new' });
+        await gate.whenChecked(INSIDE);
+        assert.equal(gate.allows(INSIDE), true, "precondition: the replacement's grant was taken");
+        assert.equal(gate.settledReal(INSIDE), '/new', "precondition: the replacement's real path was taken");
+
+        lookup(0).answer.resolve({ inside: false, real: '/old' });
+        await fullTurn();
+        assert.equal(gate.allows(INSIDE), true, "the dropped lookup's answer replaced the current one");
+        assert.equal(gate.settledReal(INSIDE), '/new', "the dropped lookup's real path replaced the current one");
+        assert.equal(lookups.length, 2, 'the late lookup started another check');
+      });
+
+      it(`BH-07: after ${kind}, a dropped lookup that settles first neither grants nor gives its real path before the replacement settles`, async () => {
+        const { lookups, lookup, gate } = manualHost();
+        gate.allows(INSIDE);
+        invalidate(gate);
+        gate.allows(INSIDE);
+        assert.equal(lookups.length, 2, `precondition: ${kind} made the next ask start a new check`);
+
+        lookup(0).answer.resolve({ inside: true, real: '/old' });
+        await fullTurn();
+        assert.equal(gate.allows(INSIDE), false, "the dropped lookup's answer was taken while the replacement runs");
+        assert.equal(gate.settledReal(INSIDE), undefined, "the dropped lookup's real path was given while the replacement runs");
+
+        lookup(1).answer.resolve({ inside: true, real: '/new' });
+        await gate.whenChecked(INSIDE);
+        assert.equal(gate.allows(INSIDE), true, "the replacement's answer was not taken");
+        assert.equal(gate.settledReal(INSIDE), '/new', "the replacement's real path was not taken");
+        assert.equal(lookups.length, 2, 'another check started');
+      });
+
+      it(`BH-07: after ${kind} of a settled check, settledReal is undefined until the path's new check settles`, async () => {
+        const { lookup, gate } = manualHost();
+        gate.allows(INSIDE);
+        lookup(0).answer.resolve({ inside: true, real: '/old' });
+        await gate.whenChecked(INSIDE);
+        assert.equal(gate.settledReal(INSIDE), '/old', 'precondition: the first check gave its real path');
+
+        invalidate(gate);
+        assert.equal(gate.settledReal(INSIDE), undefined, `the real path was kept after ${kind}`);
+        gate.allows(INSIDE);
+        assert.equal(gate.settledReal(INSIDE), undefined, 'the dropped real path came back with the new check');
+        lookup(1).answer.resolve({ inside: true, real: '/new' });
+        await gate.whenChecked(INSIDE);
+        assert.equal(gate.settledReal(INSIDE), '/new');
+      });
+    }
   });
 });
